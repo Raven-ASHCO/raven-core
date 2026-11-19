@@ -14,6 +14,9 @@ command -v python3 >/dev/null 2>&1 || {
   echo "build_unsigned: python3 is needed (it writes THIRD-PARTY-LICENSES.txt)" >&2
   exit 1
 }
+# A folder this run makes goes again when its licence step fails (below).
+fresh_out=0
+[[ -e "$OUT" ]] || fresh_out=1
 mkdir -p "$OUT/bin" "$OUT/scripts" "$OUT/docs"
 
 echo "Building release binaries…"
@@ -52,17 +55,31 @@ cp "$REPO/docs/SERVERLESS_MODEL.md" "$OUT/docs/" 2>/dev/null || true
 # them: the packages built above, for this computer's target. The script
 # stops when a crate has no licence text, and its scan stops when a program
 # holds a crate the list does not have (the two lines must name the same
-# packages; its self-test checks that).
+# packages; its self-test checks that). Programs without their licence texts
+# are not left to be shipped: the folder goes when this run made it, else
+# its programs and the list do.
 install -m 644 "$REPO/LICENSE" "$OUT/LICENSE"
 install -m 644 "$REPO/NOTICE" "$OUT/NOTICE"
 LICENCES="$REPO/scripts/release/third_party_licences.py"
 LIST="$(mktemp "${TMPDIR:-/tmp}/raven-licences.XXXXXX")"
 trap 'rm -f "$LIST"' EXIT
+licences_failed() {
+  if [[ "$fresh_out" == 1 ]]; then
+    rm -rf "${OUT:?}"
+  else
+    rm -rf "${OUT:?}/bin"
+    rm -f "$OUT/THIRD-PARTY-LICENSES.txt"
+  fi
+  echo "build_unsigned: $1 (above); the programs were removed from $OUT" >&2
+  exit 1
+}
 python3 -I "$LICENCES" write --label "Raven core $VER ($HOST $ARCH)" \
   --select "-p raven-node -p ash -p raven-swarm" \
-  --out "$OUT/THIRD-PARTY-LICENSES.txt" --json "$LIST"
+  --out "$OUT/THIRD-PARTY-LICENSES.txt" --json "$LIST" \
+  || licences_failed "THIRD-PARTY-LICENSES.txt could not be written"
 python3 -I "$LICENCES" scan --list "$LIST" --at-least 100 \
-  "$OUT/bin/ash" "$OUT/bin/raven-node" "$OUT/bin/raven-swarm"
+  "$OUT/bin/ash" "$OUT/bin/raven-node" "$OUT/bin/raven-swarm" \
+  || licences_failed "a program holds software THIRD-PARTY-LICENSES.txt does not have"
 
 cat >"$OUT/README.txt" <<EOF
 RAVEN Serverless Terminal Messaging — unsigned release layout

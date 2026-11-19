@@ -38,9 +38,20 @@ write
   third_party that is not under Raven's own licence.)
 
   A crate's texts are the licence files in its top folder, and files deeper
-  inside only as INSIDE below says. A crate that ships no licence file gets
-  the standard text its licence names: MIT with the copyright lines of its
-  source files (or its authors), Apache-2.0 from licences/Apache-2.0.txt.
+  inside only as INSIDE below says. They must hold the whole text of one of
+  the licences the crate offers (TEXT_WORDS tells a text from a file that
+  only points to one). A crate whose files do not gets the standard text its
+  licence names: MIT with the copyright lines of its licence or source files
+  (or its authors), Apache-2.0 from licences/Apache-2.0.txt.
+
+  The source files of a crate in the programs are read for the licence
+  notices of other authors (code taken from elsewhere, GRANTS below). A
+  notice of the crate's own licence and authors is covered by its texts;
+  any other is carried with the crate's texts when NOTICES says the file is
+  compiled in (add), and left out when it says it is not (leave).
+
+  The Rust standard library is listed with the version of the toolchain
+  that runs cargo (rustc -V), so build the file with the release's own.
 
   --json writes the same list as data ({"crates": [...], "texts": {...}},
   the shape of the iPhone app's Licences.json), which `scan` reads.
@@ -51,8 +62,14 @@ check
 
   Both stop with exit 1, naming each case, when
     - a crate has no licence text (no file, and no standard text fits its
-      licence);
+      licence), its files hold the whole text of none of its licences and no
+      standard text fits, or its licence has no words in TEXT_WORDS;
+    - a source file of a crate in the programs carries a licence notice that
+      is not the crate's own, and NOTICES does not name it (or NOTICES names
+      a file that carries none);
     - a crate's source is not in the cargo registry (cargo fetch --locked);
+    - a crate comes from a folder outside node/third_party and its licence
+      is not Raven's own;
     - a crate has a licence file below its top folder that INSIDE does not
       name, or INSIDE names one that is not there;
     - a crate links or builds code that is not Rust (`links` in its
@@ -66,16 +83,18 @@ verify
   Is the list what cargo compiles? Asks cargo for the unit graph of the
   same build (cargo build --unit-graph: nothing is built) and compares: the
   first list must be exactly the crates compiled for the target, and every
-  crate of the second one that cargo builds for the build machine. The unit
+  crate of the second one that cargo builds for the build machine (an empty
+  unit graph fails: a check that finds nothing proves nothing). The unit
   graph is an unstable cargo option, so this one call sets
   RUSTC_BOOTSTRAP=1.
 
 scan
   Is the list what the programs hold? A Rust program names the source files
   of the crates in it (panic messages). Every crate a given program names
-  must be in the list (FILE.json from write --json). --at-least N fails
-  when fewer than N crates are found: a check that finds nothing proves
-  nothing.
+  must be in the list (FILE.json from write --json), and every crate inside
+  its Rust standard library (/rust/deps/) in STD_DEPS below. --at-least N
+  fails when fewer than N crates are found: a check that finds nothing
+  proves nothing.
 
 The second list depends a little on the computer cargo runs on (macro
 crates are built for it), so make the file where the release is built, as
@@ -87,6 +106,7 @@ Python 3.9 or newer, standard library only. Run it with `python3 -I`.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import mmap
@@ -129,7 +149,9 @@ RELEASES: Tuple[Tuple[str, str, str], ...] = (
         "x86_64-pc-windows-msvc",
         "-p raven-client -p raven-node --features raven-node/tor",
     ),
-    ("Linux app: its raven-node (raven-linux)", "x86_64-unknown-linux-gnu", "-p raven-node --features raven-node/tor"),
+    # The Linux app builds raven-node with the default features (its
+    # .github/workflows/linux.yml); the Linux package above has the Tor helper.
+    ("Linux app: its raven-node (raven-linux)", "x86_64-unknown-linux-gnu", "-p raven-node"),
     ("iPhone app engine (scripts/ios/build_xcframework.sh)", "aarch64-apple-ios", "-p raven-client --features tor-embedded"),
 )
 
@@ -149,12 +171,16 @@ INSIDE: Dict[str, Dict[str, Tuple[str, ...]]] = {
         "add": ("xz/COPYING", "xz/COPYING.0BSD"),
         "leave": ("xz/COPYING.GPLv2", "xz/COPYING.GPLv3", "xz/COPYING.LGPLv2.1"),
     },
-    # SQLCipher has a line of its own when it is compiled in (bundled_c below).
-    "libsqlite3-sys": {"leave": ("sqlcipher/LICENSE",)},
+    # SQLCipher has a line of its own when it is compiled in (bundled_c below);
+    # SQLCIPHER_LICENSE is the same text again.
+    "libsqlite3-sys": {"leave": ("sqlcipher/LICENSE", "sqlcipher/SQLCIPHER_LICENSE")},
     # Offered under LGPL-3.0-or-later or MPL-2.0: Raven takes MPL-2.0.
     "priority-queue": {"leave": ("LGPL-3.0-or-later.txt",)},
     # The Unicode tables its source carries.
     "regex-syntax": {"add": ("src/unicode_tables/LICENSE-UNICODE",)},
+    # The Apple licence of documentation comments it adapts: comments are not
+    # compiled in.
+    "security-framework": {"leave": ("THIRD_PARTY",)},
     "ring": {
         "add": (
             "third_party/fiat/LICENSE",
@@ -170,6 +196,10 @@ INSIDE: Dict[str, Dict[str, Tuple[str, ...]]] = {
 
 # A crate offered under several licences of which one is left out above: the one Raven takes.
 TAKEN: Dict[str, str] = {"priority-queue": "MPL-2.0"}
+
+# Raven's own crates come under this licence (LICENSE, NOTICE): a path crate
+# under another one is someone else's, and belongs in node/third_party.
+RAVEN_LICENCE = "AGPL-3.0-or-later"
 
 # Crates that link or build code that is not Rust, and what that code is:
 #   inside  a C library compiled into the program; its texts are the crate's
@@ -208,12 +238,90 @@ NATIVE_BUILD_TOOLS = frozenset(
 
 LICENCE_NAME = re.compile(
     r"^(?:(?:LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)(?:[-_.].*)?"
-    r"|(?:MIT|Apache-2\.0|MPL-2\.0|BSD-[0-9]-Clause|ISC|Zlib|0BSD|Unicode-3\.0|CC0-1\.0|BSL-1\.0"
+    r"|(?:MIT|MIT-0|Apache-2\.0|MPL-2\.0|BSD-[0-9]-Clause|ISC|Zlib|0BSD|Unicode-3\.0|Unicode-DFS-2016"
+    r"|CC0-1\.0|CC-BY(?:-SA)?-[0-9.]+|BSL-1\.0|LLVM-exception|APSL-2\.0|EPL-2\.0|OFL-1\.1"
     r"|L?GPL-[0-9.]+(?:-only|-or-later)?)(?:\.txt|\.md)?)$",
     re.I,
 )
+# A word that makes any other file name a licence file too (MIT-LICENSE,
+# THIRD_PARTY, PATENTS, COPYING3, SQLCIPHER_LICENSE ...).
+LICENCE_WORD = re.compile(r"licen[cs]e|copying|notice|copyright|patents?|third[-_. ]?party", re.I)
 # A file with a licence's name that is code or settings, not a text.
 NOT_A_TEXT = (".rs", ".sh", ".py", ".yml", ".yaml", ".toml", ".json", ".c", ".h", ".js")
+
+# Words the whole text of a licence holds: they tell a licence text from a
+# file that only names one (siphasher 1.0.3 has only such a file). A crate
+# under a licence this does not name stops the script.
+TEXT_WORDS: Dict[str, Tuple[str, ...]] = {
+    "MIT": ("permission is hereby granted, free of charge, to any person obtaining a copy of this software",),
+    "MIT-0": ("permission is hereby granted, free of charge, to any person obtaining a copy of this software",),
+    "Apache-2.0": ("apache license", "terms and conditions for use, reproduction, and distribution"),
+    "BSD-2-Clause": ("redistribution and use in source and binary forms",),
+    "BSD-3-Clause": ("redistribution and use in source and binary forms",),
+    "ISC": ("permission to use, copy, modify, and",),
+    "0BSD": ("permission to use, copy, modify, and",),
+    "Zlib": ("altered source versions must be plainly marked",),
+    "MPL-2.0": ("mozilla public license", "2.0"),
+    "Unicode-3.0": ("unicode", "copyright and permission notice"),
+    "Unicode-DFS-2016": ("unicode", "copyright and permission notice"),
+    "Unlicense": ("free and unencumbered software released into the public domain",),
+    "CC0-1.0": ("cc0 1.0 universal",),
+    "BSL-1.0": ("boost software license",),
+    "LGPL-3.0-or-later": ("gnu lesser general public license",),
+}
+QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
+
+# A licence grant inside a Rust source file, by its kind: the file carries a
+# notice of its own (Dmitry Vyukov's queue in futures-channel, the musl and
+# FreeBSD code in libm). Such a notice is the crate's own when the crate comes
+# under a licence of that kind (KIND_LICENCES) and the texts of the crate name
+# every copyright holder the notice names; any other stops the script, unless
+# NOTICES says what it is.
+GRANTS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
+    ("MIT", re.compile(r"permission is hereby granted, free of charge", re.I)),
+    ("BSD", re.compile(r"redistribution and use in source and binary forms", re.I)),
+    ("ISC", re.compile(r"permission to use, copy, modify", re.I)),
+    ("Zlib", re.compile(r"provided ['‘’\"]?as[- ]is['‘’\"]?, without any express or implied", re.I)),
+    ("GPL", re.compile(r"gnu (?:lesser |library |affero )?general public license", re.I)),
+)
+KIND_LICENCES: Dict[str, Tuple[str, ...]] = {
+    "MIT": ("MIT", "MIT-0"),
+    "BSD": ("BSD-2-Clause", "BSD-3-Clause"),
+    "ISC": ("ISC", "0BSD"),
+    "Zlib": ("Zlib",),
+    "GPL": ("GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "LGPL-2.1-only",
+            "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "AGPL-3.0-only", "AGPL-3.0-or-later"),
+}
+# Rust source files with a notice that is not the crate's own (fnmatch
+# patterns, from the crate's folder):
+#   add    the notice goes with the crate: the file is compiled in
+#   leave  it does not: the file is not compiled in, or the notice is of a
+#          licence Raven does not take
+# Only the .rs files of crates in the programs are read (tests, benches and
+# examples aside); C code inside a crate is INSIDE's, by its library's files.
+NOTICES: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    # Dmitry Vyukov's queue under BSD-2-Clause, in futures::channel::mpsc.
+    "futures-channel": {"add": ("src/mpsc/queue.rs",)},
+    # musl and FreeBSD's msun: Sun Microsystems, David Schultz and others.
+    "libm": {"add": ("src/*",)},
+    # A file of two authors where the crate's licence names one.
+    "memoffset": {"add": ("src/raw_field.rs",)},
+    # powf of FreeBSD's msun: Sun Microsystems.
+    "minimal-lexical": {"add": ("src/libm.rs",)},
+    # Notices of the LGPL, which Raven does not take (TAKEN).
+    "priority-queue": {"leave": ("src/*",)},
+    # Files of other authors than the licence names, and a part of the Rust
+    # standard library (MIT).
+    "ring": {"add": ("src/debug.rs", "src/digest/sha1.rs", "src/limb.rs", "src/polyfill/slice.rs")},
+    "rustls-webpki": {"add": ("src/crl/mod.rs", "src/subject_name/mod.rs")},
+    # The date code of musl: Rich Felker and others.
+    "tracing-subscriber": {"add": ("src/fmt/time/datetime.rs",)},
+    # Compiled only with its nom feature, which no release turns on today:
+    # carried all the same, so a release that turns it on has it.
+    "unsigned-varint": {"add": ("src/nom.rs",)},
+}
+# Where a copyright line names its holders.
+COPYRIGHT_LINE = re.compile(r"\bcopyright\b\s*(?:\(c\)|©)|\bcopyright\b[^\n]{0,12}\d{4}", re.I)
 
 MIT = """Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -243,6 +351,73 @@ Its source says:
        May you do good and not evil.
        May you find forgiveness for yourself and forgive others.
        May you share freely, never taking more than you give."""
+
+# The Rust standard library is in every Rust program. Its own code comes
+# under MIT OR Apache-2.0, its Unicode tables (library/core/src/unicode)
+# under this licence; the year is the one the toolchain gives for that
+# folder in share/doc/rust/COPYRIGHT-library.html (1.98.0: 1991-2024; the
+# 1991-2023 there is unicode-ident's).
+UNICODE = """UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2024 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder."""
+
+# Crates of other authors inside the standard library. An official toolchain
+# builds them from /rust/deps/<name>-<version>, and `scan` finds them in the
+# programs by that path. Each is offered under more than one licence; this
+# is the one Raven takes: Apache-2.0, whose text the standard library's entry
+# gives (none of them has a NOTICE file), or one that asks for no notice. A
+# crate this does not name stops `scan`: a new toolchain cannot bring code in
+# without its terms.
+STD_DEPS: Dict[str, str] = {
+    "addr2line": "Apache-2.0",  # Apache-2.0 OR MIT
+    "adler2": "Apache-2.0",  # 0BSD OR MIT OR Apache-2.0
+    "cfg-if": "Apache-2.0",  # MIT OR Apache-2.0
+    "gimli": "Apache-2.0",  # MIT OR Apache-2.0
+    "hashbrown": "Apache-2.0",  # MIT OR Apache-2.0
+    "libc": "Apache-2.0",  # MIT OR Apache-2.0
+    "memchr": "Unlicense",  # Unlicense OR MIT
+    "miniz_oxide": "Apache-2.0",  # MIT OR Zlib OR Apache-2.0
+    "object": "Apache-2.0",  # Apache-2.0 OR MIT
+    "rustc-demangle": "Apache-2.0",  # MIT/Apache-2.0
+}
+# The licences above that ask for no notice in a program.
+NO_NOTICE = frozenset(("Unlicense", "0BSD", "CC0-1.0"))
 
 TREE_FORMAT = "{p}|{l}|{r}|{f}"
 SELECT_WITH_VALUE = ("-p", "--package", "--features", "-F", "--exclude")
@@ -313,6 +488,24 @@ def host_target() -> str:
         if line.startswith("host: "):
             return line[6:].strip()
     raise Stop("rustc -vV names no host; name the target with --target")
+
+
+def rust_version(manifest_dir: Path) -> str:
+    """The version of the Rust toolchain cargo uses in a folder (rustup picks it there), whose standard
+    library goes into the programs; empty when rustc does not answer."""
+    try:
+        out = subprocess.run(
+            [os.environ.get("RUSTC") or "rustc", "-V"],
+            cwd=manifest_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+    found = re.match(r"rustc (\d+\.\d+\.\d+\S*)", out.stdout.strip())
+    return found.group(1) if found else ""
 
 
 def cargo_tree(build: Build, target: str, edges: str) -> str:
@@ -415,7 +608,117 @@ def build_dependencies(manifest_text: str) -> Set[str]:
 
 
 def is_licence_name(name: str) -> bool:
-    return bool(LICENCE_NAME.match(name)) and not name.lower().endswith(NOT_A_TEXT)
+    if name.lower().endswith(NOT_A_TEXT):
+        return False
+    return bool(LICENCE_NAME.match(name) or LICENCE_WORD.search(name))
+
+
+def plain_words(text: str) -> str:
+    """A text as TEXT_WORDS reads it: lower case, plain quotes, single spaces."""
+    return re.sub(r"\s+", " ", text.translate(QUOTES)).lower()
+
+
+def held(licence: str, bodies: Sequence[str]) -> Tuple[bool, Set[str]]:
+    """(whether the texts hold one of the ways a licence expression offers in full, the licences
+    TEXT_WORDS has no words for). An exception (WITH) only gives more rights: its licence decides."""
+    plain = [plain_words(body) for body in bodies]
+    unknown: Set[str] = set()
+    for way in alternatives(licence):
+        whole = True
+        for name in way:
+            words = TEXT_WORDS.get(name.split(" WITH ")[0])
+            if words is None:
+                unknown.add(name)
+                whole = False
+            elif not any(all(word in text for word in words) for text in plain):
+                whole = False
+        if whole:
+            return True, set()
+    return False, unknown
+
+
+def notice_block(lines: Sequence[str], at: int) -> str:
+    """The comment that holds line `at` of a source file, without its comment marks."""
+    opened = None
+    for i in range(at, -1, -1):
+        if i != at and "*/" in lines[i]:
+            break
+        if "/*" in lines[i]:
+            opened = i
+            break
+    body: List[str] = []
+    if opened is not None:
+        closed = next((j for j in range(at, len(lines)) if "*/" in lines[j]), len(lines) - 1)
+        for line in lines[opened : closed + 1]:
+            text = re.sub(r"\*+/\s*$", "", re.sub(r"^\s*/\*+!?", "", line))
+            text = re.sub(r"^\s*\*(?!/)", "", text)
+            body.append(text[1:].rstrip() if text.startswith(" ") else text.rstrip())
+    else:
+
+        def mark(line: str) -> str:
+            found = re.match(r"\s*(///|//!|//)", line)
+            return found.group(1) if found else ""
+
+        kind = mark(lines[at])
+        first = last = at
+        while kind and first > 0 and mark(lines[first - 1]) == kind:
+            first -= 1
+        while kind and last + 1 < len(lines) and mark(lines[last + 1]) == kind:
+            last += 1
+        body = [re.sub(r"^\s*(?:///|//!|//) ?", "", line).rstrip() for line in lines[first : last + 1]]
+    while body and not body[0].strip():
+        body.pop(0)
+    while body and not body[-1].strip():
+        body.pop()
+    return "\n".join(body)
+
+
+def notice_holders(block: str) -> List[str]:
+    """The copyright holders a notice names, as plain_words writes them."""
+    holders = []
+    for line in block.splitlines():
+        if not COPYRIGHT_LINE.search(line):
+            continue
+        who = re.sub(r"(?i)^.*?\bcopyright\b\s*(?:\(c\)|©)?\s*", "", line)
+        who = re.sub(r"^(?:\d{4}(?:\s*[-–,]\s*\d{2,4})*\s*,?\s*)+", "", who)
+        who = re.sub(r"(?i)^by\s+", "", who)
+        who = re.sub(r"<[^>]*>", "", who)
+        who = re.sub(r"(?i)all rights reserved.*$", "", who)
+        who = re.sub(r"(?i)\bet al\b\.?", "", who)
+        who = who.strip(" .,;:*/-")
+        if who:
+            holders.append(plain_words(who))
+    return holders
+
+
+_GRANTS_IN: Dict[Path, List[Tuple[str, str, str]]] = {}
+
+
+def grants_in(folder: Path) -> List[Tuple[str, str, str]]:
+    """(file, kind, notice) for each Rust source file of a crate that grants a licence (GRANTS): its
+    first grant of each kind. Tests, benches, examples and build.rs are not in the programs."""
+    if folder in _GRANTS_IN:
+        return _GRANTS_IN[folder]
+    found: List[Tuple[str, str, str]] = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("target", "tests", "benches", "examples"))
+        for name in sorted(files):
+            path = Path(root) / name
+            relative = path.relative_to(folder).as_posix()
+            if not name.endswith(".rs") or relative == "build.rs":
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            lines = None
+            for kind, grant in GRANTS:
+                match = grant.search(text)
+                if match:
+                    lines = lines if lines is not None else text.splitlines()
+                    found.append((relative, kind, notice_block(lines, text.count("\n", 0, match.start()))))
+    _GRANTS_IN[folder] = found
+    return found
 
 
 def copyright_lines(folder: Path) -> List[str]:
@@ -510,6 +813,7 @@ class Listing:
         self._program: Dict[Tuple[str, str, Optional[str]], Crate] = {}
         self._locks: Dict[Tuple[str, str, Optional[str]], str] = {}
         self._apache: Optional[str] = None
+        self.rust_version = ""
 
     def text_key(self, body: str) -> str:
         key = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
@@ -581,6 +885,11 @@ class Listing:
         bodies = []
         if "MIT" in wanted:
             notices = copyright_lines(folder)
+            # And those of a licence file that only names the licence (siphasher's COPYING).
+            for path in sorted(p for p in folder.iterdir() if p.is_file() and is_licence_name(p.name)):
+                for line in read_text(path).splitlines():
+                    if re.match(r"\s*copyright\b", line, re.I) and COPYRIGHT_LINE.search(line) and line.strip() not in notices:
+                        notices.append(line.strip())
             if not notices:
                 holders = ", ".join(authors(manifest(folder))) or f"The {crate.name} authors"
                 notices = [f"Copyright (c) {holders}"]
@@ -660,7 +969,8 @@ class Listing:
 
     def add_crate(self, crate: Crate, part: str, registry: Dict[str, Path], lock: str) -> None:
         who = f"{crate.name} {crate.version}"
-        note = fork = ""
+        notes: List[str] = []
+        fork = ""
         if crate.source is None:
             folder = registry.get(f"{crate.name}-{crate.version}")
             if folder is None:
@@ -669,7 +979,14 @@ class Listing:
         elif crate.is_path:
             parts = [p for p in re.split(r"[\\/]+", crate.source) if p]
             if "third_party" not in parts[:-1]:
-                return  # Raven's own crate
+                if crate.licence == RAVEN_LICENCE:
+                    return  # Raven's own crate
+                self.problems.append(
+                    f"{who} is built from its own folder and comes under {crate.licence or 'no licence named'}, not "
+                    f"Raven's licence ({RAVEN_LICENCE}): another author's crate goes in node/third_party, named in "
+                    "forks.json"
+                )
+                return
             folder = Path(crate.source)
             forks, own = third_party_record(folder.parent)
             self.fork_folders |= forks
@@ -682,22 +999,77 @@ class Listing:
                 )
                 return
             fork = folder.name
-            note = f"With a change for Raven: the source is in node/third_party/{fork} of raven-core."
+            notes.append(f"With a change for Raven: the source is in node/third_party/{fork} of raven-core.")
         else:
             self.problems.append(f"{who} comes from {crate.source}: this script has no rule for such a source")
             return
-        bodies = self.crate_texts(crate, folder) or self.standard_texts(crate, folder)
+        bodies = self.crate_texts(crate, folder)
+        if not held(crate.licence, bodies)[0]:
+            # No licence file, or files that only name the licence (siphasher): the standard texts it names.
+            bodies += [body for body in self.standard_texts(crate, folder) if body not in bodies]
         if not bodies:
             self.problems.append(
                 f"{who} ({crate.licence or 'no licence named'}) has no licence text: no licence file in the "
                 "crate, and no standard text fits its licence"
             )
+        else:
+            whole, unknown = held(crate.licence, bodies)
+            if unknown:
+                self.problems.append(
+                    f"{who} comes under {', '.join(sorted(unknown))}: TEXT_WORDS has no words to know its text by"
+                )
+            elif not whole:
+                self.problems.append(
+                    f"{who} ({crate.licence or 'no licence named'}): its licence files hold the whole text of none "
+                    "of the licences it offers, and no standard text fits"
+                )
         self.native_check(crate, folder)
-        if crate.name in TAKEN:
-            note = f"Offered under either licence. Raven takes it under {TAKEN[crate.name]}."
-        self.add_entry(crate.name, crate.version, crate.licence, crate.repository, bodies, part, note, fork)
+        if part == "program":
+            notices = self.source_notices(crate, folder, bodies)
+            if notices:
+                bodies += notices
+                notes.append("With the notices of other authors that its source files carry.")
+        taken = TAKEN.get(crate.name)
+        if taken:
+            notes.append(f"Offered under either licence. Raven takes it under {taken}.")
+        ways = alternatives(crate.licence)
+        if not fork and (taken == "MPL-2.0" or (ways and all("MPL-2.0" in way for way in ways))):
+            notes.append(
+                "MPL-2.0 asks that its source can be had: "
+                f"https://crates.io/crates/{crate.name}/{crate.version} (the source cargo builds)."
+            )
+        self.add_entry(crate.name, crate.version, crate.licence, crate.repository, bodies, part, " ".join(notes), fork)
         if part == "program":
             self.bundled_c(crate, folder, registry, lock)
+
+    def source_notices(self, crate: Crate, folder: Path, bodies: Sequence[str]) -> List[str]:
+        """The notices of other authors in the Rust source of a crate in the programs (GRANTS, NOTICES)."""
+        who = f"{crate.name} {crate.version}"
+        rule = NOTICES.get(crate.name, {})
+        add, leave = rule.get("add", ()), rule.get("leave", ())
+        names = {name.split(" WITH ")[0] for way in alternatives(crate.licence) for name in way}
+        texts = plain_words("\n".join(bodies))
+        notices: List[str] = []
+        used: Set[str] = set()
+        for relative, kind, notice in grants_in(folder):
+            pattern = next((p for p in add + leave if fnmatch.fnmatchcase(relative, p)), None)
+            if pattern is not None:
+                used.add(pattern)
+                if pattern in add and notice and notice not in notices:
+                    notices.append(notice)
+                continue
+            strangers = [holder for holder in notice_holders(notice) if holder not in texts]
+            if names & set(KIND_LICENCES[kind]) and not strangers:
+                continue  # the crate's own licence
+            why = f"names {', '.join(strangers)}" if strangers else f"grants a {kind} licence"
+            self.problems.append(
+                f"{who}: {relative} carries a licence notice that is not the crate's own (it {why}): say in "
+                "NOTICES whether it is compiled in (add) or not (leave)"
+            )
+        for pattern in add + leave:
+            if pattern not in used:
+                self.problems.append(f"{who}: NOTICES names {pattern}, and no file there carries a notice")
+        return notices
 
     def add_build(self, build: Build, full: str, linked: str, lock: str) -> None:
         """One cargo command of the release: `full` is its tree with normal edges, `linked` the same without macro crates."""
@@ -729,13 +1101,12 @@ class Listing:
         if self._program:
             self.add_entry(
                 "Rust standard library",
-                "",
-                "MIT OR Apache-2.0",
+                self.rust_version,
+                "(MIT OR Apache-2.0) AND Unicode-3.0",
                 "https://github.com/rust-lang/rust",
-                ["Copyright (c) The Rust Project Contributors\n\n" + MIT, self.apache()],
+                ["Copyright (c) The Rust Project Contributors\n\n" + MIT, self.apache(), UNICODE],
                 "program",
-                note="Compiled into every Rust program by the Rust toolchain. The notices of its own parts are "
-                "in that toolchain: share/doc/rust/COPYRIGHT-library.html.",
+                note=std_note(),
             )
         self.entries.sort(key=lambda e: (e["part"] != "program", e["name"].lower(), e["version"]))
         used = [key for entry in self.entries for key in entry["texts"]]
@@ -811,6 +1182,29 @@ class Listing:
         return "\n".join(out) + "\n"
 
 
+def std_note() -> str:
+    """What the entry of the Rust standard library says about the code of other authors inside it (STD_DEPS)."""
+
+    def words(names: List[str]) -> str:
+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+    by_licence: Dict[str, List[str]] = {}
+    for name in sorted(STD_DEPS):
+        by_licence.setdefault(STD_DEPS[name], []).append(name)
+    taken = []
+    for licence in sorted(by_licence, key=lambda licence: (licence != "Apache-2.0", licence)):
+        why = ", which asks for no notice" if licence in NO_NOTICE else ""
+        the = "the " if licence == "Unlicense" else ""
+        taken.append(f"{words(by_licence[licence])} under {the}{licence}{why}")
+    return (
+        "Compiled into every Rust program by the Rust toolchain; its Unicode tables come under the Unicode "
+        "licence. It holds crates of other authors too, each offered under more than one licence: Raven takes "
+        + "; ".join(taken)
+        + ". The version is that of the Rust toolchain the release is built with; that toolchain describes the "
+        "licences of its standard library in share/doc/rust/COPYRIGHT-library.html."
+    )
+
+
 def third_party_record(third_party: Path) -> Tuple[Set[str], Set[str]]:
     """(the forks, Raven's own folders) of a third_party folder, as its forks.json says. A raven-core from
     before November 2026 has no forks.json: there a crate of third_party is Raven's own when its manifest
@@ -840,8 +1234,10 @@ def make_listing(
     label: str = "",
     tree: Callable[[Build, str, str], str] = cargo_tree,
     registry: Optional[Dict[str, Path]] = None,
+    rust: Optional[str] = None,
 ) -> Listing:
     listing = Listing(target, label)
+    listing.rust_version = rust_version(builds[0].manifest_dir) if rust is None and builds else (rust or "")
     trees = [(b, tree(b, target, "normal"), tree(b, target, "no-build,no-dev,no-proc-macro")) for b in builds]
     registry = registry_folders() if registry is None else registry  # after cargo has unpacked what it read
     for build, full, linked in trees:
@@ -910,21 +1306,42 @@ def unit_graph(build: Build, target: str) -> Tuple[Set[Tuple[str, str]], Set[Tup
     return for_target, for_host
 
 
-def verify(builds: Sequence[Build], target: str, name: str) -> bool:
-    listing = make_listing(builds, target)
+def unit_problems(
+    linked: Set[Tuple[str, str]],
+    build_time: Set[Tuple[str, str]],
+    for_target: Set[Tuple[str, str]],
+    for_host: Set[Tuple[str, str]],
+) -> List[str]:
+    """Where the two lists and what cargo compiles part: the first list must be exactly what is compiled
+    for the target, and the second one built for the build machine."""
+    problems = []
+    if not for_target:
+        problems.append("cargo compiles nothing for the target: the unit graph is empty")
+    for crate in sorted(for_target - linked):
+        problems.append(f"cargo compiles {crate[0]} {crate[1]} for the target and the list does not have it")
+    for crate in sorted(linked - for_target):
+        problems.append(f"the list says {crate[0]} {crate[1]} is in the programs and cargo does not compile it for the target")
+    for crate in sorted(build_time - for_host):
+        problems.append(f"the list says {crate[0]} {crate[1]} is used to build and cargo does not build it")
+    return problems
+
+
+def verify(
+    builds: Sequence[Build],
+    target: str,
+    name: str,
+    tree: Callable[[Build, str, str], str] = cargo_tree,
+    graph: Callable[[Build, str], Tuple[Set[Tuple[str, str]], Set[Tuple[str, str]]]] = unit_graph,
+    registry: Optional[Dict[str, Path]] = None,
+) -> bool:
+    listing = make_listing(builds, target, tree=tree, registry=registry, rust=None if tree is cargo_tree else "")
     for_target: Set[Tuple[str, str]] = set()
     for_host: Set[Tuple[str, str]] = set()
     for build in builds:
-        compiled, tools = unit_graph(build, target)
+        compiled, tools = graph(build, target)
         for_target |= compiled
         for_host |= tools
-    problems = []
-    for crate in sorted(for_target - listing.linked):
-        problems.append(f"cargo compiles {crate[0]} {crate[1]} for the target and the list does not have it")
-    for crate in sorted(listing.linked - for_target):
-        problems.append(f"the list says {crate[0]} {crate[1]} is in the programs and cargo does not compile it for the target")
-    for crate in sorted(listing.build_time - for_host):
-        problems.append(f"the list says {crate[0]} {crate[1]} is used to build and cargo does not build it")
+    problems = unit_problems(listing.linked, listing.build_time, for_target, for_host)
     for problem in problems:
         print(f"third_party_licences: {name}: {problem}", file=sys.stderr)
     state = "FAIL" if problems else "ok"
@@ -942,18 +1359,23 @@ CRATE_PATH = re.compile(
     rb"([A-Za-z0-9_][A-Za-z0-9_-]{0,63})-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]{0,40})?)[/\\]"
 )
 FORK_PATH = re.compile(rb"third_party[/\\]([A-Za-z0-9_.+-]{1,80})[/\\]")
+STD_PATH = re.compile(
+    rb"/rust/deps[/\\]([A-Za-z0-9_][A-Za-z0-9_-]{0,63})-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]{0,40})?)[/\\]"
+)
 
 
-def named_in(path: Path) -> Tuple[Set[Tuple[str, str]], Set[str]]:
-    """(crates of the cargo registry, folders named third_party/<folder>) whose source files a program names.
-    cargo compiles the forks by their path from node/, so their folder is all a program has of them; a crate
-    with a third_party folder of its own (aws-lc-sys) gives names here too."""
+def named_in(path: Path) -> Tuple[Set[Tuple[str, str]], Set[str], Set[Tuple[str, str]]]:
+    """(crates of the cargo registry, folders named third_party/<folder>, crates inside the Rust standard
+    library) whose source files a program names. cargo compiles the forks by their path from node/, so their
+    folder is all a program has of them; a crate with a third_party folder of its own (aws-lc-sys) gives names
+    here too."""
     if path.stat().st_size == 0:
-        return set(), set()
+        return set(), set(), set()
     with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
         crates = {(m.group(1).decode(), m.group(2).decode()) for m in CRATE_PATH.finditer(data)}
         folders = {m.group(1).decode() for m in FORK_PATH.finditer(data)}
-    return crates, folders
+        std = {(m.group(1).decode(), m.group(2).decode()) for m in STD_PATH.finditer(data)}
+    return crates, folders, std
 
 
 def scan(list_file: Path, programs: Sequence[Path], at_least: int) -> bool:
@@ -963,9 +1385,11 @@ def scan(list_file: Path, programs: Sequence[Path], at_least: int) -> bool:
     other_forks = set(data.get("other_forks", []))
     ok = True
     found_all: Set[Tuple[str, str]] = set()
+    std_all: Set[Tuple[str, str]] = set()
     for program in programs:
-        crates, folders = named_in(program)
+        crates, folders, std = named_in(program)
         found_all |= crates
+        std_all |= std
         unlisted = sorted(crates - listed)
         for name, version in unlisted[:20]:
             print(f"third_party_licences: {program.name} holds {name} {version}, which the list does not have", file=sys.stderr)
@@ -978,11 +1402,30 @@ def scan(list_file: Path, programs: Sequence[Path], at_least: int) -> bool:
                 file=sys.stderr,
             )
             ok = False
-        print(f"{program.name}: names {len(crates)} crates of the registry and {len(folders & forks)} of node/third_party")
+        for name, version in sorted(std):
+            if name not in STD_DEPS:
+                print(
+                    f"third_party_licences: the Rust standard library in {program.name} holds {name} {version}, "
+                    "which STD_DEPS does not name (say there under which licence Raven takes it)",
+                    file=sys.stderr,
+                )
+                ok = False
+        print(
+            f"{program.name}: names {len(crates)} crates of the registry, {len(folders & forks)} of "
+            f"node/third_party and {len(std)} inside the Rust standard library"
+        )
     if len(found_all) < at_least:
         print(
             f"third_party_licences: the programs name {len(found_all)} crates, fewer than {at_least}: "
             "are these the release programs?",
+            file=sys.stderr,
+        )
+        ok = False
+    if at_least > 0 and not std_all:
+        print(
+            "third_party_licences: the programs name no crate inside the Rust standard library: a toolchain "
+            "that is not an official one (those build it from /rust/deps) has a standard library STD_DEPS "
+            "does not know",
             file=sys.stderr,
         )
         ok = False
@@ -1025,6 +1468,12 @@ def self_test() -> int:
         except Stop:
             pass
 
+    expect(
+        joined(["write", "--select", "--workspace", "--label", "-x", "--out", "f", "--select"])
+        == ["write", "--select=--workspace", "--label=-x", "--out", "f", "--select"],
+        "a selection of one word is still a value",
+    )
+
     # Manifests.
     text = (
         '[package]\nname = "x"\nlinks = "z"\nauthors = [\n    "Ada <a@example.org>",\n    "Bo",\n]\n'
@@ -1038,6 +1487,59 @@ def self_test() -> int:
     expect(is_licence_name("license-apache-2.0") and is_licence_name("LICENSE.BSD-3-Clause"), "more licence names")
     expect(not is_licence_name("license.yml") and not is_licence_name("copying.rs"), "code is no licence text")
     expect(not is_licence_name("README.md") and not is_licence_name("AUTHORS"), "other files")
+    for name in ("THIRD_PARTY", "MIT-LICENSE", "foo.LICENSE", "PATENTS", "COPYING3", "LICENSE2", "Unicode-DFS-2016.txt", "LLVM-exception.txt"):
+        expect(is_licence_name(name), f"{name} is a licence file too")
+
+    # The command line: a folder goes with the selections after it, --all with nothing else.
+    parse = lambda *words: make_parser().parse_args(joined(list(words)))  # noqa: E731
+    node = REPO / "node"
+    paired = builds_of(parse("write", "--manifest-dir", str(node), "--select", "-p a", "--select", "-p b", "--out", "f"))
+    expect([(b.manifest_dir, b.select) for b in paired] == [(node.resolve(), "-p a"), (node.resolve(), "-p b")], "--manifest-dir names the folder")
+    with tempfile.TemporaryDirectory() as temp:
+        other = Path(temp).resolve()
+        (other / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        mixed = builds_of(parse("write", "--select", "-p a", "--manifest-dir", str(other), "--select", "-p b", "--out", "f"))
+        expect(
+            [(b.manifest_dir, b.select) for b in mixed] == [(node.resolve(), "-p a"), (other, "-p b")],
+            "a selection goes with the --manifest-dir before it, and with node/ when there is none",
+        )
+    for words, why in (
+        (("write", "--select", "-p a", "--manifest-dir", str(node), "--out", "f"), "a --manifest-dir with no --select after it"),
+        (("check",), "no selection"),
+    ):
+        try:
+            builds_of(parse(*words))
+            failures.append(f"{why} is taken")
+        except Stop:
+            pass
+    with open(os.devnull, "w") as quiet:
+        saved = sys.stderr
+        sys.stderr = quiet
+        try:
+            all_and_more = main(["check", "--all", "--select", "-p a"])
+        finally:
+            sys.stderr = saved
+    expect(all_and_more == 2, "--all with a selection stops")
+
+    # verify's comparison.
+    a, b, c = ("a", "1.0.0"), ("b", "1.0.0"), ("c", "1.0.0")
+    expect(unit_problems({a}, {b}, {a}, {b, c}) == [], "the lists as cargo compiles them")
+    expect(len(unit_problems({a}, set(), {a, b}, set())) == 1, "a crate cargo compiles that the list does not have")
+    expect(len(unit_problems({a, b}, set(), {a}, set())) == 1, "a crate the list has that cargo does not compile")
+    expect(len(unit_problems({a}, {c}, {a}, set())) == 1, "a crate used to build that cargo does not build")
+    expect(unit_problems(set(), set(), set(), set()) != [], "an empty unit graph is no proof")
+
+    # The release scripts write the list for their own cargo build line.
+    tool = 'python3 -I "$HERE/third_party_licences.py" write'
+    planted = {
+        "same.sh": f'cargo build --release --locked -p a -p b\n{tool} --select "-p a -p b" --out x\n',
+        "other.sh": f'cargo build --release -p a -p b\n{tool} --select "-p a" --out x\n',
+        "none.sh": "cargo build --release -p a\n",
+        "gone.sh": None,
+    }
+    found = dict(release_script_problems(planted))
+    expect("same.sh" not in found, f"the same selection: {found.get('same.sh')}")
+    expect("other.sh" in found and "none.sh" in found and "gone.sh" in found, f"another selection, none, no script: {found}")
     expect(unit_package("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.2") == ("serde", "1.0.2"), "unit id")
     expect(unit_package("path+file:///w/node/crates/ash#0.1.1") == ("ash", "0.1.1"), "unit id of a path crate")
     expect(unit_package("path+file:///w/third_party/x-raven#x@0.3.8+r") == ("x", "0.3.8+r"), "unit id with a name")
@@ -1061,17 +1563,48 @@ def self_test() -> int:
                 (folder / rel).write_text(body, encoding="utf-8")
             return folder
 
-        crate("with-file-1.0.0", {"LICENSE-MIT": "Copyright (c) A\r\n\r\nMIT words  \r\n", "LICENSE-APACHE": "Apache words\n"})
-        crate("twin-2.0.0", {"LICENSE-MIT": "Copyright (c) A\n\nMIT words\n"})
+        mit_words = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software"
+        crate("with-file-1.0.0", {"LICENSE-MIT": f"Copyright (c) A\r\n\r\n{mit_words}  \r\n", "LICENSE-APACHE": "Apache words\n"})
+        crate("twin-2.0.0", {"LICENSE-MIT": f"Copyright (c) A\n\n{mit_words}\n"})
         crate("no-file-0.3.0", {"src/lib.rs": "// Copyright 2020 Parity\n//\n// Permission ...\nfn x() {}\n"})
         crate("no-file-authors-0.3.1", {}, 'authors = ["The Tor Project, Inc.", "Nick <n@example.org>"]\n')
         crate("no-file-nobody-0.3.2", {})
         crate("no-text-0.4.0", {})
         crate("half-0.4.1", {})
         crate("deep-0.5.0", {"LICENSE": "deep top\n", "vendor/zlib/LICENSE": "zlib inside\n", ".github/LICENSE": "hidden\n"})
-        crate("zstd-sys-2.0.0", {"LICENSE": "bindings\n", "zstd/LICENSE": "zstd BSD\n", "zstd/COPYING": "GPL words\n"})
+        bsd_words = "Redistribution and use in source and binary forms, with or without modification"
+        crate("zstd-sys-2.0.0", {"LICENSE": "bindings\n", "zstd/LICENSE": f"zstd BSD\n{bsd_words}\n", "zstd/COPYING": "GPL words\n"})
         crate("regex-syntax-0.8.0", {"LICENSE-MIT": "regex\n"})
-        crate("priority-queue-2.0.0", {"MPL-2.0.txt": "MPL words\n", "LGPL-3.0-or-later.txt": "LGPL words\n"})
+        crate(
+            "priority-queue-2.0.0",
+            {
+                "MPL-2.0.txt": "MPL words\nMozilla Public License Version 2.0\n",
+                "LGPL-3.0-or-later.txt": "LGPL words\n",
+                "src/lib.rs": "// Copyright 2017 G\n// under the GNU Lesser General Public License\nfn x() {}\n",
+            },
+        )
+        # A licence file that only names the licences (siphasher 1.0.3), and others that hold too little.
+        pointer = "Copyright 2016 Frank.\n\nLicensed under the Apache License, Version 2.0 <LICENSE-APACHE> or the MIT license.\n"
+        crate("pointer-1.0.3", {"COPYING": pointer})
+        crate("bsd-pointer-1.0.0", {"LICENSE": "See the BSD licence.\n"})
+        crate("half-file-1.0.0", {"LICENSE-MIT": f"Copyright (c) H\n\n{mit_words}\n"})
+        crate("odd-1.0.0", {"LICENSE": "odd words\n"})
+        # Notices of other authors in the Rust source.
+        vyukov = (
+            "/* Copyright (c) 2010-2011 Dmitry Vyukov. All rights reserved.\n"
+            " * Redistribution and use in source and binary forms, with or without\n"
+            " * modification, are permitted.\n */\n\n//! The queue.\nfn q() {}\n"
+        )
+        crate(
+            "futures-channel-0.3.0",
+            {
+                "LICENSE-MIT": f"Copyright (c) The futures authors\n\n{mit_words}\n",
+                "src/mpsc/queue.rs": vyukov,
+                "src/own.rs": f"// Copyright (c) 2019 The futures authors\n// {mit_words}\nfn o() {{}}\n",
+                "tests/bsd.rs": vyukov,
+            },
+        )
+        crate("stranger-notice-1.0.0", {"LICENSE-MIT": f"Copyright (c) S\n\n{mit_words}\n", "src/q.rs": vyukov})
         crate("newsys-0.1.0", {"LICENSE": "newsys\n"}, 'links = "new"\n')
         crate("ccuser-0.1.0", {"LICENSE": "ccuser\n"}, "[build-dependencies.cc]\nversion = \"1\"\n")
         crate("glib-sys-0.20.0", {"LICENSE": "glib-sys\n"}, 'links = "glib-2.0"\n[build-dependencies.system-deps]\nversion = "7"\n')
@@ -1083,7 +1616,12 @@ def self_test() -> int:
         fork = crate("arti-client-0.47.0-raven", {}, 'authors = ["The Tor Project, Inc."]\n', base=third)
         sqlite = crate(
             "libsqlite3-sys-raven",
-            {"LICENSE": "rusqlite MIT\n", "sqlcipher/LICENSE": "inner copy\n", "sqlite3/sqlite3.h": '#define SQLITE_VERSION        "3.53.2"\n'},
+            {
+                "LICENSE": f"rusqlite MIT\n{mit_words}\n",
+                "sqlcipher/LICENSE": "inner copy\n",
+                "sqlcipher/SQLCIPHER_LICENSE": "inner copy\n",
+                "sqlite3/sqlite3.h": '#define SQLITE_VERSION        "3.53.2"\n',
+            },
             'links = "sqlite3"\n',
             base=third,
         )
@@ -1119,7 +1657,8 @@ def self_test() -> int:
             linked = tree_of(linked_rows)
             full = linked + tree_of(macro_rows)
             build = Build(work, "-p raven-node")
-            return make_listing([build], target, "Test", lambda b, t, edges: full if edges == "normal" else linked, registry)
+            tree = lambda b, t, edges: full if edges == "normal" else linked  # noqa: E731
+            return make_listing([build], target, "Test", tree, registry, rust="1.98.0")
 
         good_rows = [
             (f"raven-core v0.1.1 ({own})", "AGPL-3.0-or-later", ""),
@@ -1131,6 +1670,8 @@ def self_test() -> int:
             ("no-file-nobody v0.3.2", "Zlib OR Apache-2.0 OR MIT", ""),
             ("zstd-sys v2.0.0", "BSD-3-Clause", ""),
             ("priority-queue v2.0.0", "LGPL-3.0-or-later OR MPL-2.0", ""),
+            ("pointer v1.0.3", "MIT/Apache-2.0", ""),
+            ("futures-channel v0.3.0", "MIT OR Apache-2.0", ""),
             ("glib-sys v0.20.0", "MIT", ""),
             (f"arti-client v0.47.0 ({fork})", "MIT OR Apache-2.0", ""),
             (f"libsqlite3-sys v{sqlite_version} ({sqlite})", "MIT", "bundled,bundled_bindings,cc,default"),
@@ -1143,7 +1684,26 @@ def self_test() -> int:
         names = [e["name"] for e in good.entries]
         expect("raven-core" not in by_name and "raven-sqlcipher-profile-guard" not in by_name, "Raven's own crates are not listed")
         expect(good.as_data()["other_forks"] == ["secret-service-2.0.2-raven-noprompt"], "the forks that are not in this release")
-        expect(by_name["priority-queue"].get("note", "").endswith("Raven takes it under MPL-2.0."), "the licence Raven takes is said")
+        queue_note = by_name["priority-queue"].get("note", "")
+        expect("Raven takes it under MPL-2.0." in queue_note, "the licence Raven takes is said")
+        expect("https://crates.io/crates/priority-queue/2.0.0" in queue_note, f"and where its source is, as MPL-2.0 asks: {queue_note}")
+        expect("crates.io" not in by_name["with-file"].get("note", ""), "only for MPL-2.0")
+        expect(not (good.linked & good.build_time), "no crate is in both lists")
+        same_tree = tree_of(good_rows)
+        fake_tree = lambda b, t, edges: same_tree + tree_of(macro_rows) if edges == "normal" else same_tree  # noqa: E731
+        with open(os.devnull, "w") as quiet:
+            saved = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = quiet
+            try:
+                one = [Build(work, "-p raven-node")]
+                target = "x86_64-unknown-linux-gnu"
+                verify_same = verify(one, target, "t", fake_tree, lambda b, t: (set(good.linked), set(good.build_time)), registry)
+                verify_empty = verify(one, target, "t", fake_tree, lambda b, t: (set(), set()), registry)
+                verify_more = verify(one, target, "t", fake_tree, lambda b, t: (good.linked | {("extra", "1.0.0")}, set(good.build_time)), registry)
+            finally:
+                sys.stdout, sys.stderr = saved
+        expect(verify_same and not verify_empty and not verify_more, "verify passes on what cargo compiles, and fails on less or more")
+        expect(by_name["Rust standard library"]["version"] == "1.98.0", "the standard library has the toolchain's version")
         expect(names.count("with-file") == 1, "a crate cargo prints twice is listed once")
         expect(len(by_name["with-file"]["texts"]) == 2, "both licence files of a crate")
         expect(by_name["twin"]["texts"] == by_name["with-file"]["texts"][1:], "the same text is kept once (CRLF and spaces at line ends aside)")
@@ -1153,14 +1713,39 @@ def self_test() -> int:
         expect(text_of("no-file-authors")[0].startswith("Copyright (c) The Tor Project, Inc., Nick\n\n"), "MIT with the authors")
         expect(text_of("no-file-authors")[1].lstrip().startswith("Apache License"), "and the Apache text")
         expect(text_of("no-file-nobody")[0].startswith("Copyright (c) The no-file-nobody authors"), "MIT with no author named")
-        expect(text_of("zstd-sys") == ["bindings", "zstd BSD"], f"INSIDE adds and leaves: {text_of('zstd-sys')}")
-        expect(text_of("priority-queue") == ["MPL words"], "the licence Raven does not take is left out")
+        expect(text_of("zstd-sys") == ["bindings", f"zstd BSD\n{bsd_words}"], f"INSIDE adds and leaves: {text_of('zstd-sys')}")
+        expect(text_of("priority-queue") == ["MPL words\nMozilla Public License Version 2.0"], "the licence Raven does not take is left out, and its notices (NOTICES leave)")
+        pointer_texts = text_of("pointer")
+        expect(
+            len(pointer_texts) == 3 and pointer_texts[0] == pointer.strip() and plain_words(mit_words) in plain_words(pointer_texts[1])
+            and pointer_texts[1].startswith("Copyright 2016 Frank.\n\n") and pointer_texts[2].lstrip().startswith("Apache License"),
+            f"a file that only names the licences gets the standard texts too: {[t[:40] for t in pointer_texts]}",
+        )
+        futures_texts = text_of("futures-channel")
+        expect(
+            futures_texts[-1] == "Copyright (c) 2010-2011 Dmitry Vyukov. All rights reserved.\n"
+            "Redistribution and use in source and binary forms, with or without\nmodification, are permitted.",
+            f"another author's notice in a source file goes with the crate (NOTICES add): {futures_texts[-1]!r}",
+        )
+        expect(len(futures_texts) == 2, "and only that one: not the crate's own notice, not a test's")
+        expect("notices of other authors" in by_name["futures-channel"].get("note", ""), "and the entry says so")
         expect(by_name["arti-client"].get("fork") == "arti-client-0.47.0-raven", "a fork names its folder")
         expect("change for Raven" in by_name["arti-client"].get("note", ""), "a fork says it is changed")
         expect(by_name["SQLite"]["version"] == "3.53.2" and "public domain" in text_of("SQLite")[0], "SQLite and its version")
         expect("SQLCipher" not in by_name and "OpenSSL" not in by_name, "no SQLCipher and no OpenSSL unless compiled in")
-        expect(text_of("libsqlite3-sys") == ["rusqlite MIT"], "the fork's own text, without the inner SQLCipher copy")
+        expect(text_of("libsqlite3-sys") == [f"rusqlite MIT\n{mit_words}"], "the fork's own text, without the inner SQLCipher copies")
         expect(by_name["Rust standard library"]["part"] == "program", "the Rust standard library is listed")
+        std_texts = text_of("Rust standard library")
+        expect(
+            len(std_texts) == 3 and std_texts[0].startswith("Copyright (c) The Rust Project Contributors\n\n")
+            and std_texts[1].lstrip().startswith("Apache License") and std_texts[2] == UNICODE,
+            "the standard library's texts: MIT, Apache-2.0 and the Unicode licence of its tables",
+        )
+        std_said = by_name["Rust standard library"].get("note", "")
+        expect(
+            "hashbrown" in std_said and "memchr under the Unlicense, which asks for no notice" in std_said,
+            f"and the crates inside it with the licence Raven takes: {std_said}",
+        )
         expect(by_name["derive"]["part"] == "build" and by_name["syn"]["part"] == "build", "macro crates are the second list")
         expect(by_name["twin"]["part"] == "program", "the rest is the first list")
         expect(good.linked >= {("raven-core", "0.1.1"), ("twin", "2.0.0")} and ("syn", "2.0.0") in good.build_time, "what verify compares")
@@ -1200,10 +1785,40 @@ def self_test() -> int:
         expect("ccuser 0.1.0 is built with cc" in problems_of([("ccuser v0.1.0", "MIT", "")]), "an unknown crate built with cc")
         expect("forks.json beside it does not name" in problems_of([(f"stranger v1.0.0 ({stranger})", "MIT", "")]), "a folder of third_party forks.json does not name")
         expect("no rule for such a source" in problems_of([("spqr v1.0.0 (https://example.org/x?rev=1#1)", "MIT", "")]), "a git dependency")
+        expect(
+            "bsd-pointer 1.0.0 (BSD-3-Clause): its licence files hold the whole text of none"
+            in problems_of([("bsd-pointer v1.0.0", "BSD-3-Clause", "")]),
+            "a file that only names a licence no standard text fits stops the script",
+        )
+        expect("half-file 1.0.0 (MIT AND BSD-3-Clause)" in problems_of([("half-file v1.0.0", "MIT AND BSD-3-Clause", "")]), "a file for half an AND")
+        expect("odd 1.0.0 comes under Foo-1.0: TEXT_WORDS has no words" in problems_of([("odd v1.0.0", "Foo-1.0", "")]), "a licence it cannot know")
+        stray = problems_of([("stranger-notice v1.0.0", "MIT", "")])
+        expect(
+            "stranger-notice 1.0.0: src/q.rs carries a licence notice that is not the crate's own (it names dmitry vyukov)" in stray,
+            f"another author's notice that NOTICES does not name stops the script: {stray}",
+        )
+        vendored = work / "vendor" / "vendored"
+        expect(
+            "not Raven's licence" in problems_of([(f"vendored v1.0.0 ({vendored})", "MIT", "")]),
+            "a path crate of another author outside third_party",
+        )
+        expect(problems_of([(f"raven-core v0.1.1 ({own})", "AGPL-3.0-or-later", "")]) == "", "and Raven's own is no problem")
+
+        # Notices and their holders.
+        lines = ["fn a() {}", "// Copyright 2019 A.", "//", "// Permission is hereby granted, free of charge", "fn b() {}"]
+        expect(notice_block(lines, 3) == "Copyright 2019 A.\n\nPermission is hereby granted, free of charge", "a line comment")
+        lines = ["//! Docs.", "/*", " * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.", " * Permission to use", " */", "x"]
+        expect(notice_block(lines, 3) == "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\nPermission to use", "a block comment")
+        expect(notice_holders("Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.") == ["sun microsystems, inc"], "holder with by")
+        expect(notice_holders("Copyright © 2005-2020 Rich Felker, et al.\nCopyright notices are kept.") == ["rich felker"], "holder, and prose")
+        expect(notice_holders("Copyright (c) Meta Platforms, Inc. and affiliates.") == ["meta platforms, inc. and affiliates"], "no year")
+        expect(held("MIT OR Apache-2.0", [f"x {mit_words}"]) == (True, set()), "a text that holds MIT")
+        expect(held("Apache-2.0 WITH LLVM-exception", ["Apache License TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION"])[0], "an exception goes with its licence")
+        expect(held("MIT", ["Licensed under the MIT license."]) == (False, set()), "a pointer is no text")
 
         # A raven-core from before forks.json: the licence in the manifest says whose crate it is.
         old_core = root / "old" / "node" / "third_party"
-        old_fork = crate("saturating-time-0.5.0-raven", {"LICENSE-MIT": "saturating MIT\n"}, 'license = "MIT OR Apache-2.0"\n', base=old_core)
+        old_fork = crate("saturating-time-0.5.0-raven", {"LICENSE-MIT": f"saturating MIT\n{mit_words}\n"}, 'license = "MIT OR Apache-2.0"\n', base=old_core)
         old_own = crate("raven-guard", {}, 'license = "AGPL-3.0-or-later"\n', base=old_core)
         crate("unused-fork-1.0.0-raven", {"LICENSE": "x\n"}, 'license = "MIT"\n', base=old_core)
         old = listing_of(
@@ -1241,11 +1856,15 @@ def self_test() -> int:
             b"\x00panicked at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/twin-2.0.0/src/lib.rs:1\x00"
             b"C:\\x\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\zstd-sys-2.0.0\\zstd\\lib\\x.c\x00"
             b"errorthird_party/arti-client-0.47.0-raven/src/client.rs\x00"
-            b"/cargo/registry/src/i/aws-lc-sys-0.1.0/aws-lc/third_party/fiat/p256.h"
+            b"/cargo/registry/src/i/aws-lc-sys-0.1.0/aws-lc/third_party/fiat/p256.h\x00"
+            b"/rust/deps/hashbrown-0.17.1/src/raw/mod.rs\x00/rust/deps\\gimli-0.32.3\\src\\read\\x.rs"
         )
-        crates, folders = named_in(inside)
+        crates, folders, std = named_in(inside)
         expect(("twin", "2.0.0") in crates and ("zstd-sys", "2.0.0") in crates, f"paths with either slash: {crates}")
         expect(folders == {"arti-client-0.47.0-raven", "fiat"}, f"folders named third_party/<folder>: {folders}")
+        expect(std == {("hashbrown", "0.17.1"), ("gimli", "0.32.3")}, f"crates inside the standard library: {std}")
+        expect(not {name for name, _ in crates} & {"hashbrown", "gimli"}, "which are not crates of the registry")
+        expect(set(STD_DEPS.values()) <= NO_NOTICE | {"Apache-2.0"}, "each crate of the standard library under a licence its entry covers")
         with open(os.devnull, "w") as quiet:
             saved = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = quiet
@@ -1254,6 +1873,7 @@ def self_test() -> int:
                 inside.write_bytes(
                     b"/cargo/registry/src/i/twin-2.0.0/src/lib.rs\x00third_party/arti-client-0.47.0-raven/a.rs"
                     b"\x00/cargo/registry/src/i/twin-2.0.0/vendor/third_party/fiat/p256.h"
+                    b"\x00/rust/deps/memchr-2.7.6/src/memchr.rs"
                 )
                 scan_good = scan(list_file, [inside], 1)
                 outside = root / "other"
@@ -1261,6 +1881,13 @@ def self_test() -> int:
                 scan_bad = scan(list_file, [inside, outside], 1)
                 outside.write_bytes(b"third_party\\secret-service-2.0.2-raven-noprompt\\src\\x.rs")
                 scan_fork = scan(list_file, [outside], 0)
+                (root / "std").write_bytes(b"/rust/deps/newdep-1.0.0/src/lib.rs")
+                scan_std = scan(list_file, [root / "std"], 0)
+                (root / "few").write_bytes(b"/cargo/registry/src/i/twin-2.0.0/src/lib.rs\x00/rust/deps/gimli-0.32.3/src/x.rs")
+                scan_few = scan(list_file, [root / "few"], 2)
+                scan_one = scan(list_file, [root / "few"], 1)
+                (root / "no-std").write_bytes(b"/cargo/registry/src/i/twin-2.0.0/src/lib.rs")
+                scan_no_std = scan(list_file, [root / "no-std"], 1)
                 (root / "empty").write_bytes(b"")
                 scan_nothing = scan(list_file, [root / "empty"], 0)
             finally:
@@ -1269,6 +1896,9 @@ def self_test() -> int:
         expect(not scan_empty, "an unlisted crate (aws-lc-sys here) fails, and so do too few crates")
         expect(not scan_bad, "a program that names an unlisted crate fails")
         expect(not scan_fork, "a program with a fork the list does not have fails")
+        expect(not scan_std, "a crate inside the standard library that STD_DEPS does not name fails")
+        expect(not scan_few and scan_one, "fewer crates than --at-least fails, as many passes")
+        expect(not scan_no_std, "programs with no crate of an official standard library fail")
         expect(scan_nothing, "an empty file names nothing")
         expect(named_in(outside)[1] == {"secret-service-2.0.2-raven-noprompt"}, "the fork folder's whole name")
 
@@ -1287,14 +1917,19 @@ def self_test() -> int:
 RELEASE_SCRIPTS = ("build_unsigned.sh", "build_reproducible.sh", "make-linux.sh")
 
 
-def release_script_problems() -> List[Tuple[str, str]]:
-    """Each release script writes the list for what its own cargo build line builds."""
+def release_script_problems(scripts: Optional[Dict[str, Optional[str]]] = None) -> List[Tuple[str, str]]:
+    """Each release script writes the list for what its own cargo build line builds (`scripts`: name ->
+    text, for the self-test; the release scripts of this checkout by default)."""
+    if scripts is None:
+        scripts = {}
+        for name in RELEASE_SCRIPTS:
+            try:
+                scripts[name] = (HERE / name).read_text(encoding="utf-8")
+            except OSError:
+                scripts[name] = None
     problems = []
-    for name in RELEASE_SCRIPTS:
-        path = HERE / name
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
+    for name, text in scripts.items():
+        if text is None:
             problems.append((name, "the release script is missing"))
             continue
         builds = []
@@ -1335,8 +1970,11 @@ def selection_in(words: Sequence[str]) -> List[str]:
 
 
 class ManifestDir(argparse.Action):
+    """--manifest-dir is the folder of the --select options after it."""
+
     def __call__(self, parser, namespace, value, option_string=None):
         namespace.manifest_dir = Path(value)
+        namespace.unused_dir = value
 
 
 class Select(argparse.Action):
@@ -1344,9 +1982,12 @@ class Select(argparse.Action):
         builds = getattr(namespace, "builds", None) or []
         builds.append((getattr(namespace, "manifest_dir", None), value))
         namespace.builds = builds
+        namespace.unused_dir = None
 
 
 def builds_of(args) -> List[Build]:
+    if getattr(args, "unused_dir", None):
+        raise Stop(f"--manifest-dir {args.unused_dir} has no --select after it (it names the folder of the ones after it)")
     if not getattr(args, "builds", None):
         raise Stop('name what the release builds: --select "<the choices of its cargo build line>"')
     builds = []
@@ -1358,9 +1999,22 @@ def builds_of(args) -> List[Build]:
     return builds
 
 
-def main(argv: Sequence[str]) -> int:
-    if list(argv) == ["--self-test"]:
-        return self_test()
+def joined(argv: Sequence[str]) -> List[str]:
+    """--select VALUE and --label VALUE as one word each (--select=VALUE): a selection begins with a
+    dash, and one without a space in it would be read as an option of this script."""
+    out: List[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--select", "--label") and i + 1 < len(argv):
+            out.append(f"{argv[i]}={argv[i + 1]}")
+            i += 2
+        else:
+            out.append(argv[i])
+            i += 1
+    return out
+
+
+def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="The licences of the third party software in a Raven release.")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("write", "check", "verify"):
@@ -1378,11 +2032,19 @@ def main(argv: Sequence[str]) -> int:
     scanner.add_argument("--list", type=Path, required=True)
     scanner.add_argument("--at-least", type=int, default=0)
     scanner.add_argument("programs", type=Path, nargs="+")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str]) -> int:
+    if list(argv) == ["--self-test"]:
+        return self_test()
+    args = make_parser().parse_args(joined(argv))
     try:
         if args.command == "scan":
             return 0 if scan(args.list, args.programs, args.at_least) else 1
         if args.command in ("check", "verify") and args.all:
+            if getattr(args, "builds", None) or args.manifest_dir or args.target:
+                raise Stop("--all goes through every release of RELEASES: give it no --select, --manifest-dir or --target")
             ok = True
             for name, target, select in RELEASES:
                 builds = [Build(REPO / "node", select)]

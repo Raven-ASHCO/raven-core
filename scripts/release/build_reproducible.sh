@@ -250,17 +250,25 @@ done
 # software of other authors compiled in: the packages built above, read from
 # this build's own cargo home. The same commit gives the same bytes. The
 # script stops when a crate has no licence text, and its scan stops when a
-# program holds a crate the list does not have.
+# program holds a crate the list does not have. Then the programs are taken
+# out again (the folder was empty, so bin/ and docs/ are this run's own).
 for doc in LICENSE NOTICE; do
   cp "$SRC/$doc" "$out/docs/$doc"
   chmod 644 "$out/docs/$doc"
 done
+licences_failed() {
+  rm -rf "${out:?}/bin" "${out:?}/docs"
+  echo "build_reproducible: $1 (above); the programs were removed from $out" >&2
+  exit 1
+}
 python3 -I "$SRC/scripts/release/third_party_licences.py" write --target "$target" \
   --label "Raven core $version ($target)" --select "-p raven-node -p ash -p raven-swarm" \
-  --out "$out/docs/THIRD-PARTY-LICENSES.txt" --json "$ROOT/licences.json"
+  --out "$out/docs/THIRD-PARTY-LICENSES.txt" --json "$ROOT/licences.json" \
+  || licences_failed "docs/THIRD-PARTY-LICENSES.txt could not be written"
 chmod 644 "$out/docs/THIRD-PARTY-LICENSES.txt"
 python3 -I "$SRC/scripts/release/third_party_licences.py" scan --list "$ROOT/licences.json" --at-least 100 \
-  "$out/bin/ash$exe" "$out/bin/raven-node$exe" "$out/bin/raven-swarm$exe"
+  "$out/bin/ash$exe" "$out/bin/raven-node$exe" "$out/bin/raven-swarm$exe" \
+  || licences_failed "a program holds software docs/THIRD-PARTY-LICENSES.txt does not have"
 
 {
   echo "source_commit=$commit"

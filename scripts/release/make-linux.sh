@@ -119,6 +119,11 @@ if [[ -z "$FROM" ]]; then
     command -v "$tool" >/dev/null 2>&1 \
       || die "$tool is missing (Ubuntu: sudo apt-get install -y build-essential pkg-config cmake perl git; Rust from rustup.rs)"
   done
+  # cargo builds for rustc's host below; THIRD-PARTY-LICENSES.txt is written
+  # for RUST_TARGET (step 3), so the two must be one.
+  RUST_HOST="$(rustc -vV | sed -n 's/^host: //p')"
+  [[ "$RUST_HOST" == "$RUST_TARGET" ]] \
+    || die "this rustc builds for ${RUST_HOST:-an unknown target}; the $ARCH package is built with a $RUST_TARGET toolchain"
   CARGO_HOME_DIR="$(full_path "${CARGO_HOME:-$HOME/.cargo}")"
   RUSTUP_HOME_DIR="$(full_path "${RUSTUP_HOME:-$HOME/.rustup}")"
   TARGET_DIR="$(full_path "$TARGET_DIR")"
