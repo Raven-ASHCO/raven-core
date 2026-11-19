@@ -10,6 +10,10 @@ HOST="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="${RAVEN_RELEASE_OUT:-$REPO/dist/raven-serverless-${VER}-${HOST}-${ARCH}-${STAMP}}"
+command -v python3 >/dev/null 2>&1 || {
+  echo "build_unsigned: python3 is needed (it writes THIRD-PARTY-LICENSES.txt)" >&2
+  exit 1
+}
 mkdir -p "$OUT/bin" "$OUT/scripts" "$OUT/docs"
 
 echo "Building release binaries…"
@@ -43,12 +47,31 @@ cp "$REPO/docs/INSTALL_Windows.md" "$OUT/docs/" 2>/dev/null || true
 cp "$REPO/docs/SIGNING_NOTARIZATION_CHECKLIST.md" "$OUT/docs/" 2>/dev/null || true
 cp "$REPO/docs/SERVERLESS_MODEL.md" "$OUT/docs/" 2>/dev/null || true
 
+# The licences go with the programs: Raven's own (LICENSE, NOTICE), and
+# THIRD-PARTY-LICENSES.txt for the software of other authors compiled into
+# them: the packages built above, for this computer's target. The script
+# stops when a crate has no licence text, and its scan stops when a program
+# holds a crate the list does not have (the two lines must name the same
+# packages; its self-test checks that).
+install -m 644 "$REPO/LICENSE" "$OUT/LICENSE"
+install -m 644 "$REPO/NOTICE" "$OUT/NOTICE"
+LICENCES="$REPO/scripts/release/third_party_licences.py"
+LIST="$(mktemp "${TMPDIR:-/tmp}/raven-licences.XXXXXX")"
+trap 'rm -f "$LIST"' EXIT
+python3 -I "$LICENCES" write --label "Raven core $VER ($HOST $ARCH)" \
+  --select "-p raven-node -p ash -p raven-swarm" \
+  --out "$OUT/THIRD-PARTY-LICENSES.txt" --json "$LIST"
+python3 -I "$LICENCES" scan --list "$LIST" --at-least 100 \
+  "$OUT/bin/ash" "$OUT/bin/raven-node" "$OUT/bin/raven-swarm"
+
 cat >"$OUT/README.txt" <<EOF
 RAVEN Serverless Terminal Messaging — unsigned release layout
 version=$VER
 host=$HOST-$ARCH
 built_utc=$STAMP
 binaries=ash, raven (symlink), raven-node, raven-swarm
+licences=LICENSE and NOTICE (Raven: GNU AGPL-3.0-or-later), THIRD-PARTY-LICENSES.txt
+  (the software of other authors in these programs, with its licence texts)
 
 THIS ARCHIVE IS NOT NOTARIZED / NOT AUTHENTICODE-SIGNED.
 See docs/SIGNING_NOTARIZATION_CHECKLIST.md for operator signing steps.

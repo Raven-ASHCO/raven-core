@@ -57,12 +57,13 @@ The package holds `bin/raven`, `bin/raven-node` and `bin/raven-tor-helper`,
 `lib/linux_systemd_user.sh`, with the package's programs:
 `RAVEN_PREBUILT_DIR`), `uninstall.sh` (removes the programs and the service;
 your profile stays: run `raven erase` first to delete it), a short README,
-the changelog, LICENSE, NOTICE, BUILD-INFO.txt and SHA256SUMS. Every option
-of the installer below works with `install.sh` too (for example
-`RAVEN_LAN_LISTEN=auto ./install.sh`). Its programs need a glibc as new as
-that of the system it was built on (BUILD-INFO.txt and README.txt say which)
-and systemd user services. It is not signed: compare the archive with its
-`.sha256` from where you downloaded it.
+the changelog, LICENSE, NOTICE, THIRD-PARTY-LICENSES.txt (the software of
+other authors in the three programs, with its licence texts), BUILD-INFO.txt
+and SHA256SUMS. Every option of the installer below works with `install.sh`
+too (for example `RAVEN_LAN_LISTEN=auto ./install.sh`). Its programs need a
+glibc as new as that of the system it was built on (BUILD-INFO.txt and
+README.txt say which) and systemd user services. It is not signed: compare
+the archive with its `.sha256` from where you downloaded it.
 
 **Toolchain:** install Rust with [rustup](https://rustup.rs) (current stable);
 distro-packaged compilers are usually too old (rustc 1.83.0 fails at dependency

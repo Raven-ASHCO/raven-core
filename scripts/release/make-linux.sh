@@ -37,9 +37,14 @@
 #      service, as docs/INSTALL_Linux.md; install.sh runs
 #      node/scripts/install/linux_systemd_user.sh, shipped as lib/, with
 #      RAVEN_PREBUILT_DIR), README.txt, CHANGELOG.md, LICENSE, NOTICE,
-#      BUILD-INFO.txt (commit, toolchain, target, the glibc it needs) and
-#      SHA256SUMS. Then the archive (GNU tar: sorted names, owner 0, the
-#      commit's time; gzip without a name or time) and its .sha256
+#      THIRD-PARTY-LICENSES.txt (the software of other authors in the three
+#      programs with its licence texts: scripts/release/third_party_licences.py
+#      lists what cargo compiles for step 1's packages and feature, and stops
+#      when a crate has no licence text or a program holds a crate the list
+#      does not have; it needs python3 and cargo, which fetches the crates'
+#      sources), BUILD-INFO.txt (commit, toolchain, target, the glibc it
+#      needs) and SHA256SUMS. Then the archive (GNU tar: sorted names, owner
+#      0, the commit's time; gzip without a name or time) and its .sha256
 #      ("<hash>  <name>").
 #
 # --from DIR packages the three programs in DIR instead of building them (a
@@ -161,6 +166,9 @@ fi
 for f in "$RAVEN_SRC" "$FROM/raven-node" "$FROM/raven-tor-helper"; do
   [[ -f "$f" ]] || die "no program $f"
 done
+for tool in python3 cargo; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is missing (the two write THIRD-PARTY-LICENSES.txt)"
+done
 
 # ── 2. Stage, strip and check ───────────────────────────────────────────────
 WORK="$OUT/$NAME"
@@ -169,7 +177,11 @@ mkdir -p "$WORK/bin" "$WORK/lib"
 install -m 755 "$RAVEN_SRC" "$WORK/bin/raven"
 install -m 755 "$FROM/raven-node" "$WORK/bin/raven-node"
 install -m 755 "$FROM/raven-tor-helper" "$WORK/bin/raven-tor-helper"
-cleanup() { [[ "$KEEP" == 1 ]] || rm -rf "$WORK"; }
+LIST="$OUT/.$NAME.licences.json"
+cleanup() {
+  rm -f "$LIST"
+  [[ "$KEEP" == 1 ]] || rm -rf "$WORK"
+}
 trap cleanup EXIT
 
 ON_LINUX=0
@@ -229,6 +241,20 @@ install -m 755 "$NODE/scripts/install/linux_systemd_user.sh" "$WORK/lib/linux_sy
 install -m 644 "$REPO/LICENSE" "$WORK/LICENSE"
 install -m 644 "$REPO/NOTICE" "$WORK/NOTICE"
 install -m 644 "$REPO/CHANGELOG.md" "$WORK/CHANGELOG.md"
+# The software of other authors in the three programs, with its licence
+# texts: step 1's packages and feature, for this package's target. Then
+# every crate the programs name must be in that list (the self-test's
+# stand-ins name none, so no number is asked of them).
+LICENCES="$REPO/scripts/release/third_party_licences.py"
+python3 -I "$LICENCES" write --target "$RUST_TARGET" --label "Raven core $VERSION for Linux ($ARCH)" \
+  --select "-p ash -p raven-node --features $FEATURES" \
+  --out "$WORK/THIRD-PARTY-LICENSES.txt" --json "$LIST" \
+  || die "THIRD-PARTY-LICENSES.txt could not be written (above); nothing was packaged"
+chmod 644 "$WORK/THIRD-PARTY-LICENSES.txt"
+at_least=100
+[[ -z "${RAVEN_LINUX_SELFTEST:-}" ]] || at_least=0
+python3 -I "$LICENCES" scan --list "$LIST" --at-least "$at_least" "$WORK"/bin/* \
+  || die "a program holds software THIRD-PARTY-LICENSES.txt does not have (above); nothing was packaged"
 printf '%s\n' "$ARCH" >"$WORK/ARCH"
 glibc_words="glibc $GLIBC or newer"
 [[ "$GLIBC" != unknown ]] || glibc_words="a glibc as new as the build machine's or newer"
