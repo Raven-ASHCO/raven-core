@@ -543,7 +543,8 @@ its next store work, `node.start` is refused (`NODE_NOT_RUNNING`, "Raven is in t
 ..."), and the sends past that point, the pictures pass and the calls already under way (all but
 the pause itself, `app.info`, `events.poll`, `events.wait` and `verify.word_hint`) get the rest of
 the budget to end; keeping a message on disk waits for no lock past the budget. A send whose look
-at the friend the pause came into looks again after the resume. A group message is handed to the
+at the friend the pause came into looks again after the resume (one about to look waits first).
+A group message is handed to the
 tunnel's node as always. It answers `was_running` (as the tunnel's node answered first),
 `nearby: "stopped"` and a `note` when work was still under way at the end of the budget.
 `node.resume {seq?}` ends that pause (a pause still waiting stops waiting, as for a newer pause),

@@ -825,8 +825,10 @@ thread_local! {
 /// Runs `f` with every Raven cross-process lock this thread waits for
 /// ([`DataDirLock`] and the chat-history locks) waiting until `until` at
 /// most: a lock another holder still keeps then is refused as after its own
-/// wait, so nothing of `f` still waits for one, or holds one, past that
-/// moment. For Keep watch's pause of the iPhone app (docs/IOS.md 8.2),
+/// wait, so no wait of `f` for one goes past that moment. Waits only: a
+/// free lock is still taken (and held through its write), and a wait
+/// inside this process (a mutex) is not cut short.
+/// For Keep watch's pause of the iPhone app (docs/IOS.md 8.2),
 /// which keeps to the time the app gives it: iOS ends an app it suspends
 /// while the app holds a file lock in the app group's folder (0xdead10cc).
 /// A deadline inside another keeps the earlier one.

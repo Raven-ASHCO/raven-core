@@ -333,9 +333,11 @@ impl LookingAtFriend {
     /// The look is over: the send waits while Keep watch's pause holds its
     /// profile ([`wait_while_sends_paused`]), holding nothing. Whether a
     /// pause came into the look or its wait: the app was in the background
-    /// meanwhile, perhaps suspended for hours, so what the look saw (the
-    /// friend's routes and offer, a probe cut short) may be old or from
-    /// another network, and the send looks again.
+    /// meanwhile, perhaps suspended for hours, so what the look saw (what
+    /// raven-node saw of the friend, the probes and the friend's offer,
+    /// whether the message could be queued) may be old or from another
+    /// network, and the send looks again. The routes it tries are still
+    /// those the send began with.
     fn end(self, data_dir: &Path, peer: &[u8; 32]) -> bool {
         let (pauses, paused) = (self.pauses, self.paused);
         drop(self);
@@ -2243,14 +2245,8 @@ pub fn run_pair_init_and_send_routes(
     // up the connection (T10, Tor messaging audit 2026-11: after a 24 h
     // session ended every send waited out Tor's full check and ignored what
     // raven-node saw lately). Only a message that can do neither needs the
-    // probe's answer.
-    let can_queue = matches!(offline_send_target(data_dir, &peer_pub), Ok(Some(_)));
-    let first_message = !can_queue && park_device(data_dir, &peer_pub).is_none();
-    let probe_timeout = if first_message {
-        DIAL_IPC_TIMEOUT
-    } else {
-        QUEUEABLE_PROBE_TIMEOUT
-    };
+    // probe's answer. Read for each look (below): after hours in the
+    // background the session may have ended.
 
     // Routes not to probe keep their known error whatever the order.
     let known = probe_plan;
@@ -2267,6 +2263,17 @@ pub fn run_pair_init_and_send_routes(
     let mut looks = 0;
     let (probes_started, probed, probe_errors, answered) = loop {
         looks += 1;
+        // A pause that holds the profile now would have this look made in
+        // the background for nothing (a look a pause came into is made
+        // again): the send waits first, with nothing held.
+        wait_while_sends_paused(data_dir, &peer_pub);
+        let can_queue = matches!(offline_send_target(data_dir, &peer_pub), Ok(Some(_)));
+        let first_message = !can_queue && park_device(data_dir, &peer_pub).is_none();
+        let probe_timeout = if first_message {
+            DIAL_IPC_TIMEOUT
+        } else {
+            QUEUEABLE_PROBE_TIMEOUT
+        };
         // From here to the end of the probes: questions over the profile's
         // socket only (Keep watch's pause does not wait for them).
         let looking = LookingAtFriend::start(data_dir);

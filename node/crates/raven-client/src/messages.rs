@@ -185,6 +185,11 @@ struct Observed {
 pub(crate) struct MessageBook {
     next: u64,
     pub(crate) pendings: Vec<Pending>,
+    /// Rows of yours written for nothing (a keeping row its send no longer
+    /// needs) that could not go at once (the history's lock was held, or
+    /// Keep watch's pause's budget had ended): (friend, row id), taken out
+    /// at a send's end and at the watcher's beat ([`Inner::drop_orphans`]).
+    pub(crate) orphans: Vec<(String, String)>,
     /// History row id → the session id it is shown under.
     alias: HashMap<String, String>,
     observed: Option<Observed>,
@@ -1741,7 +1746,24 @@ impl Inner {
             "paused"
         };
         send_note(peer, &format!("{id} held back ({why}), {waiting} held"));
-        self.keep_until_sent(id);
+        // Kept on disk, unless it was at its intake. Within Keep watch's
+        // pause no lock is waited for past its budget, and none is taken
+        // after it: iOS may suspend the app once the pause answered.
+        match crate::node::pause_deadline(self) {
+            Some(until) if Instant::now() >= until => {
+                let unkept = lock(&self.book)
+                    .pendings
+                    .iter()
+                    .any(|p| p.id == id && p.kept.is_none() && p.bound_mid.is_none());
+                if unkept {
+                    send_note(peer, &format!("{id} not kept: the pause's time was up"));
+                }
+            }
+            Some(until) => {
+                raven_core::paths::with_lock_deadline(until, || self.keep_until_sent(id));
+            }
+            None => self.keep_until_sent(id),
+        }
         // What held it back may have ended before it was among the held
         // ones (a resume's release found none): it goes now. Not after a
         // lock's refusal: the unlock lets it go.
@@ -1853,6 +1875,7 @@ impl Inner {
         }
         self.keep_unsent(id);
         self.drop_kept(id);
+        self.drop_orphans();
         self.invalidate_history();
         self.invalidate_contacts();
         self.invalidate_outbox();
@@ -1935,8 +1958,13 @@ impl Inner {
             send_note(&peer, &format!("{id} kept as not sent until it goes"));
         } else if orphan {
             // It ended on a row of its own meanwhile, or its keeping row
-            // took the message's id as this one was written: this one goes.
-            delete_row(&dir, &peer, &mid);
+            // took the message's id as this one was written: this one goes,
+            // later where the history's lock or the pause's budget does not
+            // let it go now (it would show as Not sent beside the message).
+            if !delete_row(&dir, &peer, &mid) {
+                lock(&self.book).orphans.push((peer.clone(), mid.clone()));
+                send_note(&peer, &format!("{id} leaves a row that goes later"));
+            }
         } else {
             send_note(&peer, &format!("{id} could not be kept as not sent"));
         }
@@ -1958,12 +1986,14 @@ impl Inner {
     /// No lock is waited for past `until` either: a history lock held
     /// elsewhere (the tunnel's node writes the same history) fails the keep
     /// at that moment instead of after its own 10 s, so iOS never suspends
-    /// the app while it waits for one or holds one (0xdead10cc).
-    pub(crate) fn keep_unfinished_sends_until(&self, until: Instant) {
-        self.keep_unfinished_sends_before(Some(until));
+    /// the app while it waits for one (0xdead10cc). It stops at `over`
+    /// too, asked before each send: a resume came, or a newer pause (which
+    /// keeps what is left within its own budget).
+    pub(crate) fn keep_unfinished_sends_until(&self, until: Instant, over: &dyn Fn() -> bool) {
+        self.keep_unfinished_sends_before(Some((until, over)));
     }
 
-    fn keep_unfinished_sends_before(&self, until: Option<Instant>) {
+    fn keep_unfinished_sends_before(&self, until: Option<(Instant, &dyn Fn() -> bool)>) {
         let ids: Vec<String> = lock(&self.book)
             .pendings
             .iter()
@@ -1972,8 +2002,8 @@ impl Inner {
             .collect();
         for id in ids {
             match until {
-                Some(until) if Instant::now() >= until => return,
-                Some(until) => {
+                Some((until, over)) if Instant::now() >= until || over() => return,
+                Some((until, _)) => {
                     raven_core::paths::with_lock_deadline(until, || self.keep_until_sent(&id));
                 }
                 None => self.keep_until_sent(&id),
@@ -2054,9 +2084,40 @@ impl Inner {
             (p.peer.clone(), mid)
         };
         if let Ok(dir) = self.data_dir() {
-            delete_row(dir, &peer, &mid);
+            if !delete_row(dir, &peer, &mid) {
+                lock(&self.book).orphans.push((peer, mid));
+            }
         }
         self.invalidate_history();
+    }
+
+    /// The rows of yours written for nothing that could not go at once
+    /// ([`MessageBook::orphans`]) go now, with a short wait for the
+    /// history's lock (asked at a send's end and at the watcher's beat,
+    /// which Keep watch's pause waits for); they stay for the next time
+    /// when they still cannot. Nothing while a pause holds the engine.
+    pub(crate) fn drop_orphans(&self) {
+        if crate::node::paused_here(self) {
+            return;
+        }
+        let orphans = std::mem::take(&mut lock(&self.book).orphans);
+        if orphans.is_empty() {
+            return;
+        }
+        let keys: HashSet<(String, String)> = orphans
+            .iter()
+            .map(|(peer, mid)| (peer.to_ascii_lowercase(), mid.to_ascii_lowercase()))
+            .collect();
+        let went = self.data_dir().is_ok_and(|dir| {
+            raven_core::paths::with_lock_deadline(Instant::now() + ORPHAN_LOCK_WAIT, || {
+                raven_core::chat_history::ChatHistory::delete_outbound_rows(dir, &keys).is_ok()
+            })
+        });
+        if went {
+            self.invalidate_history();
+        } else {
+            lock(&self.book).orphans.extend(orphans);
+        }
     }
 
     /// A send of this run that queued and wrote nothing (not sent, the
@@ -2755,12 +2816,15 @@ fn outcome_word(outcome: &Outcome) -> &'static str {
     }
 }
 
-/// Takes the row `mid` of yours to `peer` out of the history (best effort:
-/// a row that stays shows as not sent).
-fn delete_row(dir: &std::path::Path, peer: &str, mid: &str) {
+/// Takes the row `mid` of yours to `peer` out of the history: whether it
+/// went (or was not there). A row that stays shows as not sent.
+fn delete_row(dir: &std::path::Path, peer: &str, mid: &str) -> bool {
     let key = (peer.to_ascii_lowercase(), mid.to_ascii_lowercase());
-    let _ = raven_core::chat_history::ChatHistory::delete_outbound_rows(dir, &HashSet::from([key]));
+    raven_core::chat_history::ChatHistory::delete_outbound_rows(dir, &HashSet::from([key])).is_ok()
 }
+
+/// How long [`Inner::drop_orphans`] waits for the history's lock.
+const ORPHAN_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// Sends to one friend that may be on their way at once: as many batches
 /// as raven-node carries on one kept Tor link at once (its
@@ -3258,6 +3322,107 @@ mod tests {
         lock(&inner.book).pendings.push(pending(Job::Queued, None));
         inner.keep_until_sent("pending-1");
         assert_eq!(lock(&inner.book).pendings[0].kept, None);
+    }
+
+    /// Keep watch's pause keeps the sends that have not gone on disk within
+    /// its budget, lock waits included: with the history's lock held
+    /// elsewhere (the tunnel's node writing it) the keep fails when the
+    /// budget ends, not after the lock's own 10 s, and the send is as it
+    /// was; with the lock free it is kept. The step ends at a resume or a
+    /// newer pause, asked before each send.
+    #[test]
+    fn the_pauses_keep_step_keeps_to_its_budget_and_ends_when_the_pause_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        for n in 1..=2 {
+            lock(&inner.book).pendings.push(Pending {
+                id: format!("pending-{n}"),
+                peer: "ab".repeat(32),
+                ..pending(Job::Queued, None)
+            });
+        }
+        let kept = |n: usize| lock(&inner.book).pendings[n].kept.clone();
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        let began = Instant::now();
+        inner.keep_unfinished_sends_until(began + Duration::from_millis(400), &|| false);
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        assert_eq!((kept(0), kept(1)), (None, None));
+        drop(held);
+        // Over after the first send: the second is left to the newer pause.
+        let asked = std::cell::Cell::new(0);
+        let over = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        inner.keep_unfinished_sends_until(Instant::now() + Duration::from_secs(5), &over);
+        assert!(kept(0).is_some());
+        assert_eq!(kept(1), None);
+        assert_eq!(rows_of(dir.path()).len(), 1);
+    }
+
+    /// A row written for nothing that cannot go at once (the history's lock
+    /// is held, and the pause's budget ends) is not left behind as a Not
+    /// sent beside the message: it goes at the next chance
+    /// (`drop_orphans`, at a send's end and at the watcher's beat).
+    #[test]
+    fn a_row_that_cannot_go_at_once_goes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        lock(&inner.book).pendings.push(Pending {
+            peer: peer.clone(),
+            ..pending(Job::Queued, None)
+        });
+        inner.keep_until_sent("pending-1");
+        assert_eq!(rows_of(dir.path()).len(), 1);
+        lock(&inner.book).pendings[0].job = Job::Done;
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        raven_core::paths::with_lock_deadline(Instant::now() + Duration::from_millis(200), || {
+            inner.drop_kept("pending-1");
+        });
+        assert_eq!(lock(&inner.book).orphans.len(), 1);
+        // Still held: it waits for the next chance.
+        let began = Instant::now();
+        inner.drop_orphans();
+        assert!(began.elapsed() < Duration::from_secs(4));
+        assert_eq!(lock(&inner.book).orphans.len(), 1);
+        drop(held);
+        assert_eq!(rows_of(dir.path()).len(), 1, "still there");
+        inner.drop_orphans();
+        assert!(lock(&inner.book).orphans.is_empty());
+        assert!(rows_of(dir.path()).is_empty(), "gone");
+    }
+
+    /// Keep watch's pause itself, with a message not kept yet and the
+    /// history's lock held elsewhere (the tunnel's node writing it): it
+    /// answers within its budget, and the message is as it was until the
+    /// resume, after which it can be kept.
+    #[test]
+    fn the_pause_answers_within_its_budget_while_the_history_is_held_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        lock(&inner.book).pendings.push(Pending {
+            peer: "ab".repeat(32),
+            ..pending(Job::Queued, None)
+        });
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        let began = Instant::now();
+        let st = inner.pause_client(dir.path(), Duration::from_millis(800), Some(1));
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}: {st}");
+        assert!(st["stale"].is_null(), "{st}");
+        assert_eq!(lock(&inner.book).pendings[0].kept, None);
+        drop(held);
+        assert!(inner.resume_client(Some(2)));
+        inner.keep_until_sent("pending-1");
+        assert!(lock(&inner.book).pendings[0].kept.is_some());
     }
 
     #[test]

@@ -567,9 +567,22 @@ What the engine does for it:
   the budget to end. A message not yet kept on disk is kept then, with
   every lock wait of that step ending with the budget too: a history lock
   the tunnel's node still holds fails the keep at that moment instead of
-  after its own 10 s. A send whose look at the friend the pause came into
+  after its own 10 s. A message held back during the pause is kept the
+  same way, and not at all once the budget ended. A row written for
+  nothing that cannot be taken out then (a keeping row its send no longer
+  needs) goes at a send's end or the watcher's next look, not left as Not sent
+  beside the message (an app ended before that still shows it). A resume
+  or a newer pause, numbered or not, ends the waits and the keep step; a
+  newer pause with a shorter budget than an older one's time left may
+  answer while the older one's step still runs, and says work was under
+  way (the app always asks the same budget). A wait inside the engine
+  (for the profile while another call opens it) is not cut short; that is
+  rare. A send whose look at the friend the pause came into
   looks again after the resume (at most three looks): what it saw may be
-  hours old or from another network.
+  hours old or from another network. A send about to look while the pause
+  holds waits first, so no look is made in the background for nothing.
+  Each look reads again whether the message can be queued (a session may
+  have ended meanwhile); the routes it tries are those it began with.
   A group message is handed to the tunnel's node as always (it sends the
   parked copies). The pause answers `was_running` (the tunnel's node ran,
   as it answered first), `nearby: "stopped"` (the app has no background
