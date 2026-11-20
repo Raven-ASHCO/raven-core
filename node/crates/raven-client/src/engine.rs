@@ -143,6 +143,10 @@ pub(crate) struct Inner {
     /// own (messages.rs `enqueue_send`).
     pub(crate) send_queues: Mutex<SendQueues>,
     pub(crate) watcher: Mutex<WatcherState>,
+    /// Held for each beat of the watcher (node.rs `watch`): Keep watch's
+    /// `node.pause` waits on it for a beat to end, so that no beat is left
+    /// halfway through the profile's files when iOS suspends the app.
+    pub(crate) beat: Mutex<()>,
     /// Well-formed words that did not match, per friend, this session.
     pub(crate) mismatches: Mutex<HashMap<String, u32>>,
     /// Read markers `messages.mark_read` set that could not be saved (a
@@ -169,6 +173,11 @@ impl Inner {
         if crate::embedded::mode_on() {
             crate::embedded::install();
         }
+        // Keep watch runs the node (the app's tunnel): the CLI's own starts
+        // in this process refuse instead of starting one (node.rs).
+        if crate::node::node_elsewhere() {
+            crate::node::install_elsewhere();
+        }
         Arc::new_cyclic(|me| Inner {
             me: me.clone(),
             data_dir,
@@ -188,6 +197,7 @@ impl Inner {
             send_intake: Mutex::new(()),
             send_queues: Mutex::new(SendQueues::default()),
             watcher: Mutex::new(WatcherState::default()),
+            beat: Mutex::new(()),
             mismatches: Mutex::new(HashMap::new()),
             marks_unsaved: Mutex::new(ReadMarks::new()),
             groups: Mutex::new(crate::groups::GroupWatch::default()),

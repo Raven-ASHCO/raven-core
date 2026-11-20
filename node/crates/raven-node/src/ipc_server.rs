@@ -2287,10 +2287,10 @@ pub async fn run_inproc_server(
     forward_path: Option<PathBuf>,
     socket_file: bool,
 ) -> Result<(), String> {
-    ensure_private_data_dir(&data_dir)?;
     let sock = socket_path(&data_dir);
-    let _instance_lock = acquire_instance_lock(&sock)?;
-    let forward = open_forward_queue(forward_path)?;
+    ensure_private_data_dir(&data_dir).map_err(|e| said(e, socket_file, &sock))?;
+    let _instance_lock = acquire_instance_lock(&sock).map_err(|e| said(e, socket_file, &sock))?;
+    let forward = open_forward_queue(forward_path).map_err(|e| said(e, socket_file, &sock))?;
     let (tx, mut incoming) =
         tokio::sync::mpsc::channel::<std::os::unix::net::UnixStream>(INPROC_BACKLOG);
     let _endpoint = raven_core::ipc::inproc::register(
@@ -2301,7 +2301,8 @@ pub async fn run_inproc_server(
                 | tokio::sync::mpsc::error::TrySendError::Closed(s) => s,
             })
         }),
-    )?;
+    )
+    .map_err(|e| said(e, socket_file, &sock))?;
     // Before the endpoint is published nothing answers on it; a socket left
     // by a node that ended is replaced, a live one never.
     let mut file = if socket_file {
@@ -2397,12 +2398,37 @@ enum Next {
 
 /// `what` (an error of the socket file's) with the file's folder put as a
 /// word: in an iOS app group that path names the group's folder, which the
-/// node's log never says.
+/// node's log never says. Both spellings of an Apple path count (`/var/…`
+/// is `/private/var/…`), and the longer is put first.
 #[cfg(all(unix, feature = "embedded"))]
 fn path_free(what: &str, sock: &Path) -> String {
-    match sock.parent().map(Path::to_string_lossy) {
-        Some(dir) if !dir.is_empty() => what.replace(&*dir, "<socket folder>"),
-        _ => what.to_owned(),
+    let Some(dir) = sock.parent().map(Path::to_string_lossy) else {
+        return what.to_owned();
+    };
+    if dir.is_empty() || dir == "/" {
+        return what.to_owned();
+    }
+    let (long, short) = match dir.strip_prefix("/private") {
+        Some(short) => (dir.to_string(), short.to_owned()),
+        None => (format!("/private{dir}"), dir.to_string()),
+    };
+    let what = what.replace(&long, "<socket folder>");
+    if short.len() > 1 {
+        what.replace(&short, "<socket folder>")
+    } else {
+        what
+    }
+}
+
+/// An error of [`run_inproc_server`]'s, as it may be said: with the socket
+/// file served the profile lies in an iOS app group, whose folder no error
+/// names ([`path_free`]).
+#[cfg(all(unix, feature = "embedded"))]
+fn said(what: String, socket_file: bool, sock: &Path) -> String {
+    if socket_file {
+        path_free(&what, sock)
+    } else {
+        what
     }
 }
 
@@ -2457,6 +2483,40 @@ mod tests {
             assert_eq!(free, kept);
             assert!(!free.contains("AppGroup"), "{free}");
         }
+        // The profile's folder as it was given (`/var` for `/private/var`),
+        // and the instance lock's error, which Keep watch makes likely.
+        let short = dir.strip_prefix("/private").unwrap();
+        for (said_it, kept) in [
+            (
+                format!("data dir {short}/Library/watch-node/s is not private"),
+                "data dir <socket folder>/Library/watch-node/s is not private".to_owned(),
+            ),
+            (
+                format!(
+                    "another raven-node IPC server is running for {} (lock held)",
+                    sock.display()
+                ),
+                "another raven-node IPC server is running for <socket folder>/rn-ababababab.sock \
+                 (lock held)"
+                    .to_owned(),
+            ),
+        ] {
+            let free = said(said_it, true, &sock);
+            assert_eq!(free, kept);
+            assert!(!free.contains("AppGroup"), "{free}");
+        }
+        // A short-spelled socket path, and one with no folder worth hiding.
+        let sock_short = Path::new(short).join("rn-ababababab.sock");
+        assert_eq!(
+            path_free(&format!("at {dir}/x and {short}/y"), &sock_short),
+            "at <socket folder>/x and <socket folder>/y"
+        );
+        assert_eq!(path_free("at /x.sock", Path::new("/x.sock")), "at /x.sock");
+        // Without the socket file the error is as it was.
+        assert_eq!(
+            said(format!("data dir {dir} is not private"), false, &sock),
+            format!("data dir {dir} is not private")
+        );
     }
 
     /// E2 r9 #2 (carrier matrix C90): only a silent failure is kept for the

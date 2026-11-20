@@ -28,6 +28,10 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_secs(1);
 /// The watcher stops when nobody polled for this long.
 pub(crate) const WATCH_IDLE_STOP: Duration = Duration::from_secs(30);
+/// Keep watch's `node.pause` waits at most this long for this engine's
+/// running sends to end (the app calls it once its own wait for them is
+/// over, inside the time iOS gives it).
+const CLIENT_PAUSE_WAIT: Duration = Duration::from_secs(10);
 /// The longest `events.wait` (speed design M9), in ms: below
 /// [`WATCH_IDLE_STOP`], so a caller that waits again at once keeps the
 /// watcher running.
@@ -190,6 +194,9 @@ pub(crate) struct NodeMemory {
 pub(crate) struct WatcherState {
     pub running: bool,
     pub last_poll: Option<Instant>,
+    /// Keep watch's `node.pause` (the app goes to the background; the
+    /// tunnel's node runs on): no watcher runs until `node.resume`.
+    pub client_paused: bool,
 }
 
 /// The profile's node runs in another program of this app, which this
@@ -212,6 +219,43 @@ pub const NODE_ELSEWHERE_LAB: &str = "RAVEN_LAB_NODE_ELSEWHERE";
 /// not started the node (or not yet).
 pub(crate) const ELSEWHERE_TEXT: &str =
     "raven-node runs in Keep watch on this device, and Keep watch does not run it now";
+
+/// The CLI's own start (ash's ext.rs: a send, a retry, `raven listen`'s)
+/// in an engine whose node Keep watch runs ([`node_elsewhere`]): the
+/// tunnel's node is used while it runs, else the start refuses with
+/// [`ELSEWHERE_TEXT`] (a send then waits: `explain::held_back`). It never
+/// starts a program, removes the profile's socket file or tries its lock,
+/// which a tunnel's node that starts again may hold by then.
+struct Elsewhere;
+
+impl bridge::EmbeddedNode for Elsewhere {
+    fn running(&self, data_dir: &Path) -> bool {
+        probe(data_dir).running()
+    }
+
+    fn start(&self, _data_dir: &Path, _listen: &str) -> Result<(), String> {
+        Err(ELSEWHERE_TEXT.to_owned())
+    }
+
+    fn in_process(&self) -> bool {
+        false
+    }
+}
+
+static ELSEWHERE: Elsewhere = Elsewhere;
+
+/// Why a send waits while Keep watch's pause holds this engine
+/// ([`Inner::pause_client`]): the app is in the background.
+pub(crate) const CLIENT_PAUSED_TEXT: &str =
+    "PAUSED: Raven is in the background; Keep watch goes on, and this app sends again when it \
+     is opened";
+
+/// Points the CLI's starts in this process at [`Elsewhere`] (engine.rs,
+/// once, when [`node_elsewhere`]). IPC still goes to the profile's socket
+/// file: nothing here makes it in-process only.
+pub(crate) fn install_elsewhere() {
+    bridge::set_embedded_node(&ELSEWHERE);
+}
 
 /// Whether this engine runs its node inside the app (embedded.rs).
 pub(crate) fn embedded_mode() -> bool {
@@ -453,6 +497,12 @@ impl Inner {
     /// without waiting for the gate a mail check or a start holds (audit
     /// T9: every send waited for the 20 s mail check on opening).
     pub(crate) fn ensure_node_for_send(&self) -> Result<(), String> {
+        // Keep watch's pause (the app in the background): no send starts
+        // in this engine until the resume; it waits, as one does while the
+        // app's own node is paused (`explain::held_back`).
+        if node_elsewhere() && lock(&self.watcher).client_paused {
+            return Err(CLIENT_PAUSED_TEXT.to_owned());
+        }
         if self.full_node_runs_here() {
             self.after_node_start();
             return Ok(());
@@ -545,6 +595,10 @@ impl Inner {
                 Err(e) => ("failed", e.to_string()),
             },
             StopPlan::Advise(pid) => ("advice", bridge::profile_stop_advice(&dir, pid)),
+            StopPlan::Managed if managed == Some(Managed::KeepWatch) && !now.running() => (
+                "not_running",
+                "Keep watch runs Raven on this device, and it does not run now.".to_owned(),
+            ),
             StopPlan::Managed if managed == Some(Managed::KeepWatch) => (
                 "managed",
                 "Keep watch runs Raven on this device; it was left running. Turn Keep watch \
@@ -573,6 +627,9 @@ impl Inner {
     /// stays stopped until `node.resume`; a `node.start` meanwhile is
     /// refused, and a send is held back until the resume (messages.rs
     /// `release_held_sends`). Extra field `was_running`.
+    ///
+    /// With Keep watch the tunnel's node runs on and only this engine's own
+    /// work pauses ([`Self::pause_client`]).
     pub(crate) fn node_pause(&self, args: &Args) -> OpResult {
         let keep = match args.opt_str("nearby")? {
             None | Some("stop") => false,
@@ -584,6 +641,9 @@ impl Inner {
             }
         };
         let dir = self.data_dir()?.to_path_buf();
+        if node_elsewhere() {
+            return Ok(self.pause_client(&dir));
+        }
         #[cfg(feature = "embedded-node")]
         if embedded_mode() {
             let listen = self.listen_for_start(&dir);
@@ -626,8 +686,15 @@ impl Inner {
     }
 
     /// `node.resume` (the app is open again): the pause ends and the node
-    /// starts as `node.start` starts it.
+    /// starts as `node.start` starts it (with Keep watch: is looked for).
     pub(crate) fn node_resume(&self) -> OpResult {
+        // Keep watch: this engine's own work goes on (the watcher at the
+        // next poll, the held sends now) and the tunnel's node is looked
+        // for as `node.start` looks for it.
+        if node_elsewhere() {
+            lock(&self.watcher).client_paused = false;
+            return self.node_start();
+        }
         #[cfg(feature = "embedded-node")]
         if embedded_mode() {
             crate::embedded::end_pause();
@@ -713,7 +780,10 @@ impl Inner {
                 "\"type\" must be wifi, wired, cellular, other, offline or unknown",
             )
         })?;
-        if !embedded_mode() {
+        // With Keep watch the kind is this engine's own (a typing warm-up
+        // asks it: warm.rs); the tunnel's node is in another process, and
+        // the tunnel tells it nothing yet.
+        if !embedded_mode() && !node_elsewhere() {
             return Err(embedded_only_op("network.path"));
         }
         let changed = raven_core::net_path::set(kind);
@@ -721,7 +791,9 @@ impl Inner {
         // another Wi-Fi keeps the kind): on iOS nothing else tells it that
         // the network changed (raven-node netwatch).
         #[cfg(feature = "embedded-node")]
-        crate::embedded::network_reported();
+        if embedded_mode() {
+            crate::embedded::network_reported();
+        }
         Ok(json!({"path": kind.word(), "changed": changed}))
     }
 
@@ -757,7 +829,8 @@ impl Inner {
     fn ensure_watcher(&self) {
         let mut w = lock(&self.watcher);
         w.last_poll = Some(Instant::now());
-        if w.running {
+        // Keep watch's pause: the watcher starts again at `node.resume`.
+        if w.running || w.client_paused {
             return;
         }
         let me = self.me.clone();
@@ -768,6 +841,49 @@ impl Inner {
         {
             w.running = true;
         }
+    }
+
+    /// Keep watch's `node.pause` (the app goes to the background): the
+    /// tunnel's node runs on, as this engine may not stop it; this engine's
+    /// own work stops, so that iOS suspends the app with nothing of it
+    /// halfway through the profile's files. They lie in the app group's
+    /// folder the tunnel's process shares, and iOS ends an app it suspends
+    /// while it holds a lock there (0xdead10cc). The watcher ends (a beat
+    /// under way first), no send starts until `node.resume` (`paused_here`),
+    /// and the running ones get up to [`CLIENT_PAUSE_WAIT`] to end. The
+    /// status as `node.pause` answers it, with `nearby: "stopped"` (no
+    /// background node here) and a `note` when a send was still running.
+    fn pause_client(&self, dir: &Path) -> Value {
+        {
+            let mut w = lock(&self.watcher);
+            w.client_paused = true;
+            w.last_poll = None;
+        }
+        drop(lock(&self.beat));
+        let until = Instant::now() + CLIENT_PAUSE_WAIT;
+        let ended = loop {
+            let flying: usize = lock(&self.send_queues).flying.values().sum();
+            if flying == 0 {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // A send that has not gone is kept on disk now, while the app still
+        // has time (iOS may end a suspended app at will).
+        self.keep_unfinished_sends();
+        let after = probe(dir);
+        let mut status = self.note_probe(&after, false);
+        status["was_running"] = after.running().into();
+        status["nearby"] = "stopped".into();
+        if !ended {
+            status["note"] = "A message was still being sent when Raven went to the background. \
+                              Raven shows how it went when it opens again."
+                .into();
+        }
+        status
     }
 
     /// One beat of the watcher: the node's Status, then (once the identity
@@ -781,8 +897,9 @@ impl Inner {
         // An unlock made elsewhere: the identity loads again here.
         self.reload_after_unlock();
         // Sends held back by a pause or a lock that ended (a resume or an
-        // unlock seen only now) go again.
-        self.release_held_sends();
+        // unlock seen only now) go again; whether Keep watch's node runs is
+        // what this beat's probe said (no second question to it).
+        self.release_held_sends_with(Some(p.running()));
         // The profile as an operation opens it (profile.rs): nothing is read
         // while it is closed (or locked: no identity then), and a key
         // raven-node's start made necessary is loaded.
@@ -811,6 +928,11 @@ impl Inner {
 /// `node.pause` holds this profile's own node (embedded only): a send
 /// meanwhile is held back until `node.resume`.
 pub(crate) fn paused_here(inner: &Inner) -> bool {
+    // Keep watch's pause holds this engine's own sends (the tunnel's node
+    // goes on with those it has).
+    if node_elsewhere() {
+        return lock(&inner.watcher).client_paused;
+    }
     #[cfg(feature = "embedded-node")]
     if embedded_mode() {
         return inner.data_dir().is_ok_and(crate::embedded::paused_for);
@@ -821,10 +943,15 @@ pub(crate) fn paused_here(inner: &Inner) -> bool {
 
 /// Keep watch runs this profile's node ([`node_elsewhere`]) and it is not
 /// running now: a send meanwhile is held back until it runs again (the
-/// watcher's look lets it go: `tick`). Asks the node (a ping on the
-/// socket file; none there answers at once).
-pub(crate) fn waits_for_keep_watch(inner: &Inner) -> bool {
-    node_elsewhere() && inner.data_dir().is_ok_and(|dir| !probe(dir).running())
+/// watcher's look lets it go: `tick`). `node_runs`: whether it runs as a
+/// probe made just now said (the watcher's beat), else (`None`) the node
+/// is asked here (a ping on the socket file; none there answers at once).
+pub(crate) fn waits_for_keep_watch_with(inner: &Inner, node_runs: Option<bool>) -> bool {
+    node_elsewhere()
+        && match node_runs {
+            Some(runs) => !runs,
+            None => inner.data_dir().is_ok_and(|dir| !probe(dir).running()),
+        }
 }
 
 /// An `events.poll` or `events.wait` answer.
@@ -845,7 +972,17 @@ fn watch(me: Weak<Inner>) {
             };
             {
                 let mut w = lock(&inner.watcher);
-                if w.last_poll.is_none_or(|at| at.elapsed() > WATCH_IDLE_STOP) {
+                if w.client_paused || w.last_poll.is_none_or(|at| at.elapsed() > WATCH_IDLE_STOP) {
+                    w.running = false;
+                    return;
+                }
+            }
+            // One beat at a time under the gate Keep watch's pause waits on;
+            // a pause that came meanwhile ends the watcher before the beat.
+            let _beat = lock(&inner.beat);
+            {
+                let mut w = lock(&inner.watcher);
+                if w.client_paused {
                     w.running = false;
                     return;
                 }

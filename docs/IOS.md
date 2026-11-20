@@ -539,11 +539,27 @@ What the engine does for it:
   node. `node.start` finds the tunnel's node when it runs; when none runs it
   answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") and
   the app asks the tunnel to start it. `node.stop` leaves it running
-  (`stop: "managed"`). A message written while the tunnel's node does not
-  run waits (Sending, kept as not sent should the app end) and goes when
-  that node runs again, at the engine's next look. `node.pause`,
-  `node.resume`, `mail.check` and `network.path` answer `NOT_AVAILABLE_YET`
-  there: the tunnel's engine does those for its node.
+  (`stop: "managed"`), or says that none runs (`stop: "not_running"`, with
+  Keep watch's note). The CLI's own starts inside that engine (a send's, a
+  retry's) follow the same rule: they use the tunnel's node while it runs
+  and refuse in Keep watch's words while it does not; they never start a
+  program, remove the socket file or try its lock. A message written while
+  the tunnel's node does not run waits (Sending, kept as not sent should
+  the app end) and goes when that node runs again, at the engine's next
+  look. `mail.check` answers `NOT_AVAILABLE_YET` there: the tunnel's node
+  fetches its own mail.
+- **The app in the background.** `node.pause` in the app's engine leaves
+  the tunnel's node running and pauses only that engine, for the iOS rule
+  below (`0xdead10cc`): its watcher ends once a beat under way has ended,
+  a send written or due meanwhile waits (Sending, kept as not sent) until
+  `node.resume`, and the sends already under way get up to 10 seconds to
+  end. It answers `was_running` (the tunnel's node runs), `nearby:
+  "stopped"` (the app has no background node of its own) and a `note` when
+  a send was still under way. `node.resume` ends the pause, lets the held
+  sends go and looks for the tunnel's node as `node.start` does.
+  `network.path` sets the app engine's own kind of network: a typing
+  warm-up asks it, and is off on mobile data unless turned on, as with the
+  embedded node. The tunnel's node is told nothing yet.
 - **The socket file.** A profile in an app group's folder
   (`…/Containers/Shared/AppGroup/<UUID>/…`) has its socket in the group's
   own folder, the one place both programs reach, as
@@ -551,31 +567,44 @@ What the engine does for it:
   bytes `sun_path` takes); the instance lock lies beside it. Only the
   programs of the group can open that folder: the sandbox keeps everyone
   else out (every app runs as the same user on iOS, so the peer check says
-  nothing there).
+  nothing there). No error or log line names that folder: the app's engine
+  says "the profile's socket file", and the node's errors for the file it
+  serves name none. In the iOS Simulator the group's folder is too long
+  for `sun_path` (its path holds the Mac's home folder and two UUIDs), so
+  the socket falls back to `/tmp/raven-<uid>/` as on other systems: Keep
+  watch is tried on devices only.
 - **Keys.** With `RAVEN_KEYCHAIN_ACCESS_GROUP` set to the app group's
   identifier (both programs have the group in their entitlements), every
   item is added to that access group and looked for there only, so the
   tunnel opens the keys the app made. Without it, as before, the program's
-  own default group.
+  own default group. An item the program keeps outside the shared group
+  (one made before the group was set) is never made again inside it: the
+  add is refused as a duplicate, since a second key beside the first would
+  leave a chat history unread. Moving such items is the profile move
+  (below).
 
-Not built yet, in this order: the tunnel's real mode (the node on the app's
-profile, started and stopped by the app through the tunnel); the app's
-client mode; turning Keep watch on or off while the app runs (an engine
-chooses its mode once per process today, so the app would have to stop its
-own node and then connect over the file, and the other way round); moving a
-profile into the app group (its keys into the shared
-group, the profile binding of section 4 for a path in the group, the old
-profile kept until the move is proven); a notice from the tunnel when a
-message comes; the Keep watch page. Two iOS rules shape it. iOS ends an app
-that is suspended while it holds a lock on a file in a shared folder
-(`0xdead10cc`): the app must hold no store or lock open there when it leaves
-the screen (the engine's reads and sends take theirs for the moment of the
-operation). And Apple writes that a packet tunnel is for a VPN's traffic
-(TN3120), so running Raven's node there is a known risk at review (section
-11).
+The iPhone app's lab build runs this on a device: the tunnel's node on a
+lab profile in the group's folder, and the app as its client when a lab
+switch says so (section 10). Not built yet, in this order: turning Keep
+watch on or off while the app runs (an engine chooses its mode once per
+process today, so the app would have to stop its own node and then connect
+over the file, and the other way round); moving a profile into the app
+group (its keys into the shared group, the profile binding of section 4
+for a path in the group, the old profile kept until the move is proven; an
+erase must then reach the items left outside the group too); a notice from
+the tunnel when a message comes; the Keep watch page; the send notes of
+the app's engine (its sends write no line in the node's log, which is the
+tunnel's). Two iOS rules shape it. iOS ends an app that is suspended while
+it holds a lock on a file in a shared folder (`0xdead10cc`): the app must
+hold no store or lock open there when it leaves the screen (the engine's
+reads and sends take theirs for the moment of the operation, and the pause
+above ends the rest). And Apple writes that a packet tunnel is for a VPN's
+traffic (TN3120), so running Raven's node there is a known risk at review
+(section 11).
 
 The engine's part is tested on macOS with two processes on one profile
-(`the_app_is_a_client_of_the_node_keep_watch_runs`; the lab switch
+(`the_app_is_a_client_of_the_node_keep_watch_runs`,
+`the_cli_starts_nothing_in_an_app_keep_watch_runs`; the lab switch
 `RAVEN_LAB_NODE_ELSEWHERE=1`, debug builds only, stands in for `external`).
 
 ## 9. Building and testing
@@ -640,8 +669,10 @@ node stays paused, `node.resume`, and a direct delivery again.
 | Raven passphrase: the switch to the vault and back (a keychain in memory) | `raven_passphrase::tests` | the same tests (not run yet) | not yet |
 | Raven passphrase against the data-protection keychain (`cku` back after a remove, marker `ios-keychain`) | – | `on_ios_the_keys_move_between_the_keychain_and_the_vault` (not run yet) | not yet |
 | Lock v2 held while the embedded node is stopped (`lock.now`, then a locked start) | `lock_v2_embedded` | not yet | not yet |
-| Keep watch: an app's engine as the client of the node another process runs (the socket file served beside in process and bound again, a start refused in Keep watch's words, a stop left, a send that waits for that node) | `the_app_is_a_client_of_the_node_keep_watch_runs` | not yet | not yet |
-| Keep watch: the socket in an app group's folder, the shared keychain access group | `ipc::tests::an_app_groups_profile_has_its_socket_in_the_groups_folder`, `apple_keychain::access_group_tests` (the rules; the iOS code is compiled for iOS and checked there) | not yet | not yet |
+| Keep watch: an app's engine as the client of the node another process runs (the socket file served beside in process and bound again, a start refused in Keep watch's words, a stop left, a send that waits for that node) | `the_app_is_a_client_of_the_node_keep_watch_runs` | not yet | the iPhone app's lab build on two iPhones (iOS 26 and 27), 2026-11-20: the app as the client showed the messages that came while it was closed and sent 3 (delivered) |
+| Keep watch: the app's pause and resume beside that node (its sends held, its watcher ended), its own `network.path`, the CLI's own starts in its engine (none starts a program or touches the socket file) | `the_app_is_a_client_of_the_node_keep_watch_runs`, `the_cli_starts_nothing_in_an_app_keep_watch_runs` | not yet | not yet |
+| Keep watch: the node in the tunnel with the app closed or suspended | – | – | the same lab build, 2026-11-20: Tor ready in 16 to 26 s, the tunnel at 11 to 12 MB of its 50 MB, 10 of 10 messages came with the app closed and 10 of 10 with it suspended |
+| Keep watch: the socket in an app group's folder, the shared keychain access group | `ipc::tests::an_app_groups_profile_has_its_socket_in_the_groups_folder`, `apple_keychain::access_group_tests` (the rules; the iOS code is compiled for iOS and checked there) | not yet | the same lab build: one socket file across the app's and the tunnel's sandboxes, and the tunnel opened the keys the app made |
 | `RavenClient.xcframework` (release) linked by Xcode's clang into a C program: new identity in the Keychain, node started, paused, mail check, resumed, stopped | – | `simulator_smoke.sh` | not yet |
 | netwatch reading the interfaces itself, the app's `network.path` report read at once, a new start forgetting the last one's failures | `netwatch::tests::polled_readings_tell_what_came_and_went`, `the_apps_report_is_read_at_once_and_a_new_kind_is_a_route_move`, `outbox::tests::a_new_life_is_taken_once_by_the_next_worker` (injected readings: the iOS branch itself is compiled for iOS only) | not yet | not yet |
 | Local Network permission, background refresh, file protection, App Store signing | – | – | not yet |

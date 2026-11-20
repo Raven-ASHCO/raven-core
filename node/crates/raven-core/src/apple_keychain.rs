@@ -159,6 +159,25 @@ mod ios {
         q
     }
 
+    /// Whether an item of `service` and `account` exists in any access
+    /// group this program may read (a query that names no group searches
+    /// them all). No value is read.
+    fn exists_in_any_group(service: &str, account: &str) -> Result<bool> {
+        let mut q = query_in(service, Some(account));
+        q.push((
+            key(unsafe { kSecReturnAttributes }),
+            CFBoolean::true_value().into_CFType(),
+        ));
+        Ok(match copy_matching(&q)? {
+            Some(found) => {
+                // SAFETY: a live CF object we own (create rule).
+                unsafe { CFRelease(found) };
+                true
+            }
+            None => false,
+        })
+    }
+
     /// Runs a copy query: its result as a +1 reference (`None`: no match).
     fn copy_matching(q: &[(CFString, CFType)]) -> Result<Option<CFTypeRef>> {
         let q = CFDictionary::from_CFType_pairs(q);
@@ -172,8 +191,16 @@ mod ios {
         Ok((!found.is_null()).then_some(found))
     }
 
-    /// Add-only: `errSecDuplicateItem` when the item exists.
+    /// Add-only: `errSecDuplicateItem` when the item exists. With Keep
+    /// watch's shared group ([`super::ACCESS_GROUP_ENV`]) also when this
+    /// program keeps an item of that name outside the group (made before
+    /// the group was set): a new one in the group would be a second key
+    /// beside the first (a chat history no longer read). Moving such an
+    /// item is Keep watch's profile move (docs/IOS.md 8.2), never an add.
     pub(crate) fn add_generic_password(service: &str, account: &str, value: &[u8]) -> Result<()> {
+        if super::access_group().is_some() && exists_in_any_group(service, account)? {
+            return Err(Error::from_code(errSecDuplicateItem));
+        }
         let mut attrs = query(service, Some(account));
         attrs.push((
             key(unsafe { kSecAttrAccessible }),

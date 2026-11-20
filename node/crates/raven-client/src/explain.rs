@@ -327,7 +327,8 @@ pub fn never_reached(outcome: &str) -> bool {
 /// with nothing dialled or written: the app's own node is paused
 /// (raven-node's embedded `PAUSED_TEXT`, the iPhone app in the background)
 /// or Lock v2 holds the profile (`LOCKED_V2_TEXT`), or (Keep watch) the
-/// node the app's tunnel runs is not running (node.rs `ELSEWHERE_TEXT`).
+/// node the app's tunnel runs is not running (node.rs `ELSEWHERE_TEXT`)
+/// or the app is in the background (node.rs `CLIENT_PAUSED_TEXT`).
 /// Such a send waits for the resume, the unlock or that node instead of
 /// ending "Not sent".
 pub fn held_back(text: &str) -> bool {
@@ -335,6 +336,8 @@ pub fn held_back(text: &str) -> bool {
         || paused(text)
         // Keep watch runs the node and runs none now: the send waits for it.
         || text.contains(crate::node::ELSEWHERE_TEXT)
+        // Keep watch's pause holds the app's own sends until the resume.
+        || text.contains(crate::node::CLIENT_PAUSED_TEXT)
 }
 
 #[cfg(feature = "embedded-node")]

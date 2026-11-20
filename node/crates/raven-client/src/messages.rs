@@ -1676,7 +1676,16 @@ impl Inner {
     /// v2 holds the profile, `node.pause` holds the app's own node, or the
     /// node Keep watch runs is not running (it asks the node).
     pub(crate) fn sends_held_back(&self) -> bool {
-        self.locked() || crate::node::paused_here(self) || crate::node::waits_for_keep_watch(self)
+        self.sends_held_back_with(None)
+    }
+
+    /// [`Self::sends_held_back`], with whether Keep watch's node runs as a
+    /// probe just said (`Some`), else asked here. Never called with the
+    /// send queues locked: asking that node may take a ping's timeout.
+    pub(crate) fn sends_held_back_with(&self, node_runs: Option<bool>) -> bool {
+        self.locked()
+            || crate::node::paused_here(self)
+            || crate::node::waits_for_keep_watch_with(self, node_runs)
     }
 
     /// A send the worker held back ([`Outcome::HeldBack`]; `raw` says why)
@@ -1690,12 +1699,12 @@ impl Inner {
     /// ([`Self::keep_until_sent`]).
     fn hold_send(&self, id: &str, peer: &str, raw: &str) {
         let by_lock = raw.contains(raven_core::privacy::LOCKED_V2_TEXT) || self.locked();
+        // Asked before the queues are locked (a question to Keep watch's
+        // node may take its timeout).
+        let held_back = by_lock || self.sends_held_back();
         let held = {
             let mut queues = lock(&self.send_queues);
-            if by_lock
-                || self.sends_held_back()
-                || self.enqueue_locked(&mut queues, id, peer, true).is_err()
-            {
+            if held_back || self.enqueue_locked(&mut queues, id, peer, true).is_err() {
                 queues.held.push((id.to_owned(), peer.to_owned()));
                 Some(queues.held.len())
             } else {
@@ -1708,6 +1717,8 @@ impl Inner {
         };
         let why = if by_lock {
             "locked"
+        } else if crate::node::paused_here(self) {
+            "paused"
         } else if crate::node::node_elsewhere() {
             "waiting for Keep watch"
         } else {
@@ -1723,8 +1734,22 @@ impl Inner {
     /// in the order they were written. Nothing while anything still holds
     /// them back. `true`: some went.
     pub(crate) fn release_held_sends(&self) -> bool {
+        self.release_held_sends_with(None)
+    }
+
+    /// [`Self::release_held_sends`], with whether Keep watch's node runs as
+    /// the watcher's beat just saw it (`Some`), else asked here. The
+    /// question is asked with the queues unlocked; a send held meanwhile
+    /// goes with the others, and one that goes while the node stopped
+    /// meanwhile is held again by its worker.
+    pub(crate) fn release_held_sends_with(&self, node_runs: Option<bool>) -> bool {
+        // Its own statement: the queues' guard ends here, before the question.
+        let none_held = lock(&self.send_queues).held.is_empty();
+        if none_held || self.sends_held_back_with(node_runs) {
+            return false;
+        }
         let mut queues = lock(&self.send_queues);
-        if queues.held.is_empty() || self.sends_held_back() {
+        if queues.held.is_empty() {
             return false;
         }
         let held = std::mem::take(&mut queues.held);

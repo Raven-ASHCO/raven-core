@@ -532,10 +532,17 @@ runs with `RAVEN_NODE_SERVES_SOCKET=1` (its node answers on the socket file as w
 process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In that engine
 `NodeStatus` has the tunnel's `pid` and no `embedded`; `node.start` finds the tunnel's node, or
 answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") when none runs; `node.stop`
-leaves it running with `stop: "managed"`; a send while it does not run is held back as above
-and goes when it runs again; `node.pause`, `node.resume`, `mail.check` and `network.path`
-answer `NOT_AVAILABLE_YET`. `RAVEN_KEYCHAIN_ACCESS_GROUP` (both engines: the app group's
-identifier) puts the profile's keychain items in the access group the two programs share.
+leaves it running with `stop: "managed"`, or answers `stop: "not_running"` with Keep watch's
+`note` when none runs; a send while it does not run is held back as above and goes when it runs
+again. `node.pause` (the app goes to the background) leaves the tunnel's node running and pauses
+only the app's engine: its watcher ends, a send meanwhile is held back until `node.resume`, and
+the sends under way get up to 10 s to end; it answers `was_running`, `nearby: "stopped"` and a
+`note` when a send was still under way. `node.resume` ends that pause and looks for the tunnel's
+node as `node.start` does. `network.path` sets the app engine's own network kind (typing
+warm-ups read it). `mail.check` answers `NOT_AVAILABLE_YET`. `RAVEN_KEYCHAIN_ACCESS_GROUP` (both
+engines: the app group's identifier) puts the profile's keychain items in the access group the
+two programs share; an item the program keeps outside that group is never added again inside
+it (the add is refused as a duplicate).
 
 ### Warm-ups (Tor, lab)
 
