@@ -244,12 +244,26 @@ struct SendPause {
     paused: Vec<std::path::PathBuf>,
     waiting: Vec<std::thread::ThreadId>,
     looking: Vec<std::thread::ThreadId>,
+    /// How many pauses began for each profile in this process
+    /// ([`pause_sends`]): a look at a friend that one came into is made
+    /// again ([`LookingAtFriend::end`]).
+    begun: Vec<(std::path::PathBuf, u64)>,
+}
+
+impl SendPause {
+    fn begun(&self, data_dir: &Path) -> u64 {
+        self.begun
+            .iter()
+            .find(|(d, _)| d == data_dir)
+            .map_or(0, |(_, n)| *n)
+    }
 }
 
 static SEND_PAUSE: std::sync::Mutex<SendPause> = std::sync::Mutex::new(SendPause {
     paused: Vec::new(),
     waiting: Vec::new(),
     looking: Vec::new(),
+    begun: Vec::new(),
 });
 static SEND_PAUSE_ENDED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -263,6 +277,10 @@ fn send_pause() -> std::sync::MutexGuard<'static, SendPause> {
 #[cfg_attr(not(feature = "engine"), allow(dead_code))]
 pub(crate) fn pause_sends(data_dir: &Path) {
     let mut p = send_pause();
+    match p.begun.iter_mut().find(|(d, _)| d == data_dir) {
+        Some((_, n)) => *n += 1,
+        None => p.begun.push((data_dir.to_path_buf(), 1)),
+    }
     if !p.paused.iter().any(|d| d == data_dir) {
         p.paused.push(data_dir.to_path_buf());
     }
@@ -288,21 +306,48 @@ pub(crate) fn send_holds_nothing(thread: std::thread::ThreadId) -> bool {
 /// profile's socket (a route's own probes run on threads of their own and
 /// open no store). Keep watch's pause does not wait for such a send
 /// ([`send_holds_nothing`]); it waits after its look if the pause still
-/// holds then ([`wait_while_sends_paused`]).
-struct LookingAtFriend(std::thread::ThreadId);
+/// holds then ([`Self::end`]).
+struct LookingAtFriend {
+    thread: std::thread::ThreadId,
+    /// The pauses of its profile begun as the look began
+    /// ([`SendPause::begun`]), and whether the profile was paused then.
+    pauses: u64,
+    paused: bool,
+}
+
+/// The most looks of one send at its friend ([`LookingAtFriend::end`]).
+const MOST_LOOKS: u32 = 3;
 
 impl LookingAtFriend {
-    fn start() -> Self {
-        let me = std::thread::current().id();
-        send_pause().looking.push(me);
-        Self(me)
+    fn start(data_dir: &Path) -> Self {
+        let thread = std::thread::current().id();
+        let mut p = send_pause();
+        p.looking.push(thread);
+        Self {
+            thread,
+            pauses: p.begun(data_dir),
+            paused: p.paused.iter().any(|d| d == data_dir),
+        }
+    }
+
+    /// The look is over: the send waits while Keep watch's pause holds its
+    /// profile ([`wait_while_sends_paused`]), holding nothing. Whether a
+    /// pause came into the look or its wait: the app was in the background
+    /// meanwhile, perhaps suspended for hours, so what the look saw (the
+    /// friend's routes and offer, a probe cut short) may be old or from
+    /// another network, and the send looks again.
+    fn end(self, data_dir: &Path, peer: &[u8; 32]) -> bool {
+        let (pauses, paused) = (self.pauses, self.paused);
+        drop(self);
+        wait_while_sends_paused(data_dir, peer);
+        paused || send_pause().begun(data_dir) != pauses
     }
 }
 
 impl Drop for LookingAtFriend {
     fn drop(&mut self) {
         let mut p = send_pause();
-        if let Some(at) = p.looking.iter().position(|t| *t == self.0) {
+        if let Some(at) = p.looking.iter().position(|t| *t == self.thread) {
             p.looking.swap_remove(at);
         }
     }
@@ -2201,9 +2246,6 @@ pub fn run_pair_init_and_send_routes(
     // probe's answer.
     let can_queue = matches!(offline_send_target(data_dir, &peer_pub), Ok(Some(_)));
     let first_message = !can_queue && park_device(data_dir, &peer_pub).is_none();
-    // From here to the end of the probes: questions over the profile's
-    // socket only (Keep watch's pause does not wait for them).
-    let looking = LookingAtFriend::start();
     let probe_timeout = if first_message {
         DIAL_IPC_TIMEOUT
     } else {
@@ -2220,189 +2262,208 @@ pub fn run_pair_init_and_send_routes(
         in_order = ProbePlan::in_order(routes.len());
         &in_order
     };
-    let probes_started = now_ms();
-    // (index into `routes`, reached the contact) per probe, for the memory.
-    let mut probed: Vec<(usize, bool)> = Vec::new();
-    let mut probe_errors: Vec<String> = Vec::new();
-    // (route index, the route dialled, the friend's offer).
-    let mut answered: Option<(usize, DialRoute, raven_core::LanBundle)> = None;
-    // What raven-node saw of the contact lately (E2 r9 #1, #2): its LAN
-    // sightings for Tor's head start, and the routes that just failed.
-    let asked: Vec<(String, String)> = routes
-        .iter()
-        .map(|r| {
-            (
-                r.carrier.outbox().label().to_string(),
-                r.dial.trim().to_string(),
-            )
-        })
-        .collect();
-    let reach =
-        super::ipc_client::contact_reach_within(data_dir, peer_pub_hex, &asked, CONTACT_REACH_WAIT);
-    // E2 r9 #2: every route of a message that can be queued failed moments
-    // ago, with no sign of the contact since and no new route: queued at
-    // once ("Raven keeps trying"), not dialled again (10 sends to an
-    // unreachable friend took 13 s each).
-    let recent = reach
-        .as_ref()
-        .filter(|_| !first_message)
-        .map(|r| recent_failures(routes, r, known))
-        .unwrap_or_default();
-    let skip = every_route_failed(routes, &recent, known);
-    // Some routes failed lately, not all: the race leaves those out (r38
-    // K4); a first message always tries every route.
-    let partial;
-    let known = match skipped_routes(&recent, known) {
-        left_out if skip.is_none() && !left_out.is_empty() && left_out.len() < routes.len() => {
-            partial = known.with_known(left_out);
-            &partial
-        }
-        _ => known,
-    };
-    if let Some((errors, age_s)) = skip {
-        if !ctx.chat {
-            eprintln!(
-                "{C_DIM}{}{C_RESET}",
-                not_dialled_line(&ctx.display_name(), &recent, age_s)
-            );
-        }
-        // D1 (b): the same, in counts.
-        let busy = recent.iter().flatten().any(|(e, _)| e == TOR_BUSY);
-        send_note(
-            &peer_pub,
-            &if busy {
-                "not dialled: Tor is busy with an earlier message (the outbox carries it)"
-                    .to_string()
-            } else {
-                format!("not dialled: every way failed {age_s} s ago")
-            },
-        );
-        probe_errors = errors;
-    }
-    let head_start = tor_head_start(
-        routes.iter().any(|r| r.carrier == DialCarrier::Lan),
-        reach.as_ref().map(|r| r.lan_seen_s),
-        probe_plan
-            .order
-            .first()
-            .and_then(|&i| routes.get(i))
-            .is_some_and(|r| matches!(r.carrier, DialCarrier::P2p | DialCarrier::Internet))
-            && probe_plan.remembers_a_route(),
-    );
-    // A first message probes again (up to FIRST_MESSAGE_PROBES rounds) while
-    // the friend's computer answers and closes the link: one refusal for
-    // now was final before, and only a retyped message went out (E1).
-    for round in 0..FIRST_MESSAGE_PROBES {
-        if !probe_errors.is_empty() && round == 0 {
-            // Every route failed just now (#2): nothing to probe.
-            break;
-        }
-        if round > 0 {
-            if answered.is_some() || !probe_again(!can_queue, &probe_errors) {
-                break;
-            }
-            std::thread::sleep(FIRST_MESSAGE_PROBE_PAUSE);
-            probed.clear();
-            probe_errors.clear();
-        }
-        let order: Vec<usize> = probe_plan
-            .order
+    // The look at the friend, made again when Keep watch's pause of the app
+    // came into it (`LookingAtFriend::end`).
+    let mut looks = 0;
+    let (probes_started, probed, probe_errors, answered) = loop {
+        looks += 1;
+        // From here to the end of the probes: questions over the profile's
+        // socket only (Keep watch's pause does not wait for them).
+        let looking = LookingAtFriend::start(data_dir);
+        let probes_started = now_ms();
+        // (index into `routes`, reached the contact) per probe, for the memory.
+        let mut probed: Vec<(usize, bool)> = Vec::new();
+        let mut probe_errors: Vec<String> = Vec::new();
+        // (route index, the route dialled, the friend's offer).
+        let mut answered: Option<(usize, DialRoute, raven_core::LanBundle)> = None;
+        // What raven-node saw of the contact lately (E2 r9 #1, #2): its LAN
+        // sightings for Tor's head start, and the routes that just failed.
+        let asked: Vec<(String, String)> = routes
             .iter()
-            .copied()
-            .filter(|&i| i < routes.len())
+            .map(|r| {
+                (
+                    r.carrier.outbox().label().to_string(),
+                    r.dial.trim().to_string(),
+                )
+            })
             .collect();
-        // The race (design 2026-10-tor-fallback §2; E2 r9 #1): every route
-        // at once, the direct ones a moment apart, Tor after its head start
-        // (none for a friend not seen on the LAN lately) or as soon as the
-        // direct ones failed. Probes carry no message, so two at once can
-        // send nothing twice.
-        let onion = routes.iter().position(|r| r.carrier == DialCarrier::Onion);
-        let probe = route_prober(data_dir, routes, known, peer_pub_hex, probe_timeout);
-        let stagger = if probe_plan.remembers_a_route() {
-            REMEMBERED_STAGGER
-        } else {
-            DIRECT_STAGGER
+        let reach = super::ipc_client::contact_reach_within(
+            data_dir,
+            peer_pub_hex,
+            &asked,
+            CONTACT_REACH_WAIT,
+        );
+        // E2 r9 #2: every route of a message that can be queued failed moments
+        // ago, with no sign of the contact since and no new route: queued at
+        // once ("Raven keeps trying"), not dialled again (10 sends to an
+        // unreachable friend took 13 s each).
+        let recent = reach
+            .as_ref()
+            .filter(|_| !first_message)
+            .map(|r| recent_failures(routes, r, known))
+            .unwrap_or_default();
+        let skip = every_route_failed(routes, &recent, known);
+        // Some routes failed lately, not all: the race leaves those out (r38
+        // K4); a first message always tries every route.
+        let partial;
+        let known = match skipped_routes(&recent, known) {
+            left_out if skip.is_none() && !left_out.is_empty() && left_out.len() < routes.len() => {
+                partial = known.with_known(left_out);
+                &partial
+            }
+            _ => known,
         };
-        let outcome = probe_round(&order, onion, head_start, stagger, probe);
-        let ended = outcome.done.last().map(|(_, _, at)| *at);
-        // A route still running when another answered lost the race: for
-        // the route memory it did not answer (a black-holed LAN address is
-        // otherwise never seen to fail, and stays first).
-        let lost = outcome.running.clone();
-        for &i in &outcome.running {
-            if let Some(route) = routes.get(i).filter(|_| super::ext::verbose()) {
+        if let Some((errors, age_s)) = skip {
+            if !ctx.chat {
                 eprintln!(
                     "{C_DIM}{}{C_RESET}",
-                    race_line(
-                        route,
-                        outcome.started_at(i),
-                        "did not answer before another way did",
-                        ended.unwrap_or_default()
-                    )
+                    not_dialled_line(&ctx.display_name(), &recent, age_s)
                 );
             }
+            // D1 (b): the same, in counts.
+            let busy = recent.iter().flatten().any(|(e, _)| e == TOR_BUSY);
+            send_note(
+                &peer_pub,
+                &if busy {
+                    "not dialled: Tor is busy with an earlier message (the outbox carries it)"
+                        .to_string()
+                } else {
+                    format!("not dialled: every way failed {age_s} s ago")
+                },
+            );
+            probe_errors = errors;
         }
-        let started: Vec<Duration> = outcome
-            .done
-            .iter()
-            .map(|(i, _, _)| outcome.started_at(*i))
-            .collect();
-        for ((i, probe, took), started) in outcome.done.into_iter().zip(started) {
-            let route = &routes[i];
-            // Technical details on demand: what each route did, in the order
-            // they finished, when it started and when it ended.
-            if super::ext::verbose() {
-                let what = match &probe {
-                    Ok(_) => "answered first",
-                    Err(e) if e.starts_with(TOR_BUSY) => {
-                        "not tried again (raven-node's outbox is trying Tor)"
-                    }
-                    Err(e) if e.ends_with("not tried again now)") => {
-                        "not tried again (it failed lately)"
-                    }
-                    Err(_) => "did not answer",
-                };
-                eprintln!("{C_DIM}{}{C_RESET}", race_line(route, started, what, took));
+        let head_start = tor_head_start(
+            routes.iter().any(|r| r.carrier == DialCarrier::Lan),
+            reach.as_ref().map(|r| r.lan_seen_s),
+            probe_plan
+                .order
+                .first()
+                .and_then(|&i| routes.get(i))
+                .is_some_and(|r| matches!(r.carrier, DialCarrier::P2p | DialCarrier::Internet))
+                && probe_plan.remembers_a_route(),
+        );
+        // A first message probes again (up to FIRST_MESSAGE_PROBES rounds) while
+        // the friend's computer answers and closes the link: one refusal for
+        // now was final before, and only a retyped message went out (E1).
+        for round in 0..FIRST_MESSAGE_PROBES {
+            if !probe_errors.is_empty() && round == 0 {
+                // Every route failed just now (#2): nothing to probe.
+                break;
             }
-            match probe {
-                Ok((dialled, bundle)) => {
-                    // Evidence only when it is the contact's own bundle (checked
-                    // again below, where a mismatch refuses the send).
-                    let ok = bundle.cert.user_ed_pub == peer_pub
-                        || bundle.cert.device_ed_pub == peer_pub;
-                    probed.push((i, ok));
-                    answered = Some((i, dialled, bundle));
+            if round > 0 {
+                if answered.is_some() || !probe_again(!can_queue, &probe_errors) {
                     break;
                 }
-                Err(mut e) => {
-                    probed.push((i, false));
-                    // The probe ended before raven-node's own dial: its last check
-                    // of this contact may already say why.
-                    if route.carrier == DialCarrier::P2p
-                        && e.contains("the probe was cut short")
-                        && !e.contains(raven_core::reach_diag::REACH_TAG)
-                    {
-                        if let Some(d) = last_check(data_dir, peer_pub_hex) {
-                            e = format!("{e}; {}", d.render());
-                        }
-                    }
-                    probe_errors.push(if routes.len() > 1 {
-                        format!("{} {}: {e}", route.carrier.label(), dial_shown(route))
-                    } else {
-                        e
-                    });
+                std::thread::sleep(FIRST_MESSAGE_PROBE_PAUSE);
+                probed.clear();
+                probe_errors.clear();
+            }
+            let order: Vec<usize> = probe_plan
+                .order
+                .iter()
+                .copied()
+                .filter(|&i| i < routes.len())
+                .collect();
+            // The race (design 2026-10-tor-fallback §2; E2 r9 #1): every route
+            // at once, the direct ones a moment apart, Tor after its head start
+            // (none for a friend not seen on the LAN lately) or as soon as the
+            // direct ones failed. Probes carry no message, so two at once can
+            // send nothing twice.
+            let onion = routes.iter().position(|r| r.carrier == DialCarrier::Onion);
+            let probe = route_prober(data_dir, routes, known, peer_pub_hex, probe_timeout);
+            let stagger = if probe_plan.remembers_a_route() {
+                REMEMBERED_STAGGER
+            } else {
+                DIRECT_STAGGER
+            };
+            let outcome = probe_round(&order, onion, head_start, stagger, probe);
+            let ended = outcome.done.last().map(|(_, _, at)| *at);
+            // A route still running when another answered lost the race: for
+            // the route memory it did not answer (a black-holed LAN address is
+            // otherwise never seen to fail, and stays first).
+            let lost = outcome.running.clone();
+            for &i in &outcome.running {
+                if let Some(route) = routes.get(i).filter(|_| super::ext::verbose()) {
+                    eprintln!(
+                        "{C_DIM}{}{C_RESET}",
+                        race_line(
+                            route,
+                            outcome.started_at(i),
+                            "did not answer before another way did",
+                            ended.unwrap_or_default()
+                        )
+                    );
                 }
             }
+            let started: Vec<Duration> = outcome
+                .done
+                .iter()
+                .map(|(i, _, _)| outcome.started_at(*i))
+                .collect();
+            for ((i, probe, took), started) in outcome.done.into_iter().zip(started) {
+                let route = &routes[i];
+                // Technical details on demand: what each route did, in the order
+                // they finished, when it started and when it ended.
+                if super::ext::verbose() {
+                    let what = match &probe {
+                        Ok(_) => "answered first",
+                        Err(e) if e.starts_with(TOR_BUSY) => {
+                            "not tried again (raven-node's outbox is trying Tor)"
+                        }
+                        Err(e) if e.ends_with("not tried again now)") => {
+                            "not tried again (it failed lately)"
+                        }
+                        Err(_) => "did not answer",
+                    };
+                    eprintln!("{C_DIM}{}{C_RESET}", race_line(route, started, what, took));
+                }
+                match probe {
+                    Ok((dialled, bundle)) => {
+                        // Evidence only when it is the contact's own bundle (checked
+                        // again below, where a mismatch refuses the send).
+                        let ok = bundle.cert.user_ed_pub == peer_pub
+                            || bundle.cert.device_ed_pub == peer_pub;
+                        probed.push((i, ok));
+                        answered = Some((i, dialled, bundle));
+                        break;
+                    }
+                    Err(mut e) => {
+                        probed.push((i, false));
+                        // The probe ended before raven-node's own dial: its last check
+                        // of this contact may already say why.
+                        if route.carrier == DialCarrier::P2p
+                            && e.contains("the probe was cut short")
+                            && !e.contains(raven_core::reach_diag::REACH_TAG)
+                        {
+                            if let Some(d) = last_check(data_dir, peer_pub_hex) {
+                                e = format!("{e}; {}", d.render());
+                            }
+                        }
+                        probe_errors.push(if routes.len() > 1 {
+                            format!("{} {}: {e}", route.carrier.label(), dial_shown(route))
+                        } else {
+                            e
+                        });
+                    }
+                }
+            }
+            if answered.is_some() {
+                probed.extend(lost.into_iter().map(|i| (i, false)));
+            }
         }
-        if answered.is_some() {
-            probed.extend(lost.into_iter().map(|i| (i, false)));
+        // Keep watch's pause of the app (iOS): the send waits with nothing held
+        // and no store open, and goes on (the route memory first) when the app
+        // is opened again; a look the pause came into is made again.
+        if looking.end(data_dir, &peer_pub) && looks < MOST_LOOKS {
+            send_note(
+                &peer_pub,
+                "looks again: Raven was in the background meanwhile",
+            );
+            continue;
         }
-    }
-    drop(looking);
-    // Keep watch's pause of the app (iOS): nothing is held and no store is
-    // open; the send goes on (the route memory first) when the app is
-    // opened again.
-    wait_while_sends_paused(data_dir, &peer_pub);
+        break (probes_started, probed, probe_errors, answered);
+    };
     // Outside the send lock (the memory has its own).
     probe_plan.teach(data_dir, &peer_pub, &probed, probes_started);
     // From here on the send reads and writes per-peer session state: serialise it
@@ -8554,13 +8615,37 @@ mod send_path_tests {
         send.join().unwrap();
         assert!(!send_holds_nothing(id));
         // A send that looks at its friend holds nothing either, until its
-        // look ends.
+        // look ends; a look no pause came into is not made again.
         let me = std::thread::current().id();
-        {
-            let _look = LookingAtFriend::start();
-            assert!(send_holds_nothing(me));
-        }
+        let look = LookingAtFriend::start(paused.path());
+        assert!(send_holds_nothing(me));
+        assert!(!look.end(paused.path(), &peer), "no pause came");
         assert!(!send_holds_nothing(me));
+        // A pause came into the look and ended within it: the look is made
+        // again (what it saw may be from before a suspension).
+        let look = LookingAtFriend::start(paused.path());
+        pause_sends(paused.path());
+        resume_sends(paused.path());
+        assert!(look.end(paused.path(), &peer), "a pause came into the look");
+        // A look made while its profile was paused: again too, after its
+        // wait for the resume.
+        pause_sends(paused.path());
+        let look = LookingAtFriend::start(paused.path());
+        let dir = paused.path().to_path_buf();
+        let resume = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            resume_sends(&dir);
+        });
+        let started = Instant::now();
+        assert!(look.end(paused.path(), &peer), "a look while paused");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        resume.join().unwrap();
+        assert!(!send_holds_nothing(me));
+        // A pause of another profile in this process is none of its own.
+        let look = LookingAtFriend::start(paused.path());
+        pause_sends(other.path());
+        resume_sends(other.path());
+        assert!(!look.end(paused.path(), &peer), "another profile's pause");
     }
 
     #[test]

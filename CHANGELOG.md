@@ -109,7 +109,8 @@ independent review.
   `node.pause` pauses only the app's own work (its watcher, its sends, its pictures pass, the
   calls under way) while the tunnel's node runs on, within a budget of 6 s by default
   (`budget_ms`): a send that is still looking at the friend holds nothing and waits for the resume
-  before its next store work, the rest gets the budget to end. `node.resume` ends that pause and
+  before its next store work, and looks at the friend again after it; the rest gets the budget to
+  end, and keeping a message on disk waits for no lock past it. `node.resume` ends that pause and
   lets the waiting messages go in the order they were written; both take the app's count of its
   trips (`seq`), so one that comes late changes nothing. A friend's newer message no longer starts
   while an older one is held back, and a message held back by a lock made elsewhere waits for the
@@ -119,7 +120,8 @@ independent review.
   the keychain group set, a key that is only ever added and that the program keeps outside the
   group is never made a second time inside it. The errors about the socket file, about a profile
   folder that cannot be made and about a node of another profile in the process name no folder.
-  The client engine's send notes go into the profile's service log, marked as the app's.
+  The client engine's send notes go into the profile's service log, marked as the app's, and
+  every line of that log goes in one write, so no line falls into another.
 - Lab builds of the engine with Tor in process have one more C function, `raven_watch_probe`: Tor
   alone with a throwaway onion service, for the iPhone app's lab tunnel to measure how much memory
   Tor takes there and whether it lives through an iPhone's sleeps (`docs/IOS.md`, section 8.1). It

@@ -1843,6 +1843,28 @@ fn keep_watch_pause_beside_a_slow_send() {
     );
     assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
     b.wait_incoming(&tunnel, LOOKING, Duration::from_secs(30));
+    // The CLI's own notes of that send come through the engine's sink into
+    // the profile's service log, as the app's: it waited for the resume,
+    // and looked at B again (what it saw may be from before a suspension).
+    // Each is a whole line beside the tunnel's own.
+    let log = tunnel.log();
+    for said in [
+        "send waits: Raven is in the background",
+        "looks again: Raven was in the background meanwhile",
+    ] {
+        assert!(
+            log.contains(&format!("(the app's tag), {said}")),
+            "{said}\n{log}"
+        );
+    }
+    for line in log.lines().filter(|l| l.contains("raven-client send:")) {
+        assert!(
+            line.split_once(' ').is_some_and(|(stamp, rest)| {
+                stamp.ends_with('Z') && rest.starts_with("raven-client send: contact #")
+            }),
+            "{line}"
+        );
+    }
 
     // The pause comes while the send's message is under way: its second
     // link, after the look's, is coming up.

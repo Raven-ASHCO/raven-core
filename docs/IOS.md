@@ -561,18 +561,29 @@ What the engine does for it:
   CLI's send before its next store work; `node.start` is refused
   (`NODE_NOT_RUNNING`, "Raven is in the background. ...") and a typing
   warm-up is skipped (`paused`). The sends past that point, the pictures
-  pass and the calls already under way get the rest of the budget to end.
+  pass and the calls already under way (every call but the pause itself
+  and those that open no file of the profile: `app.info`, `events.poll`,
+  `events.wait`, `verify.word_hint`; the resume counts) get the rest of
+  the budget to end. A message not yet kept on disk is kept then, with
+  every lock wait of that step ending with the budget too: a history lock
+  the tunnel's node still holds fails the keep at that moment instead of
+  after its own 10 s. A send whose look at the friend the pause came into
+  looks again after the resume (at most three looks): what it saw may be
+  hours old or from another network.
   A group message is handed to the tunnel's node as always (it sends the
   parked copies). The pause answers `was_running` (the tunnel's node ran,
   as it answered first), `nearby: "stopped"` (the app has no background
   node of its own) and a `note` when work was still under way at the end
   of the budget (a message being sent, or other work). `node.resume` ends
-  the pause (a pause still waiting stops waiting), lets the waiting and
-  held sends go in the order they were written (no poll is needed) and
-  looks for the tunnel's node as `node.start` does. Both take `seq`, the
-  app's count of its trips to the background and back, since the engine
-  runs calls side by side: a pause or a resume whose `seq` is not above
-  the last one's came late, changes nothing and answers `stale: true`.
+  the pause (a pause still waiting stops waiting, as it does for a newer
+  pause), lets the waiting and held sends go in the order they were
+  written (no poll is needed) and looks for the tunnel's node as
+  `node.start` does. Both take `seq`, the app's count of its trips to the
+  background and back, since the engine runs calls side by side: a pause
+  or a resume whose `seq` is not above the last one's came late, changes
+  nothing and answers `stale: true` (the first `seq` counts, whatever it
+  is). The app takes the number right as it makes the call, after its last
+  look at whether it is in front.
   `network.path` sets the app engine's own kind of network: a typing
   warm-up asks it, and is off on mobile data unless turned on, as with the
   embedded node. The tunnel's node is told nothing yet.
@@ -616,7 +627,8 @@ the tunnel when a message comes; the Keep watch page. The send notes of the
 app's engine go into the profile's service log beside the tunnel's lines,
 as `raven-client send: contact #tag (the app's tag), ...` (its tags are its
 own, not the tunnel's; the file is opened for each note, so the app holds
-nothing open there). Two iOS rules shape it. iOS ends an app that is suspended while
+nothing open there; each line of either program goes in one write, so no
+line falls into another). Two iOS rules shape it. iOS ends an app that is suspended while
 it holds a lock on a file in a shared folder (`0xdead10cc`): the app must
 hold no store or lock open there when it leaves the screen (the engine's
 reads and sends take theirs for the moment of the operation, and the pause

@@ -384,6 +384,8 @@ impl DataDirSqliteLock {
     }
 
     fn acquire_within(path: PathBuf, what: &str, wait: Duration) -> Result<Self, ChatHistoryError> {
+        // Less where this thread keeps to a deadline (`paths::with_lock_deadline`).
+        let wait = crate::paths::lock_wait(wait);
         // Also creates/tightens the (owner-only) data dir that holds `path`.
         let connection = crate::paths::open_private_data_dir_sqlite(&path)
             .map_err(|e| ChatHistoryError::Io(e.to_string()))?;
@@ -4095,6 +4097,33 @@ mod tests {
         assert!(err.contains("still held by another raven process"), "{err}");
         assert!(err.contains("keystore"), "{err}");
         assert!(err.contains("raven-node-service.log"), "{err}");
+    }
+
+    /// Keep watch's pause keeps to its budget (docs/IOS.md 8.2): a history
+    /// write under the thread's lock deadline waits for a held history lock
+    /// until that deadline only, not the lock's own 10 s, and writes
+    /// nothing.
+    #[test]
+    fn a_history_write_keeps_to_the_threads_lock_deadline() {
+        let dir = tempdir().unwrap();
+        let protector = TestProtector::new(7);
+        let held =
+            DataDirSqliteLock::acquire(history_lock_path(dir.path()), "history lock").unwrap();
+        let started = std::time::Instant::now();
+        let refused =
+            crate::paths::with_lock_deadline(started + Duration::from_millis(300), || {
+                ChatHistory::append_persisted_with_protector(dir.path(), sample_entry(), &protector)
+            });
+        let took = started.elapsed();
+        let err = refused.expect_err("the history lock is held").to_string();
+        assert!(err.contains("still held by another raven process"), "{err}");
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        drop(held);
+        let history = ChatHistory::load_with_protector(dir.path(), &protector).unwrap();
+        assert!(history.entries.is_empty(), "a row was written");
     }
 
     struct TestProtector {

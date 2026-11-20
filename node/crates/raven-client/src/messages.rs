@@ -1955,6 +1955,10 @@ impl Inner {
     /// [`Self::keep_unfinished_sends`] until `until` (Keep watch's pause
     /// keeps to its budget): a send not kept by then stays as it is (each
     /// was kept at its intake already, where its history could be written).
+    /// No lock is waited for past `until` either: a history lock held
+    /// elsewhere (the tunnel's node writes the same history) fails the keep
+    /// at that moment instead of after its own 10 s, so iOS never suspends
+    /// the app while it waits for one or holds one (0xdead10cc).
     pub(crate) fn keep_unfinished_sends_until(&self, until: Instant) {
         self.keep_unfinished_sends_before(Some(until));
     }
@@ -1967,10 +1971,13 @@ impl Inner {
             .map(|p| p.id.clone())
             .collect();
         for id in ids {
-            if until.is_some_and(|until| Instant::now() >= until) {
-                return;
+            match until {
+                Some(until) if Instant::now() >= until => return,
+                Some(until) => {
+                    raven_core::paths::with_lock_deadline(until, || self.keep_until_sent(&id));
+                }
+                None => self.keep_until_sent(&id),
             }
-            self.keep_until_sent(&id);
         }
     }
 

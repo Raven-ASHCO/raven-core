@@ -1826,14 +1826,20 @@ pub(crate) mod netutil {
         *LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()) = file;
     }
 
-    /// Writes `line` to the log file when one is set; whether one is.
+    /// Writes `line` to the log file when one is set; whether one is. The
+    /// line and its end go in one write: another program of the app appends
+    /// its own lines to the same file (Keep watch: the app's send notes,
+    /// `embedded::client_send_note`), and one may not fall in between.
     #[cfg(feature = "embedded")]
     fn log_to_file(line: &str) -> bool {
         use std::io::Write as _;
         let mut file = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
         match file.as_mut() {
             Some(f) => {
-                let _ = writeln!(f, "{line}");
+                let mut whole = String::with_capacity(line.len() + 1);
+                whole.push_str(line);
+                whole.push('\n');
+                let _ = f.write_all(whole.as_bytes());
                 true
             }
             None => false,

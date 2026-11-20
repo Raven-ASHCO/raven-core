@@ -815,6 +815,44 @@ pub(crate) fn thread_holds_raven_lock() -> bool {
 /// How long [`DataDirLock::acquire`] waits for another holder.
 const DATA_DIR_LOCK_WAIT: Duration = Duration::from_secs(10);
 
+thread_local! {
+    /// The moment this thread's waits for a Raven cross-process lock end
+    /// ([`with_lock_deadline`]).
+    static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with every Raven cross-process lock this thread waits for
+/// ([`DataDirLock`] and the chat-history locks) waiting until `until` at
+/// most: a lock another holder still keeps then is refused as after its own
+/// wait, so nothing of `f` still waits for one, or holds one, past that
+/// moment. For Keep watch's pause of the iPhone app (docs/IOS.md 8.2),
+/// which keeps to the time the app gives it: iOS ends an app it suspends
+/// while the app holds a file lock in the app group's folder (0xdead10cc).
+/// A deadline inside another keeps the earlier one.
+pub fn with_lock_deadline<T>(until: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = LOCK_DEADLINE.try_with(|d| d.set(was));
+        }
+    }
+    let was = LOCK_DEADLINE.with(std::cell::Cell::get);
+    let _restore = Restore(was);
+    LOCK_DEADLINE.with(|d| d.set(Some(was.map_or(until, |was| was.min(until)))));
+    f()
+}
+
+/// `wait`, or the time left where this thread runs under
+/// [`with_lock_deadline`] (none once it passed).
+pub(crate) fn lock_wait(wait: Duration) -> Duration {
+    match LOCK_DEADLINE.try_with(std::cell::Cell::get).ok().flatten() {
+        Some(until) => wait.min(until.saturating_duration_since(std::time::Instant::now())),
+        None => wait,
+    }
+}
+
 /// Why a lock is refused when SQLite would play a journal back into it
 /// ([`refuse_replayable_lock`]).
 const REPLAYABLE_LOCK: &str = "a SQLite journal or WAL file sits next to it and it is not empty, \
@@ -886,7 +924,9 @@ impl DataDirLock {
         refuse_replayable_lock(&path, lock_file_name)?;
         // Creates/tightens the owner-only data dir, then a 0600 lock file.
         let connection = open_private_data_dir_sqlite(&path).map_err(|e| e.to_string())?;
-        connection.busy_timeout(wait).map_err(|e| e.to_string())?;
+        connection
+            .busy_timeout(lock_wait(wait))
+            .map_err(|e| e.to_string())?;
         connection
             .execute_batch("BEGIN EXCLUSIVE")
             .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
@@ -926,7 +966,7 @@ impl DataDirLock {
             Err(e) => return Err(format!("data-dir lock {lock_file_name}: {e}")),
         };
         connection
-            .busy_timeout(wait)
+            .busy_timeout(lock_wait(wait))
             .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
         connection
             .execute_batch("BEGIN EXCLUSIVE")
@@ -1986,6 +2026,50 @@ mod tests {
             "a held lock keeps a journal beside it"
         );
         assert_eq!(std::fs::metadata(dir.path().join(name)).unwrap().len(), 0);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let waited = DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10));
+        holder.join().unwrap();
+        assert!(waited.is_ok(), "{:?}", waited.err());
+    }
+
+    /// Keep watch's pause keeps to its budget (docs/IOS.md 8.2): under a
+    /// deadline a lock another holder keeps is refused once the deadline
+    /// passed, whatever wait its taker asked for, and a deadline inside
+    /// another keeps the earlier. Outside it the thread waits as before.
+    #[test]
+    fn a_lock_wait_ends_at_the_threads_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = ".probe.lock.sqlite";
+        let held = DataDirLock::acquire(dir.path(), name).unwrap();
+        let began = std::time::Instant::now();
+        let refused = with_lock_deadline(began + Duration::from_millis(300), || {
+            DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10))
+        });
+        let took = began.elapsed();
+        assert!(refused.is_err(), "the lock was taken");
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        // The inner deadline is later: the outer one, which passed, holds.
+        let began = std::time::Instant::now();
+        let refused = with_lock_deadline(began, || {
+            with_lock_deadline(began + Duration::from_secs(10), || {
+                assert_eq!(lock_wait(Duration::from_secs(10)), Duration::ZERO);
+                DataDirLock::acquire_existing_within(dir.path(), name, Duration::from_secs(10))
+            })
+        });
+        assert!(refused.is_err(), "the lock was taken");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // The deadline ended with its call: the thread waits again as asked.
+        assert_eq!(lock_wait(Duration::from_secs(10)), Duration::from_secs(10));
         let holder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(held);

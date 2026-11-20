@@ -225,8 +225,16 @@ pub(crate) struct WatcherState {
     pub client_paused: bool,
     /// The `seq` of the last Keep watch pause or resume that counted: the
     /// app's count of its trips to the background and back. A pause or a
-    /// resume whose `seq` is not above it came late and changes nothing.
-    pub client_seq: u64,
+    /// resume whose `seq` is not above it came late and changes nothing;
+    /// the first that has one counts, whatever it is.
+    pub client_seq: Option<u64>,
+}
+
+impl WatcherState {
+    /// A Keep watch pause or resume numbered `seq` comes after a later one.
+    fn came_late(&self, seq: Option<u64>) -> bool {
+        matches!((seq, self.client_seq), (Some(seq), Some(last)) if seq <= last)
+    }
 }
 
 /// The work of this engine on the profile's files: the threads that work on
@@ -251,7 +259,8 @@ pub(crate) enum Work {
     Send,
     /// The pictures pass's thread.
     Pictures,
-    /// A call under way (all but the pause and the resume themselves).
+    /// A call under way (engine.rs `counts_as_work`: all but the pause
+    /// itself and those that open no file), or a pause's keep step.
     Call,
 }
 
@@ -891,14 +900,14 @@ impl Inner {
             let seq = args.opt_u64("seq")?;
             {
                 let mut w = lock(&self.watcher);
-                if let Some(seq) = seq {
-                    if seq <= w.client_seq {
-                        // A later pause came first: the app is away again.
-                        drop(w);
-                        let mut status = self.node_status_op()?;
-                        status["stale"] = true.into();
-                        return Ok(status);
-                    }
+                if w.came_late(seq) {
+                    // A later pause came first: the app is away again.
+                    drop(w);
+                    let mut status = self.node_status_op()?;
+                    status["stale"] = true.into();
+                    return Ok(status);
+                }
+                if seq.is_some() {
                     w.client_seq = seq;
                 }
                 // Both marks under one guard, as the pause sets them: no
@@ -1086,7 +1095,8 @@ impl Inner {
     /// `seq` (the app's count of its trips to the background and back): a
     /// pause whose `seq` is not above the last pause's or resume's came
     /// after a later resume, and changes nothing (`stale: true`). A resume
-    /// meanwhile ends the waits: the app is open again.
+    /// or a newer pause meanwhile ends the waits: the app is open again, or
+    /// the newer pause waits on its own.
     fn pause_client(&self, dir: &Path, budget: Duration, seq: Option<u64>) -> Value {
         let until = Instant::now() + budget;
         {
@@ -1094,15 +1104,14 @@ impl Inner {
             // before (its sends are workers by now) or sees the pause.
             let queues = lock(&self.send_queues);
             let mut w = lock(&self.watcher);
-            let stale = seq.is_some_and(|seq| seq <= w.client_seq);
-            if stale {
+            if w.came_late(seq) {
                 drop(w);
                 drop(queues);
                 let mut status = self.note_probe(&probe(dir), false);
                 status["stale"] = true.into();
                 return status;
             }
-            if let Some(seq) = seq {
+            if seq.is_some() {
                 w.client_seq = seq;
             }
             w.client_paused = true;
@@ -1114,9 +1123,13 @@ impl Inner {
         // A question on the socket file, no file of the profile opened.
         let left = until.saturating_duration_since(Instant::now());
         let before = probe_within(dir, left.clamp(CLIENT_PAUSE_PROBE_LEAST, PROBE_TIMEOUT));
-        let resumed = || !self.client_paused();
+        // This pause is over once a resume or a newer pause came.
+        let over = || {
+            let w = lock(&self.watcher);
+            !w.client_paused || (seq.is_some() && w.client_seq != seq)
+        };
         let beat_ended = wait_until(until, || {
-            resumed()
+            over()
                 || !matches!(
                     self.beat.try_lock(),
                     Err(std::sync::TryLockError::WouldBlock)
@@ -1124,21 +1137,23 @@ impl Inner {
         });
         // A send that has not gone is kept on disk now, while the app still
         // has time (iOS may end a suspended app at will): one kept at its
-        // intake is not written again. Not past the budget.
-        if !resumed() {
+        // intake is not written again. Not past the budget, its lock waits
+        // included; a newer pause waits for it as for a call.
+        if !over() {
+            let _keeping = self.workers.call();
             self.keep_unfinished_sends_until(until);
         }
         let mut busy = Busy::default();
         let work_ended = wait_until(until, || {
             busy = self.workers.busy();
-            resumed() || busy.none()
+            over() || busy.none()
         });
         let mut status = self.note_probe(&before, false);
         status["was_running"] = before.running().into();
         status["nearby"] = "stopped".into();
         // A resume meanwhile: the app is open again, and nothing waits for
-        // its next opening.
-        if !resumed() {
+        // its next opening (or a newer pause says what does).
+        if !over() {
             if !work_ended && busy.sends > 0 {
                 status["note"] = CLIENT_PAUSE_SENDING.into();
             } else if !(beat_ended && work_ended) {
@@ -1582,6 +1597,107 @@ mod tests {
         );
         workers.not_started(Work::Pictures);
         assert!(workers.busy().none());
+    }
+
+    /// Keep watch's pause ends its waits once it is over (a resume or a
+    /// newer pause came: the app's numbered trips) and then says nothing of
+    /// work under way; one that waits out its budget says what was. A pause
+    /// or a resume whose number is not above the last came late; the first
+    /// number counts, whatever it is.
+    #[test]
+    fn a_pause_is_over_at_a_resume_or_a_newer_pause() {
+        let mut w = WatcherState::default();
+        assert!(!w.came_late(None));
+        assert!(!w.came_late(Some(0)), "the first number counts");
+        w.client_seq = Some(5);
+        assert!(w.came_late(Some(5)) && w.came_late(Some(4)) && w.came_late(Some(0)));
+        assert!(!w.came_late(Some(6)) && !w.came_late(None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Err("no profile in this test".into()));
+        // A send of this engine's is about to start: the pause waits for it.
+        inner.workers.starting(Work::Send);
+        for (seq, newer_pause) in [(10, false), (12, true)] {
+            let pause = {
+                let inner = inner.clone();
+                let dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let began = Instant::now();
+                    let st = inner.pause_client(&dir, Duration::from_secs(5), Some(seq));
+                    (st, began.elapsed())
+                })
+            };
+            std::thread::sleep(Duration::from_millis(400));
+            {
+                // As `node.resume`, or a newer pause, leaves the marks.
+                let mut w = lock(&inner.watcher);
+                assert!(w.client_paused, "{seq}");
+                w.client_seq = Some(seq + 1);
+                w.client_paused = newer_pause;
+            }
+            let (st, took) = pause.join().unwrap();
+            assert!(took < Duration::from_secs(2), "{seq}: {took:?}: {st}");
+            assert!(st["note"].is_null(), "{seq}: {st}");
+            assert!(st["stale"].is_null(), "{seq}: {st}");
+        }
+        // Nothing ends this one: it waits out its budget, and says so.
+        let st = inner.pause_client(dir.path(), Duration::from_millis(300), Some(20));
+        assert!(
+            st["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("still being sent")),
+            "{st}"
+        );
+        // A late one changes nothing.
+        let st = inner.pause_client(dir.path(), Duration::from_millis(300), Some(19));
+        assert_eq!(st["stale"], true, "{st}");
+        assert_eq!(lock(&inner.watcher).client_seq, Some(20));
+        inner.workers.not_started(Work::Send);
+        bridge::resume_sends(dir.path());
+    }
+
+    /// Keep watch's pause waits for every call under way but itself and
+    /// those that open no file of the profile: `profile.state` opens the
+    /// profile, `privacy.unlock` writes a file and the resume's start reads
+    /// the identity, so they count; a wait for events does not (it may last
+    /// 25 s and touches only memory).
+    #[test]
+    fn the_pause_waits_for_each_call_but_those_that_open_no_file() {
+        use crate::engine::counts_as_work;
+        for op in [
+            "profile.state",
+            "privacy.unlock",
+            "privacy.state",
+            "node.resume",
+            "node.status",
+            "messages.send",
+            "mail.check",
+            "contacts.list",
+            "no.such.op",
+        ] {
+            assert!(counts_as_work(op), "{op}");
+        }
+        for op in [
+            "node.pause",
+            "app.info",
+            "events.poll",
+            "events.wait",
+            "verify.word_hint",
+        ] {
+            assert!(!counts_as_work(op), "{op}");
+        }
+        // As dispatched: a wait for events is not work the pause waits for.
+        let inner = Inner::new(Err("no profile in this test".into()));
+        let seq = inner.events.poll(0).seq;
+        let waiter = {
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                events_wait(&inner, json!({"after_seq": seq, "timeout_ms": 600}))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(inner.workers.busy().none());
+        waiter.join().unwrap();
     }
 
     /// Speed design M9: an app that waits for events learns of a receipt at

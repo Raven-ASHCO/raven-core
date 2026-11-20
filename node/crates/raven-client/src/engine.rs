@@ -230,6 +230,9 @@ impl Inner {
     }
 
     fn dispatch(&self, op: &str, args: &Args) -> OpResult {
+        // Keep watch's pause waits for a call under way on the profile to
+        // end (node.rs `Workers`): from here on, before any of it runs.
+        let _at_work = counts_as_work(op).then(|| self.workers.call());
         /// An operation that touches the profile.
         type ProfileOp = fn(&Inner, &Args) -> OpResult;
         let run: ProfileOp = match op {
@@ -341,9 +344,6 @@ impl Inner {
             "lock.remove_passphrase" => |me, args| me.lock_remove_passphrase(args),
             other => return Err(ApiError::bad_request(format!("unknown op {other:?}"))),
         };
-        // Keep watch's pause waits for a call under way on the profile to
-        // end (node.rs `Workers`), but not for itself or the resume.
-        let _at_work = (!matches!(op, "node.pause" | "node.resume")).then(|| self.workers.call());
         // A Raven passphrase profile whose keys this process cannot open
         // yet counts as locked (Lock v2) from the first op on.
         if !self.locked() && self.vault_key_missing() {
@@ -975,6 +975,19 @@ fn runs_while_locked(op: &str) -> bool {
             | "node.stop"
             | "node.pause"
             | "node.resume"
+    )
+}
+
+/// Whether Keep watch's pause waits for this call while it is under way
+/// (node.rs `Workers`): every one but the pause itself and those that open
+/// no file of the profile (what this build is, the events in memory, the
+/// word list). The resume counts too: its start reads the profile and may
+/// open it, and a pause after it waits for that (a newer resume ends a
+/// pause's waits by itself). An unknown op counts for its refusal.
+pub(crate) fn counts_as_work(op: &str) -> bool {
+    !matches!(
+        op,
+        "node.pause" | "app.info" | "events.poll" | "events.wait" | "verify.word_hint"
     )
 }
 
