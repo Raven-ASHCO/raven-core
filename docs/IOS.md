@@ -555,7 +555,8 @@ What the engine does for it:
   time left; its first look at the tunnel's node takes 0.1 s at least).
   Until `node.resume`: no watcher runs (a beat under way ends first) and
   no pictures pass starts; a message to a friend written or due meanwhile
-  waits (Sending, kept as not sent), behind the friend's older ones; a
+  waits (Sending, kept as not sent while the budget lets it be written:
+  see below), behind the friend's older ones; a
   send under way that is still looking at the friend (its questions go
   over the socket file only) holds nothing, and then waits inside the
   CLI's send before its next store work; `node.start` is refused
@@ -567,11 +568,30 @@ What the engine does for it:
   the budget to end. A message not yet kept on disk is kept then, with
   every lock wait of that step ending with the budget too: a history lock
   the tunnel's node still holds fails the keep at that moment instead of
-  after its own 10 s. A message held back during the pause is kept the
-  same way, and not at all once the budget ended. A row written for
-  nothing that cannot be taken out then (a keeping row its send no longer
-  needs) goes at a send's end or the watcher's next look, not left as Not sent
-  beside the message (an app ended before that still shows it). A resume
+  after its own 10 s. The engine's own short history work during the
+  pause (a message taken in, and the look at the history before it; a
+  held message kept; a keeping row taken out; a message that ended unsent
+  kept as Not sent) waits for no lock past half a second before the
+  budget ends and takes none after that moment, a free one neither: iOS
+  may suspend the app as soon as the pause answered. Past it that work
+  does not start: a message asked for then is refused (`NODE_NOT_RUNNING`,
+  as `node.start`), and what could not be kept is kept at the watcher's
+  next looks after the resume, each keep waiting for the history only a
+  moment (an app ended before that has lost such a message, or no longer
+  shows one that ended unsent), and not one whose send is writing the
+  message's own row by then (a keeping row beside it would show as Not
+  sent beside the message). A send that ends once the pause holds
+  does not read the history again until the resume, and the watcher's
+  look and a send's last look wait for no lock long, so that a pause that
+  comes during them does not wait for them past its budget. Not bounded so: a send already past its look (its message's
+  own row, the CLI's history write, its sessions), which the pause waits
+  for within its budget and names in its `note`, and a wait that began
+  before the pause. A row written for nothing that
+  cannot be taken out then (a keeping row its send no longer needs) is
+  left out of every chat and of every send's binding at once, and goes
+  once the pause is over (at a send's end, if the history's lock is free,
+  or at the watcher's next look), not left as Not sent beside the message
+  (an app ended before that still shows it at its next start). A resume
   or a newer pause, numbered or not, ends the waits and the keep step; a
   newer pause with a shorter budget than an older one's time left may
   answer while the older one's step still runs, and says work was under

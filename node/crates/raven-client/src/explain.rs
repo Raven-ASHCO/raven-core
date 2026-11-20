@@ -294,6 +294,14 @@ pub fn explain_send(outcome: &str, who: &str) -> (OutcomeKind, Plain) {
     (kind, plain(words, who, technical))
 }
 
+/// A send's outcome that says its message is queued here or has left this
+/// computer ([`explain_send`]: Waiting or Sent), whatever its technical
+/// part says.
+pub fn staged_or_sent(outcome: &str) -> bool {
+    let text = outcome.trim();
+    text.starts_with(bridge::QUEUED_PREFIX) || text.starts_with(bridge::UNCONFIRMED_PREFIX)
+}
+
 /// Whether a NOT SENT outcome says it can go only once the two of you meet:
 /// no secure connection with the friend, and their computer couldn't be
 /// reached to set one up.
@@ -332,6 +340,12 @@ pub fn never_reached(outcome: &str) -> bool {
 /// Such a send waits for the resume, the unlock or that node instead of
 /// ending "Not sent".
 pub fn held_back(text: &str) -> bool {
+    // A message queued here or sent is never held back to go again,
+    // whatever its technical part names (a dial a locked or paused node
+    // answered says so there): it would reach the friend twice.
+    if staged_or_sent(text) {
+        return false;
+    }
     text.contains(raven_core::privacy::LOCKED_V2_TEXT)
         || paused(text)
         // Keep watch runs the node and runs none now: the send waits for it.
@@ -681,6 +695,31 @@ mod tests {
              not come up within 30 s",
         ] {
             assert!(!held_back(ended), "{ended}");
+        }
+        // Queued here or sent, with a locked or paused node's answer to its
+        // dial in its technical part (Lock now during a send over Tor): it
+        // waits in the outbox or is there, and never goes a second time.
+        let locked_dial = format!("ipc LOCKED: {}", raven_core::privacy::LOCKED_V2_TEXT);
+        for staged in [
+            format!(
+                "{}: your message to Max is queued locally because Max could not be \
+                 reached. (technical: {locked_dial})",
+                bridge::QUEUED_PREFIX
+            ),
+            format!(
+                "{}: your message to Max is queued: Max isn't reachable now. (technical: \
+                 {locked_dial}; HORIZON_PARKED; mid=01020304)",
+                bridge::QUEUED_PREFIX
+            ),
+            format!(
+                "{}: no receipt (technical: {})",
+                bridge::UNCONFIRMED_PREFIX,
+                crate::node::CLIENT_PAUSED_TEXT
+            ),
+        ] {
+            assert!(staged_or_sent(&staged), "{staged}");
+            assert!(!held_back(&staged), "{staged}");
+            assert_ne!(explain_send(&staged, "Max").0, OutcomeKind::NotSent);
         }
     }
 

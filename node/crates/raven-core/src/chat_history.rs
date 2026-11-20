@@ -384,6 +384,8 @@ impl DataDirSqliteLock {
     }
 
     fn acquire_within(path: PathBuf, what: &str, wait: Duration) -> Result<Self, ChatHistoryError> {
+        // None in a pause's last moments (`paths::with_no_lock_after`).
+        crate::paths::refuse_new_lock(what).map_err(ChatHistoryError::Io)?;
         // Less where this thread keeps to a deadline (`paths::with_lock_deadline`).
         let wait = crate::paths::lock_wait(wait);
         // Also creates/tightens the (owner-only) data dir that holds `path`.

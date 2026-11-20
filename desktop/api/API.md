@@ -542,7 +542,10 @@ way that is still looking at the friend holds nothing and then waits inside the 
 its next store work, `node.start` is refused (`NODE_NOT_RUNNING`, "Raven is in the background.
 ..."), and the sends past that point, the pictures pass and the calls already under way (all but
 the pause itself, `app.info`, `events.poll`, `events.wait` and `verify.word_hint`) get the rest of
-the budget to end; keeping a message on disk waits for no lock past the budget. A send whose look
+the budget to end; the pause's own step that keeps messages on disk waits for no lock past the
+budget, and the engine's other short history work meanwhile (a held message kept, a message taken
+in) none past half a second before it, and takes none after that (a message asked for then is
+refused with `NODE_NOT_RUNNING`). A send whose look
 at the friend the pause came into looks again after the resume (one about to look waits first).
 A group message is handed to the
 tunnel's node as always. It answers `was_running` (as the tunnel's node answered first),

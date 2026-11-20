@@ -231,9 +231,17 @@ pub(crate) struct WatcherState {
     /// How many Keep watch pauses and resumes counted (a late one does
     /// not), with a `seq` or without: a pause is over once another counted.
     pub trips: u64,
-    /// When the budget of the pause that holds now ends: a held send's keep
-    /// waits for no lock past it ([`pause_deadline`]).
+    /// When the budget of the pause that holds now ends: this engine's
+    /// history writes meanwhile keep to it, and none starts in its last
+    /// moments ([`pause_deadline`]; messages.rs `within_pause`).
     pub pause_until: Option<Instant>,
+    /// The watcher's beats left that keep what a pause's last moments left
+    /// in memory only (messages.rs `keep_what_the_pause_left`): set by a
+    /// counted resume, and spent once nothing is left.
+    pub keep_after_resume: u8,
+    /// A unit test plays Keep watch's client engine ([`client_engine`]).
+    #[cfg(test)]
+    pub client_for_test: bool,
 }
 
 impl WatcherState {
@@ -423,6 +431,14 @@ impl bridge::EmbeddedNode for Elsewhere {
 }
 
 static ELSEWHERE: Elsewhere = Elsewhere;
+
+/// How many of the watcher's beats after a resume keep what the pause's
+/// last moments left, while something is left (`keep_after_resume`).
+const KEEP_AFTER_RESUME_BEATS: u8 = 30;
+
+/// The longest a watcher's beat waits for a lock of the profile in its look
+/// (a pause that comes meanwhile waits for the beat within its budget).
+const BEAT_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// Why a send waits while Keep watch's pause holds this engine
 /// ([`Inner::pause_client`]): the app is in the background.
@@ -949,6 +965,7 @@ impl Inner {
         }
         w.trips += 1;
         w.pause_until = None;
+        w.keep_after_resume = KEEP_AFTER_RESUME_BEATS;
         // Both marks under one guard, as the pause sets them: no send is
         // ever held by one of them alone.
         w.client_paused = false;
@@ -1101,7 +1118,7 @@ impl Inner {
     /// Keep watch's pause holds this engine's own work (`node.pause` in
     /// the client engine, until `node.resume`).
     pub(crate) fn client_paused(&self) -> bool {
-        node_elsewhere() && lock(&self.watcher).client_paused
+        client_engine(self) && lock(&self.watcher).client_paused
     }
 
     /// Keep watch's `node.pause` (the app goes to the background): the
@@ -1198,6 +1215,19 @@ impl Inner {
         status
     }
 
+    /// A beat of the watcher after Keep watch's resume: what the pause's last
+    /// moments left in memory only is kept now
+    /// ([`Inner::keep_what_the_pause_left`]), or tried again at the next
+    /// beats while something is left, at most [`KEEP_AFTER_RESUME_BEATS`]
+    /// beats after a resume (a newer resume counts again).
+    pub(crate) fn keep_after_resume_beat(&self) {
+        let tries = std::mem::take(&mut lock(&self.watcher).keep_after_resume);
+        if tries > 0 && self.keep_what_the_pause_left() {
+            let mut w = lock(&self.watcher);
+            w.keep_after_resume = w.keep_after_resume.max(tries - 1);
+        }
+    }
+
     /// One beat of the watcher: the node's Status, then (once the identity
     /// is known) what changed in the profile.
     fn tick(&self) {
@@ -1217,9 +1247,20 @@ impl Inner {
         // raven-node's start made necessary is loaded. Keep watch's pause,
         // come during this beat, ends it here (it waits for the beat).
         if self.cached_identity().is_some() && !self.client_paused() && self.open().is_ok() {
-            // Rows written for nothing that could not go at once go now.
-            self.drop_orphans();
-            let _ = self.refresh(Duration::from_millis(900));
+            self.keep_after_resume_beat();
+            // Rows written for nothing that could not go at once go now,
+            // if the history's lock is free (a beat holds `beat`, which
+            // Keep watch's pause waits for).
+            self.drop_orphans(Duration::ZERO);
+            if self.client_paused() {
+                return;
+            }
+            // A pause that comes meanwhile waits for this beat: its look
+            // at the profile waits for no lock long (the next beat looks
+            // again).
+            let _ = raven_core::paths::with_lock_deadline(Instant::now() + BEAT_LOCK_WAIT, || {
+                self.refresh(Duration::from_millis(900))
+            });
             if self.client_paused() {
                 return;
             }
@@ -1263,7 +1304,7 @@ impl Inner {
 pub(crate) fn paused_here(inner: &Inner) -> bool {
     // Keep watch's pause holds this engine's own sends (the tunnel's node
     // goes on with those it has).
-    if node_elsewhere() {
+    if client_engine(inner) {
         return lock(&inner.watcher).client_paused;
     }
     #[cfg(feature = "embedded-node")]
@@ -1278,11 +1319,23 @@ pub(crate) fn paused_here(inner: &Inner) -> bool {
 /// one): a held send keeps itself on disk within it (messages.rs
 /// `hold_send`), as the pause's own keep step does.
 pub(crate) fn pause_deadline(inner: &Inner) -> Option<Instant> {
-    if !node_elsewhere() {
+    if !client_engine(inner) {
         return None;
     }
     let w = lock(&inner.watcher);
     w.pause_until.filter(|_| w.client_paused)
+}
+
+/// Keep watch's client engine ([`node_elsewhere`]), or one a unit test
+/// plays (`WatcherState::client_for_test`: the tests run with neither iOS
+/// nor the lab switch).
+fn client_engine(inner: &Inner) -> bool {
+    #[cfg(test)]
+    if lock(&inner.watcher).client_for_test {
+        return true;
+    }
+    let _ = inner;
+    node_elsewhere()
 }
 
 /// Keep watch runs this profile's node ([`node_elsewhere`]) and it is not
@@ -1342,6 +1395,12 @@ fn watch(me: Weak<Inner>) {
 #[cfg(feature = "embedded-node")]
 fn mail_friend_names(dir: &Path) -> Vec<String> {
     bridge::contact_names(dir, &bridge::mail_asked_keys(dir))
+}
+
+/// The refusal of what cannot be done while Keep watch's pause holds this
+/// engine (the app is in the background), as `node.start`'s.
+pub(crate) fn client_paused_error() -> ApiError {
+    start_error(CLIENT_PAUSED_TEXT)
 }
 
 /// A start that did not happen, in the user's words: `raven lock` stopped

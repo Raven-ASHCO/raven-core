@@ -1797,6 +1797,7 @@ mod tests {
             finished: None,
             kept: None,
             kept_before: None,
+            told: false,
             attachment,
         }
     }

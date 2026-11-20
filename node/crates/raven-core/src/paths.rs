@@ -820,6 +820,10 @@ thread_local! {
     /// ([`with_lock_deadline`]).
     static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
+    /// The moment after which this thread takes no new Raven cross-process
+    /// lock ([`with_no_lock_after`]).
+    static NO_LOCK_AFTER: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with every Raven cross-process lock this thread waits for
@@ -844,6 +848,46 @@ pub fn with_lock_deadline<T>(until: std::time::Instant, f: impl FnOnce() -> T) -
     let _restore = Restore(was);
     LOCK_DEADLINE.with(|d| d.set(Some(was.map_or(until, |was| was.min(until)))));
     f()
+}
+
+/// Runs `f` with no new Raven cross-process lock ([`DataDirLock`] and the
+/// chat-history locks) taken by this thread after `after`: one asked for
+/// then is refused at once, even a free one (a deadline of
+/// [`with_lock_deadline`] that passed still lets a free lock be taken). A
+/// lock already held is kept through its write. For Keep watch's pause of
+/// the iPhone app (docs/IOS.md 8.2): a lock taken in the pause's last
+/// moments could still be held when iOS suspends the app (0xdead10cc). A
+/// moment inside another keeps the earlier one.
+pub fn with_no_lock_after<T>(after: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = NO_LOCK_AFTER.try_with(|d| d.set(was));
+        }
+    }
+    let was = NO_LOCK_AFTER.with(std::cell::Cell::get);
+    let _restore = Restore(was);
+    NO_LOCK_AFTER.with(|d| d.set(Some(was.map_or(after, |was| was.min(after)))));
+    f()
+}
+
+/// Why a lock is refused under [`with_no_lock_after`] once its moment passed.
+pub const NO_NEW_LOCK_TEXT: &str = "not taken this late in a pause of the app";
+
+/// The refusal of a lock this thread may no longer take
+/// ([`with_no_lock_after`]), if that moment passed.
+pub(crate) fn refuse_new_lock(what: &str) -> Result<(), String> {
+    let refused = NO_LOCK_AFTER
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten()
+        .is_some_and(|after| std::time::Instant::now() >= after);
+    if refused {
+        Err(format!("{what}: {NO_NEW_LOCK_TEXT}"))
+    } else {
+        Ok(())
+    }
 }
 
 /// `wait`, or the time left where this thread runs under
@@ -921,6 +965,8 @@ impl DataDirLock {
         lock_file_name: &str,
         wait: Duration,
     ) -> Result<Self, String> {
+        // Not in a pause's last moments (`with_no_lock_after`).
+        refuse_new_lock(&format!("data-dir lock {lock_file_name}"))?;
         let path = data_dir.join(lock_file_name);
         // Before anything in the folder is created or changed (WINLIN-1).
         refuse_replayable_lock(&path, lock_file_name)?;
@@ -947,6 +993,7 @@ impl DataDirLock {
         lock_file_name: &str,
         wait: Duration,
     ) -> Result<Option<Self>, String> {
+        refuse_new_lock(&format!("data-dir lock {lock_file_name}"))?;
         let path = data_dir.join(lock_file_name);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => {}
@@ -2079,6 +2126,46 @@ mod tests {
         let waited = DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10));
         holder.join().unwrap();
         assert!(waited.is_ok(), "{:?}", waited.err());
+    }
+
+    /// Keep watch's pause, its last moments (docs/IOS.md 8.2): a lock this
+    /// thread asks for after its moment is refused at once, even a free
+    /// one, in its own words, and the history's too; one asked for before
+    /// it is taken; a moment inside another keeps the earlier. Outside it
+    /// the thread takes locks as before.
+    #[test]
+    fn no_new_lock_is_taken_after_the_threads_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = ".probe.lock.sqlite";
+        let now = std::time::Instant::now();
+        let later = now + Duration::from_secs(10);
+        let taken = with_no_lock_after(later, || DataDirLock::acquire(dir.path(), name).is_ok());
+        assert!(taken, "a lock asked for before its moment was refused");
+        let began = std::time::Instant::now();
+        let refused = with_no_lock_after(later, || {
+            with_no_lock_after(now, || DataDirLock::acquire(dir.path(), name))
+        });
+        let Err(text) = refused else {
+            panic!("a free lock was taken after its moment");
+        };
+        assert!(text.contains(NO_NEW_LOCK_TEXT), "{text}");
+        assert!(began.elapsed() < Duration::from_secs(1), "it waited");
+        let existing = with_no_lock_after(now, || {
+            DataDirLock::acquire_existing_within(dir.path(), name, Duration::from_secs(10))
+        });
+        assert!(
+            existing.is_err(),
+            "an existing lock was taken after its moment"
+        );
+        let history =
+            with_no_lock_after(now, || crate::chat_history::ChatHistory::load(dir.path()));
+        let Err(text) = history else {
+            panic!("the history was read after its moment");
+        };
+        assert!(text.to_string().contains(NO_NEW_LOCK_TEXT), "{text}");
+        // The moment ended with its call.
+        assert!(DataDirLock::acquire(dir.path(), name).is_ok());
+        assert!(crate::chat_history::ChatHistory::load(dir.path()).is_ok());
     }
 
     /// A holder that crashed leaves its journal beside the empty lock:

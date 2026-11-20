@@ -110,12 +110,20 @@ independent review.
   calls under way) while the tunnel's node runs on, within a budget of 6 s by default
   (`budget_ms`): a send that is still looking at the friend holds nothing and waits for the resume
   before its next store work, and looks at the friend again after it (a send about to look waits
-  first); the rest gets the budget to end, and keeping a message on disk (the pause's own step and
-  a held message's) waits for no lock past it. `node.resume` ends that pause and lets the waiting
+  first); the rest gets the budget to end, and the pause's own step that keeps messages on disk
+  waits for no lock past it. The app engine's other short history work during the pause (a held
+  message kept, a message taken in) waits for no lock past half a second before the budget ends
+  and takes none after that (`raven_core::paths::with_no_lock_after`); a message asked for then
+  is refused, and what could not be kept then is kept at the watcher's next looks after the
+  resume, each waiting for the history only a moment, and never beside a message's own row that
+  its send is writing by then. `node.resume` ends that pause and lets the waiting
   messages go in the order they were written; both take the app's count of its trips (`seq`), so
   one that comes late changes nothing, and a resume or a newer pause, numbered or not, ends a
   pause's waits. A row written for nothing that cannot be taken out at once goes later instead of
-  staying as Not sent beside the message. A friend's newer message no longer starts
+  staying as Not sent beside the message, and until then no chat shows it and no send takes it
+  for its own. A message queued here while Raven was locked on its way (Lock now during a send
+  over Tor) waits in the outbox instead of being held back and sent a second time after the
+  unlock. A friend's newer message no longer starts
   while an older one is held back, and a message held back by a lock made elsewhere waits for the
   unlock instead of trying again at once. `network.path`
   sets the app's own network kind (typing warm-ups stay off on mobile data unless turned on), and
