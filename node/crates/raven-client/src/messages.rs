@@ -1595,6 +1595,12 @@ impl Inner {
         if queues.sealing.contains_key(peer) {
             return Ok(());
         }
+        // An older send of the friend's is held back: the newer ones wait
+        // behind it, and its release puts it before them (a resume, an
+        // unlock, the watcher's look), so none is sealed before it.
+        if queues.held.iter().any(|(_, p)| p == peer) {
+            return Ok(());
+        }
         let flying = queues.flying.get(peer).copied().unwrap_or(0);
         let Some(id) = queues.by_peer.get(peer).and_then(|q| q.front().cloned()) else {
             if flying == 0 {
@@ -1615,12 +1621,12 @@ impl Inner {
             queues.alone_runs.insert(peer.to_owned());
         }
         let (me, friend, job) = (self.me.clone(), peer.to_owned(), id.clone());
-        self.workers.starting();
+        self.workers.starting(crate::node::Work::Send);
         let started = std::thread::Builder::new()
             .name("raven-client-send".into())
             .spawn(move || send_job(me, friend, job, alone));
         if let Err(e) = started {
-            self.workers.not_started();
+            self.workers.not_started(crate::node::Work::Send);
             // As it was: the send waits at the head of the queue.
             if let Some(queue) = queues.by_peer.get_mut(peer) {
                 queue.push_front(id);
@@ -1693,8 +1699,10 @@ impl Inner {
     /// A send the worker held back ([`Outcome::HeldBack`]; `raw` says why)
     /// waits with the others until [`Self::release_held_sends`]. A pause
     /// that ended meanwhile (its resume let the others go before this one
-    /// came back) lets it go again at once; a lock refusal always waits for
-    /// the unlock (or the watcher's next look).
+    /// came back) lets it go again at once, after the friend's older sends
+    /// still held; a lock refusal always waits for the unlock (or the
+    /// watcher's next look), also a lock this engine has not seen itself
+    /// (`raven lock` elsewhere).
     ///
     /// A held send may wait while the app is ended (iOS ends a suspended
     /// app at will): it is kept as not sent until it goes
@@ -1704,17 +1712,23 @@ impl Inner {
         // Asked before the queues are locked (a question to Keep watch's
         // node may take its timeout).
         let held_back = by_lock || self.sends_held_back();
-        let held = {
+        let (held, behind_held) = {
             let mut queues = lock(&self.send_queues);
             if held_back || self.enqueue_locked(&mut queues, id, peer, true).is_err() {
                 queues.held.push((id.to_owned(), peer.to_owned()));
-                Some(queues.held.len())
+                (Some(queues.held.len()), false)
             } else {
-                None
+                (None, queues.held.iter().any(|(_, p)| p == peer))
             }
         };
         let Some(waiting) = held else {
-            send_note(peer, &format!("{id} goes again at once"));
+            if behind_held {
+                // Its older ones go first, then it (start_sends_locked).
+                send_note(peer, &format!("{id} goes again after the held ones"));
+                self.release_held_sends();
+            } else {
+                send_note(peer, &format!("{id} goes again at once"));
+            }
             return;
         };
         let why = if by_lock {
@@ -1729,8 +1743,9 @@ impl Inner {
         send_note(peer, &format!("{id} held back ({why}), {waiting} held"));
         self.keep_until_sent(id);
         // What held it back may have ended before it was among the held
-        // ones (a resume's release found none): it goes now.
-        if !self.sends_held_back() {
+        // ones (a resume's release found none): it goes now. Not after a
+        // lock's refusal: the unlock lets it go.
+        if !by_lock && !self.sends_held_back() {
             self.release_held_sends();
         }
     }
@@ -1934,6 +1949,17 @@ impl Inner {
     /// turn comes during the pause is kept when it is held back).
     #[cfg_attr(not(feature = "embedded-node"), allow(dead_code))]
     pub(crate) fn keep_unfinished_sends(&self) {
+        self.keep_unfinished_sends_before(None);
+    }
+
+    /// [`Self::keep_unfinished_sends`] until `until` (Keep watch's pause
+    /// keeps to its budget): a send not kept by then stays as it is (each
+    /// was kept at its intake already, where its history could be written).
+    pub(crate) fn keep_unfinished_sends_until(&self, until: Instant) {
+        self.keep_unfinished_sends_before(Some(until));
+    }
+
+    fn keep_unfinished_sends_before(&self, until: Option<Instant>) {
         let ids: Vec<String> = lock(&self.book)
             .pendings
             .iter()
@@ -1941,6 +1967,9 @@ impl Inner {
             .map(|p| p.id.clone())
             .collect();
         for id in ids {
+            if until.is_some_and(|until| Instant::now() >= until) {
+                return;
+            }
             self.keep_until_sent(&id);
         }
     }
@@ -2757,7 +2786,7 @@ fn send_job(me: std::sync::Weak<Inner>, peer: String, id: String, alone: bool) {
         return;
     };
     // At work until the send ended and the friend's next one is started.
-    let _turn = inner.workers.enter();
+    let _turn = inner.workers.enter(crate::node::Work::Send);
     {
         let (me, friend, job) = (me.clone(), peer.clone(), id.clone());
         let _on_its_way = bridge::note_on_its_way(Box::new(move |over_tor| {
@@ -3236,6 +3265,55 @@ mod tests {
             state_of(Some("cancelled"), None, Some(&running), 2).0,
             State::Failed
         );
+    }
+
+    /// The profile was locked elsewhere (`raven lock`) and this engine has
+    /// not seen it yet: the send its worker held back for the lock waits
+    /// for the unlock, and is not let go again at once (and so again and
+    /// again: a send, a refusal, a hold, until the watcher's next look).
+    #[test]
+    fn a_send_held_by_a_lock_seen_only_in_its_refusal_waits_for_the_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        lock(&inner.book).pendings.push(Pending {
+            peer: peer.clone(),
+            ..pending(Job::Queued, None)
+        });
+        assert!(!inner.locked());
+        inner.hold_send("pending-1", &peer, raven_core::privacy::LOCKED_V2_TEXT);
+        let queues = lock(&inner.send_queues);
+        assert_eq!(queues.held, [("pending-1".to_owned(), peer.clone())]);
+        assert!(
+            queues.by_peer.is_empty() && queues.flying.is_empty(),
+            "it went again: {queues:?}"
+        );
+    }
+
+    /// A friend's send that is held back keeps its place: the friend's
+    /// newer one waits behind it (its release puts it first), and no other
+    /// friend's send waits for it.
+    #[test]
+    fn a_friends_newer_send_waits_while_an_older_one_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        let mut queues = lock(&inner.send_queues);
+        queues.held.push(("older".into(), peer.clone()));
+        inner
+            .enqueue_locked(&mut queues, "newer", &peer, false)
+            .unwrap();
+        assert!(
+            queues.flying.is_empty(),
+            "the newer one started: {queues:?}"
+        );
+        assert_eq!(queues.by_peer[&peer], ["newer"]);
+        // Released: the older one first, then the newer one.
+        let held = std::mem::take(&mut queues.held);
+        for (id, peer) in held.into_iter().rev() {
+            Inner::queue_locked(&mut queues, &id, &peer, true);
+        }
+        assert_eq!(queues.by_peer[&peer], ["older", "newer"]);
     }
 
     #[test]

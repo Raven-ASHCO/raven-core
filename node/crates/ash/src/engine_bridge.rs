@@ -39,8 +39,9 @@ pub fn set_send_note_sink(sink: fn(&[u8; 32], &str)) {
 
 /// Keep watch's pause of the app (raven-client's `node.pause` in the client
 /// engine, iOS): from now on a send of this process for the profile in
-/// `data_dir` waits before its first store work (nothing of it written,
-/// nothing held), until [`resume_sends`]. A send past that point goes on.
+/// `data_dir` waits after its look at the friend (questions over the
+/// profile's socket only), before its next store work, holding no lock and
+/// no store, until [`resume_sends`]. A send past that point goes on.
 pub fn pause_sends(data_dir: &Path) {
     super::pair_init_lab::pause_sends(data_dir);
 }
@@ -51,10 +52,11 @@ pub fn resume_sends(data_dir: &Path) {
     super::pair_init_lab::resume_sends(data_dir);
 }
 
-/// Whether the thread `thread` waits now for a pause made by
-/// [`pause_sends`] to end.
-pub fn send_waits(thread: std::thread::ThreadId) -> bool {
-    super::pair_init_lab::send_waits(thread)
+/// Whether the send on the thread `thread` holds no lock and no store now:
+/// it waits for a pause made by [`pause_sends`] to end, or it looks at its
+/// friend.
+pub fn send_holds_nothing(thread: std::thread::ThreadId) -> bool {
+    super::pair_init_lab::send_holds_nothing(thread)
 }
 
 // ── Profile and identity ────────────────────────────────────────────────────

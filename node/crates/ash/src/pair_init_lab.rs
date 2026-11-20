@@ -233,19 +233,23 @@ impl<'a> SendLockHold<'a> {
 }
 
 /// Keep watch's pause of the app (raven-client's `node.pause` in the client
-/// engine, iOS): the profiles whose sends wait in this process before they
-/// first take a friend's send lock ([`wait_while_sends_paused`]), and the
-/// threads that wait there now. iOS ends an app it suspends while the app
-/// holds a file lock in the app group's folder (0xdead10cc): a send that
-/// waits there holds none, has no store open and has written nothing.
+/// engine, iOS): the profiles whose sends wait in this process before their
+/// first store work after the look at the friend
+/// ([`wait_while_sends_paused`]), the threads that wait there now, and the
+/// threads of sends that look at their friend now ([`LookingAtFriend`]).
+/// iOS ends an app it suspends while the app holds a file lock in the app
+/// group's folder (0xdead10cc): a send that waits there or looks holds no
+/// lock and has no store open.
 struct SendPause {
     paused: Vec<std::path::PathBuf>,
     waiting: Vec<std::thread::ThreadId>,
+    looking: Vec<std::thread::ThreadId>,
 }
 
 static SEND_PAUSE: std::sync::Mutex<SendPause> = std::sync::Mutex::new(SendPause {
     paused: Vec::new(),
     waiting: Vec::new(),
+    looking: Vec::new(),
 });
 static SEND_PAUSE_ENDED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -271,14 +275,42 @@ pub(crate) fn resume_sends(data_dir: &Path) {
     SEND_PAUSE_ENDED.notify_all();
 }
 
-/// Whether the thread `thread` waits for a pause to end now.
+/// Whether the send on the thread `thread` holds no lock and no store now:
+/// it waits for a pause to end, or looks at its friend.
 #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-pub(crate) fn send_waits(thread: std::thread::ThreadId) -> bool {
-    send_pause().waiting.contains(&thread)
+pub(crate) fn send_holds_nothing(thread: std::thread::ThreadId) -> bool {
+    let p = send_pause();
+    p.waiting.contains(&thread) || p.looking.contains(&thread)
+}
+
+/// A send's look at its friend, on the send's thread: the questions to
+/// raven-node about the friend and the probes of its routes, all over the
+/// profile's socket (a route's own probes run on threads of their own and
+/// open no store). Keep watch's pause does not wait for such a send
+/// ([`send_holds_nothing`]); it waits after its look if the pause still
+/// holds then ([`wait_while_sends_paused`]).
+struct LookingAtFriend(std::thread::ThreadId);
+
+impl LookingAtFriend {
+    fn start() -> Self {
+        let me = std::thread::current().id();
+        send_pause().looking.push(me);
+        Self(me)
+    }
+}
+
+impl Drop for LookingAtFriend {
+    fn drop(&mut self) {
+        let mut p = send_pause();
+        if let Some(at) = p.looking.iter().position(|t| *t == self.0) {
+            p.looking.swap_remove(at);
+        }
+    }
 }
 
 /// Waits while [`pause_sends`] holds the profile in `data_dir` (a send to
-/// `peer`). Called with nothing held: before the send's first store work.
+/// `peer`). Called with nothing held: after the look at the friend, before
+/// the send's first store work from there.
 fn wait_while_sends_paused(data_dir: &Path, peer: &[u8; 32]) {
     let paused = |p: &SendPause| p.paused.iter().any(|d| d == data_dir);
     if !paused(&send_pause()) {
@@ -2169,6 +2201,9 @@ pub fn run_pair_init_and_send_routes(
     // probe's answer.
     let can_queue = matches!(offline_send_target(data_dir, &peer_pub), Ok(Some(_)));
     let first_message = !can_queue && park_device(data_dir, &peer_pub).is_none();
+    // From here to the end of the probes: questions over the profile's
+    // socket only (Keep watch's pause does not wait for them).
+    let looking = LookingAtFriend::start();
     let probe_timeout = if first_message {
         DIAL_IPC_TIMEOUT
     } else {
@@ -2363,11 +2398,13 @@ pub fn run_pair_init_and_send_routes(
             probed.extend(lost.into_iter().map(|i| (i, false)));
         }
     }
+    drop(looking);
+    // Keep watch's pause of the app (iOS): nothing is held and no store is
+    // open; the send goes on (the route memory first) when the app is
+    // opened again.
+    wait_while_sends_paused(data_dir, &peer_pub);
     // Outside the send lock (the memory has its own).
     probe_plan.teach(data_dir, &peer_pub, &probed, probes_started);
-    // Keep watch's pause of the app (iOS): nothing of the send is written
-    // yet and nothing is held; it goes on when the app is opened again.
-    wait_while_sends_paused(data_dir, &peer_pub);
     // From here on the send reads and writes per-peer session state: serialise it
     // with every other `ash send` to this peer (see `PeerSendLock`). After the
     // probe, so an unreachable peer's timeouts are not serialised.
@@ -8503,19 +8540,27 @@ mod send_path_tests {
         });
         let id = send.thread().id();
         let until = Instant::now() + Duration::from_secs(10);
-        while !send_waits(id) {
+        while !send_holds_nothing(id) {
             assert!(Instant::now() < until, "never seen waiting");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
-        assert!(!send_waits(std::thread::current().id()));
+        assert!(!send_holds_nothing(std::thread::current().id()));
         resume_sends(other.path());
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         resume_sends(paused.path());
         rx.recv_timeout(Duration::from_secs(10))
             .expect("goes on at the resume");
         send.join().unwrap();
-        assert!(!send_waits(id));
+        assert!(!send_holds_nothing(id));
+        // A send that looks at its friend holds nothing either, until its
+        // look ends.
+        let me = std::thread::current().id();
+        {
+            let _look = LookingAtFriend::start();
+            assert!(send_holds_nothing(me));
+        }
+        assert!(!send_holds_nothing(me));
     }
 
     #[test]

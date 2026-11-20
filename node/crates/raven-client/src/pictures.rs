@@ -334,14 +334,14 @@ impl Inner {
             watch.last_pass = Some(Instant::now());
         }
         let me = self.me.clone();
-        self.workers.starting();
+        self.workers.starting(crate::node::Work::Pictures);
         let spawned = std::thread::Builder::new()
             .name("raven-client-pictures".into())
             .spawn(move || {
                 let Some(inner) = me.upgrade() else {
                     return;
                 };
-                let turn = inner.workers.enter();
+                let turn = inner.workers.enter(crate::node::Work::Pictures);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     inner.pictures_pass();
                 }));
@@ -352,7 +352,7 @@ impl Inner {
                 drop(turn);
             });
         if spawned.is_err() {
-            self.workers.not_started();
+            self.workers.not_started(crate::node::Work::Pictures);
             lock(&self.pictures).passing = false;
         }
     }

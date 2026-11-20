@@ -552,20 +552,27 @@ What the engine does for it:
   the tunnel's node running and pauses only that engine, for the iOS rule
   below (`0xdead10cc`), within one budget (`budget_ms`, 6000 by default,
   at most 20000; the app calls it with at least 10 s of its background
-  time left). Until `node.resume`: no watcher runs (a beat under way ends
-  first) and no pictures pass starts; a message to a friend written or due
-  meanwhile waits (Sending, kept as not sent); a send under way that has
-  written nothing yet (it was still looking at the friend) waits inside the
-  CLI's send, holding nothing; `node.start` is refused (`NODE_NOT_RUNNING`,
-  "Raven is in the background. ...") and a typing warm-up is skipped
-  (`paused`). The sends and the pictures pass already writing get the rest
-  of the budget to end. A group message is handed to the tunnel's node as
-  always (it sends the parked copies). The pause answers `was_running` (the
-  tunnel's node ran, as it answered first), `nearby: "stopped"` (the app
-  has no background node of its own) and a `note` when work was still
-  under way at the end of the budget. `node.resume` ends the pause, lets
-  the waiting and held sends go in the order they were written (no poll is
-  needed) and looks for the tunnel's node as `node.start` does.
+  time left; its first look at the tunnel's node takes 0.1 s at least).
+  Until `node.resume`: no watcher runs (a beat under way ends first) and
+  no pictures pass starts; a message to a friend written or due meanwhile
+  waits (Sending, kept as not sent), behind the friend's older ones; a
+  send under way that is still looking at the friend (its questions go
+  over the socket file only) holds nothing, and then waits inside the
+  CLI's send before its next store work; `node.start` is refused
+  (`NODE_NOT_RUNNING`, "Raven is in the background. ...") and a typing
+  warm-up is skipped (`paused`). The sends past that point, the pictures
+  pass and the calls already under way get the rest of the budget to end.
+  A group message is handed to the tunnel's node as always (it sends the
+  parked copies). The pause answers `was_running` (the tunnel's node ran,
+  as it answered first), `nearby: "stopped"` (the app has no background
+  node of its own) and a `note` when work was still under way at the end
+  of the budget (a message being sent, or other work). `node.resume` ends
+  the pause (a pause still waiting stops waiting), lets the waiting and
+  held sends go in the order they were written (no poll is needed) and
+  looks for the tunnel's node as `node.start` does. Both take `seq`, the
+  app's count of its trips to the background and back, since the engine
+  runs calls side by side: a pause or a resume whose `seq` is not above
+  the last one's came late, changes nothing and answers `stale: true`.
   `network.path` sets the app engine's own kind of network: a typing
   warm-up asks it, and is off on mobile data unless turned on, as with the
   embedded node. The tunnel's node is told nothing yet.

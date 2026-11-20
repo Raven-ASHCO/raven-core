@@ -534,16 +534,21 @@ process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In
 answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") when none runs; `node.stop`
 leaves it running with `stop: "managed"`, or answers `stop: "not_running"` with Keep watch's
 `note` when none runs; a send while it does not run is held back as above and goes when it runs
-again. `node.pause {nearby?, budget_ms?}` (the app goes to the background) leaves the tunnel's
-node running and pauses only the app's engine, within `budget_ms` (default 6000, at most 20000;
-read by this engine only): no watcher runs and no pictures pass starts, a message to a friend
-meanwhile is held back until `node.resume`, a send under way that has written nothing yet waits
-inside the CLI's send, `node.start` is refused (`NODE_NOT_RUNNING`, "Raven is in the background.
-..."), and the sends and the pictures pass already writing get the rest of the budget to end. A
-group message is handed to the tunnel's node as always. It answers `was_running` (as the tunnel's
-node answered first), `nearby: "stopped"` and a `note` when work was still under way at the end of
-the budget. `node.resume` ends that pause, lets the waiting and held sends go in the order they
-were written, and looks for the tunnel's node as `node.start` does. `network.path` sets the app
+again. `node.pause {nearby?, budget_ms?, seq?}` (the app goes to the background) leaves the
+tunnel's node running and pauses only the app's engine, within `budget_ms` (default 6000, at most
+20000; read by this engine only): no watcher runs and no pictures pass starts, a message to a
+friend meanwhile is held back until `node.resume` (behind the friend's older ones), a send under
+way that is still looking at the friend holds nothing and then waits inside the CLI's send before
+its next store work, `node.start` is refused (`NODE_NOT_RUNNING`, "Raven is in the background.
+..."), and the sends past that point, the pictures pass and the calls already under way get the
+rest of the budget to end. A group message is handed to the tunnel's node as always. It answers
+`was_running` (as the tunnel's node answered first), `nearby: "stopped"` and a `note` when work was
+still under way at the end of the budget. `node.resume {seq?}` ends that pause (a pause still
+waiting stops waiting), lets the waiting and held sends go in the order they were written, and
+looks for the tunnel's node as `node.start` does. `seq` (read by this engine only) is the app's
+count of its trips to the background and back, since the engine runs calls side by side: a pause
+or a resume whose `seq` is not above the last one's came late, changes nothing and answers
+`stale: true`. `network.path` sets the app
 engine's own network kind (typing warm-ups read it). `mail.check` answers `NOT_AVAILABLE_YET`.
 `RAVEN_KEYCHAIN_ACCESS_GROUP` (both engines: the app group's identifier) puts the profile's
 keychain items in the access group the two programs share; a key that is only ever added (the

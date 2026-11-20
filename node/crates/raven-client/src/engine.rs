@@ -304,7 +304,7 @@ impl Inner {
             "node.stop" => |me, _| me.node_stop(),
             // The app's lifecycle (the embedded node: docs/IOS.md).
             "node.pause" => |me, args| me.node_pause(args),
-            "node.resume" => |me, _| me.node_resume(),
+            "node.resume" => |me, args| me.node_resume(args),
             "mail.check" => |me, args| me.mail_check(args),
             "network.path" => |me, args| me.network_path(args),
             "settings.get" => |me, _| Ok(me.settings_view().to_json()),
@@ -341,6 +341,9 @@ impl Inner {
             "lock.remove_passphrase" => |me, args| me.lock_remove_passphrase(args),
             other => return Err(ApiError::bad_request(format!("unknown op {other:?}"))),
         };
+        // Keep watch's pause waits for a call under way on the profile to
+        // end (node.rs `Workers`), but not for itself or the resume.
+        let _at_work = (!matches!(op, "node.pause" | "node.resume")).then(|| self.workers.call());
         // A Raven passphrase profile whose keys this process cannot open
         // yet counts as locked (Lock v2) from the first op on.
         if !self.locked() && self.vault_key_missing() {

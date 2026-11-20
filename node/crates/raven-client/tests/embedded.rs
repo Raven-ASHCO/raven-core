@@ -36,7 +36,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -962,6 +962,8 @@ fn mail_check_beside_a_send_and_a_pause() {
 struct SlowLink {
     addr: String,
     stop: Arc<AtomicBool>,
+    /// How many connections it took so far.
+    taken: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -973,11 +975,14 @@ impl SlowLink {
         let to: SocketAddr = to.parse().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&taken);
         let thread = std::thread::spawn(move || {
             let mut links = Vec::new();
             while !stopped.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((near, _)) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
                         let stopped = Arc::clone(&stopped);
                         links.push(std::thread::spawn(move || {
                             carry(near, to, delay, &stopped);
@@ -993,7 +998,22 @@ impl SlowLink {
         SlowLink {
             addr,
             stop,
+            taken,
             thread: Some(thread),
+        }
+    }
+
+    /// How many connections it took so far.
+    fn links(&self) -> usize {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    /// Waits until it took `n` connections in all (at most `within`).
+    fn wait_links(&self, n: usize, within: Duration) {
+        let until = Instant::now() + within;
+        while self.links() < n {
+            assert!(Instant::now() < until, "{} links of {n}", self.links());
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -1563,6 +1583,54 @@ fn keep_watch_client() {
         assert!(Instant::now() < deadline, "never told: {batch}");
         std::thread::sleep(Duration::from_millis(300));
     }
+    // The app's watcher runs again: a message that comes now is told with
+    // nothing but polls (no history read looks for it).
+    const AFTER: &str = "came after the app was opened again";
+    let seq = app.ok("events.poll", json!({"after_seq": 0}))["seq"]
+        .as_u64()
+        .unwrap();
+    b.send(&tunnel, AFTER);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let batch = app.ok("events.poll", json!({"after_seq": seq}));
+        let told_after = batch["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "incoming" && e["message"]["text"] == AFTER);
+        if told_after {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not told: the watcher did not run again\n{}",
+            tunnel.log()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    // The app numbers its trips to the background and back (`seq`), as
+    // its calls run side by side: a pause that comes after a later resume
+    // changes nothing, nor does a resume that comes after a later pause.
+    let st = app.ok("node.resume", json!({"seq": 6}));
+    assert!(st["stale"].is_null(), "{st}");
+    let st = app.ok("node.pause", json!({"seq": 5}));
+    assert_eq!(st["stale"], true, "{st}");
+    let st = app.ok("node.start", json!({}));
+    assert_eq!(st["pid"], tunnel_pid, "the app is not paused: {st}");
+    let st = app.ok("node.pause", json!({"seq": 7}));
+    assert!(st["stale"].is_null(), "{st}");
+    let st = app.ok("node.resume", json!({"seq": 7}));
+    assert_eq!(st["stale"], true, "{st}");
+    let refused = app.err("node.start", json!({}));
+    assert_eq!(
+        refused["code"], "NODE_NOT_RUNNING",
+        "still paused: {refused}"
+    );
+    let st = app.ok("node.resume", json!({"seq": 8}));
+    assert!(st["stale"].is_null(), "{st}");
+    let st = app.ok("node.start", json!({}));
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
 
     // The app says which network it is on (a typing warm-up asks it); on
     // mobile data none is made unless it was turned on.
@@ -1663,11 +1731,14 @@ fn keep_watch_client() {
 
 /// Keep watch's pause comes while a send of the app is under way to a
 /// friend reached over a link that takes 3 s to come up (a Tor dial takes
-/// its time): the pause keeps to its budget and says a message was still
-/// being sent; the send, past its look at the friend, waits in the CLI's
-/// send before it writes anything (iOS suspends the app with nothing of it
-/// halfway through the profile's files), so nothing reaches the friend
-/// while the app is in the background; at the resume it goes.
+/// its time). A send that still looks at the friend holds nothing (its
+/// questions go over the profile's socket), so the pause does not wait for
+/// it; the send waits in the CLI's send after its look, before its next
+/// store work (iOS suspends the app with nothing of it halfway through the
+/// profile's files), so nothing reaches the friend while the app is in the
+/// background, and at the resume it goes. A send whose message is under
+/// way goes on: the pause keeps to its budget and says a message was still
+/// being sent.
 #[test]
 fn the_apps_pause_keeps_to_its_budget_beside_a_slow_send() {
     in_own_process("keep_watch_pause_beside_a_slow_send");
@@ -1714,37 +1785,33 @@ fn keep_watch_pause_beside_a_slow_send() {
     let m = app.wait_state(&b, &id, &["delivered", "failed"], Duration::from_secs(90));
     assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
 
-    // From now on B is reached over a link that takes 3 s to come up: the
-    // send's look at B takes that long, and so would its message.
+    // From now on B is reached over a link that takes 3 s to come up: a
+    // send's look at B takes that long, and so does its message (a link of
+    // its own).
     let slow = SlowLink::to(&lb, Duration::from_secs(3));
     tunnel.set_lan(&b, &slow.addr);
     app.set_lan(&b, &slow.addr);
-    const SLOW: &str = "on its way as the app went to the background";
-    let id = app.send(&b, SLOW);
-    std::thread::sleep(Duration::from_millis(500));
+
+    // The pause comes while the send looks at B.
+    const LOOKING: &str = "looking at its friend as the app went to the background";
+    let links = slow.links();
+    let id = app.send(&b, LOOKING);
+    slow.wait_links(links + 1, Duration::from_secs(20));
     let began = Instant::now();
     let st = app.ok("node.pause", json!({"budget_ms": 1000}));
     let took = began.elapsed();
     assert!(
-        took < Duration::from_secs(3),
-        "the pause took {took:?}: {st}"
+        took < Duration::from_millis(900),
+        "the pause waited for the look: {took:?}: {st}"
     );
     assert_eq!(st["was_running"], true, "{st}");
-    assert!(
-        st["note"]
-            .as_str()
-            .is_some_and(|n| n.contains("still being sent")),
-        "{st}\nthe message: {}\nB has it: {}\n{}",
-        message(&app, &b, &id),
-        b.has_incoming(&tunnel, SLOW),
-        tunnel.log()
-    );
+    assert!(st["note"].is_null(), "{st}");
     // Its look ends 3 s after it began; its message would reach B 3 s
     // later. Nothing does while the app is in the background.
     let until = Instant::now() + Duration::from_secs(9);
     while Instant::now() < until {
         assert!(
-            !b.has_incoming(&tunnel, SLOW),
+            !b.has_incoming(&tunnel, LOOKING),
             "sent while the app was in the background\n{}",
             tunnel.log()
         );
@@ -1755,7 +1822,6 @@ fn keep_watch_pause_beside_a_slow_send() {
     // A budget past the largest is refused.
     let too_long = app.err("node.pause", json!({"budget_ms": 20_001}));
     assert_eq!(too_long["code"], "BAD_REQUEST", "{too_long}");
-
     let st = app.ok("node.resume", json!({}));
     assert_eq!(st["running"], true, "{st}");
     let m = history_state(
@@ -1766,7 +1832,42 @@ fn keep_watch_pause_beside_a_slow_send() {
         Duration::from_secs(90),
     );
     assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
-    b.wait_incoming(&tunnel, SLOW, Duration::from_secs(30));
+    b.wait_incoming(&tunnel, LOOKING, Duration::from_secs(30));
+
+    // The pause comes while the send's message is under way: its second
+    // link, after the look's, is coming up.
+    const SENDING: &str = "on its way as the app went to the background";
+    let links = slow.links();
+    let id = app.send(&b, SENDING);
+    slow.wait_links(links + 2, Duration::from_secs(30));
+    let began = Instant::now();
+    let st = app.ok("node.pause", json!({"budget_ms": 1000}));
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+        "the pause took {took:?}: {st}"
+    );
+    assert!(
+        st["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("still being sent")),
+        "{st}\nthe message: {}\nB has it: {}\n{}",
+        message(&app, &b, &id),
+        b.has_incoming(&tunnel, SENDING),
+        tunnel.log()
+    );
+    // It goes on: the friend has it, and the app shows it at the resume.
+    b.wait_incoming(&tunnel, SENDING, Duration::from_secs(30));
+    let st = app.ok("node.resume", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    let m = history_state(
+        &app,
+        &b,
+        &id,
+        &["delivered", "failed"],
+        Duration::from_secs(90),
+    );
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
     drop(slow);
 }
 

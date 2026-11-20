@@ -40,6 +40,18 @@ pub(crate) const CLIENT_PAUSE_MOST_MS: u64 = 20_000;
 /// How often Keep watch's `node.pause` looks whether the work it waits
 /// for ended.
 const CLIENT_PAUSE_LOOK: Duration = Duration::from_millis(20);
+/// The least time Keep watch's `node.pause` gives its look at the tunnel's
+/// node (one Status on the socket file, answered in milliseconds), however
+/// little of its budget is left.
+const CLIENT_PAUSE_PROBE_LEAST: Duration = Duration::from_millis(100);
+/// Keep watch's `node.pause`: a send was still under way at the end of
+/// its budget.
+const CLIENT_PAUSE_SENDING: &str = "A message was still being sent when Raven went to the \
+                                    background. Raven shows how it went when it opens again.";
+/// Keep watch's `node.pause`: other work (the watcher's look, the pictures
+/// pass, a call) was still under way at the end of its budget.
+const CLIENT_PAUSE_BUSY: &str = "Raven had not finished its work when it went to the \
+                                 background. It goes on when Raven opens again.";
 /// The longest `events.wait` (speed design M9), in ms: below
 /// [`WATCH_IDLE_STOP`], so a caller that waits again at once keeps the
 /// watcher running.
@@ -179,10 +191,15 @@ pub(crate) fn probe_of_here(
 
 /// The profile's raven-node now: one Status, [`PROBE_TIMEOUT`] at most.
 pub(crate) fn probe(data_dir: &Path) -> Probe {
+    probe_within(data_dir, PROBE_TIMEOUT)
+}
+
+/// [`probe`], waiting at most `wait` for the answer.
+fn probe_within(data_dir: &Path, wait: Duration) -> Probe {
     probe_of(&bridge::ipc_request_timeout(
         data_dir,
         &IpcRequest::status(),
-        PROBE_TIMEOUT,
+        wait,
     ))
 }
 
@@ -206,68 +223,127 @@ pub(crate) struct WatcherState {
     /// tunnel's node runs on): no watcher runs until `node.resume`. Set
     /// with the send queues locked (`Inner::pause_client`).
     pub client_paused: bool,
+    /// The `seq` of the last Keep watch pause or resume that counted: the
+    /// app's count of its trips to the background and back. A pause or a
+    /// resume whose `seq` is not above it came late and changes nothing.
+    pub client_seq: u64,
 }
 
-/// The threads of this engine that work on the profile's files on their
-/// own, outside any call: a send's (messages.rs `send_job`) and the
-/// pictures pass's. Keep watch's `node.pause` waits for each to end or to
-/// wait in the CLI's send for the pause to end ([`Inner::pause_client`]).
+/// The work of this engine on the profile's files: the threads that work on
+/// their own, outside any call (a send's, messages.rs `send_job`, and the
+/// pictures pass's), and the calls under way (engine.rs `dispatch`). Keep
+/// watch's `node.pause` waits for each to end, or for a send to hold
+/// nothing in the CLI's send ([`Inner::pause_client`]).
 #[derive(Default)]
 pub(crate) struct Workers(std::sync::Mutex<WorkerSet>);
 
 #[derive(Default)]
 struct WorkerSet {
     /// Spawned, and not yet at work ([`Workers::enter`]).
-    starting: usize,
-    at_work: Vec<std::thread::ThreadId>,
+    starting: Vec<Work>,
+    at_work: Vec<(std::thread::ThreadId, Work)>,
+}
+
+/// What a worker of [`Workers`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// A send's thread.
+    Send,
+    /// The pictures pass's thread.
+    Pictures,
+    /// A call under way (all but the pause and the resume themselves).
+    Call,
+}
+
+/// What [`Workers::busy`] found at work.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Busy {
+    pub(crate) sends: usize,
+    pub(crate) others: usize,
+}
+
+impl Busy {
+    pub(crate) fn none(self) -> bool {
+        self.sends == 0 && self.others == 0
+    }
 }
 
 /// One worker's time at work: it counts until this is dropped.
 pub(crate) struct WorkerTurn<'a> {
     workers: &'a Workers,
     id: std::thread::ThreadId,
+    work: Work,
 }
 
 impl Workers {
     /// A worker's thread is about to be spawned: it counts from now on
     /// (`Self::enter` on that thread, or [`Self::not_started`]).
-    pub(crate) fn starting(&self) {
-        lock(&self.0).starting += 1;
+    pub(crate) fn starting(&self, work: Work) {
+        lock(&self.0).starting.push(work);
     }
 
     /// The spawn [`Self::starting`] announced failed.
-    pub(crate) fn not_started(&self) {
+    pub(crate) fn not_started(&self, work: Work) {
         let mut set = lock(&self.0);
-        set.starting = set.starting.saturating_sub(1);
+        if let Some(at) = set.starting.iter().position(|w| *w == work) {
+            set.starting.swap_remove(at);
+        }
     }
 
     /// First on a worker's thread: the calling thread is at work until the
     /// turn is dropped.
-    pub(crate) fn enter(&self) -> WorkerTurn<'_> {
+    pub(crate) fn enter(&self, work: Work) -> WorkerTurn<'_> {
         let id = std::thread::current().id();
         let mut set = lock(&self.0);
-        set.starting = set.starting.saturating_sub(1);
-        set.at_work.push(id);
-        WorkerTurn { workers: self, id }
+        if let Some(at) = set.starting.iter().position(|w| *w == work) {
+            set.starting.swap_remove(at);
+        }
+        set.at_work.push((id, work));
+        WorkerTurn {
+            workers: self,
+            id,
+            work,
+        }
     }
 
-    /// The workers that are spawned or at work, less those waiting in the
-    /// CLI's send for Keep watch's pause to end (they hold nothing).
-    fn busy(&self) -> usize {
+    /// A call on the calling thread: at work until the turn is dropped
+    /// (nothing was announced).
+    pub(crate) fn call(&self) -> WorkerTurn<'_> {
+        let id = std::thread::current().id();
+        lock(&self.0).at_work.push((id, Work::Call));
+        WorkerTurn {
+            workers: self,
+            id,
+            work: Work::Call,
+        }
+    }
+
+    /// The workers that are spawned or at work, less the sends that hold
+    /// nothing in the CLI's send (they wait for Keep watch's pause to end,
+    /// or look at their friend).
+    pub(crate) fn busy(&self) -> Busy {
         let set = lock(&self.0);
-        set.starting
-            + set
-                .at_work
-                .iter()
-                .filter(|id| !bridge::send_waits(**id))
-                .count()
+        let at_work = set
+            .at_work
+            .iter()
+            .filter(|(id, _)| !bridge::send_holds_nothing(*id))
+            .map(|(_, work)| *work);
+        let mut busy = Busy::default();
+        for work in set.starting.iter().copied().chain(at_work) {
+            match work {
+                Work::Send => busy.sends += 1,
+                Work::Pictures | Work::Call => busy.others += 1,
+            }
+        }
+        busy
     }
 }
 
 impl Drop for WorkerTurn<'_> {
     fn drop(&mut self) {
         let mut set = lock(&self.workers.0);
-        if let Some(at) = set.at_work.iter().position(|id| *id == self.id) {
+        let turn = (self.id, self.work);
+        if let Some(at) = set.at_work.iter().position(|w| *w == turn) {
             set.at_work.swap_remove(at);
         }
     }
@@ -708,8 +784,8 @@ impl Inner {
     /// `release_held_sends`). Extra field `was_running`.
     ///
     /// With Keep watch the tunnel's node runs on and only this engine's own
-    /// work pauses ([`Self::pause_client`], within `budget_ms`; no other
-    /// engine reads it).
+    /// work pauses ([`Self::pause_client`], within `budget_ms`, numbered by
+    /// `seq`; no other engine reads either).
     pub(crate) fn node_pause(&self, args: &Args) -> OpResult {
         let keep = match args.opt_str("nearby")? {
             None | Some("stop") => false,
@@ -720,18 +796,19 @@ impl Inner {
                 )))
             }
         };
-        let budget = match args.opt_u64("budget_ms")? {
-            None => CLIENT_PAUSE_BUDGET,
-            Some(ms) if ms <= CLIENT_PAUSE_MOST_MS => Duration::from_millis(ms),
-            Some(_) => {
-                return Err(ApiError::bad_request(format!(
-                    "\"budget_ms\" must be at most {CLIENT_PAUSE_MOST_MS}"
-                )))
-            }
-        };
         let dir = self.data_dir()?.to_path_buf();
         if node_elsewhere() {
-            return Ok(self.pause_client(&dir, budget));
+            let budget = match args.opt_u64("budget_ms")? {
+                None => CLIENT_PAUSE_BUDGET,
+                Some(ms) if ms <= CLIENT_PAUSE_MOST_MS => Duration::from_millis(ms),
+                Some(_) => {
+                    return Err(ApiError::bad_request(format!(
+                        "\"budget_ms\" must be at most {CLIENT_PAUSE_MOST_MS}"
+                    )))
+                }
+            };
+            let seq = args.opt_u64("seq")?;
+            return Ok(self.pause_client(&dir, budget, seq));
         }
         #[cfg(feature = "embedded-node")]
         if embedded_mode() {
@@ -770,21 +847,37 @@ impl Inner {
             }
             return Ok(status);
         }
-        let _ = (dir, keep, budget);
+        let _ = (dir, keep);
         Err(embedded_only_op("node.pause"))
     }
 
     /// `node.resume` (the app is open again): the pause ends and the node
     /// starts as `node.start` starts it (with Keep watch: is looked for).
-    pub(crate) fn node_resume(&self) -> OpResult {
+    pub(crate) fn node_resume(&self, args: &Args) -> OpResult {
         // Keep watch: this engine's own work goes on (the sends that wait
         // in the CLI's send, the watcher at the next poll, the held sends
         // now) and the tunnel's node is looked for as `node.start` looks
-        // for it.
+        // for it. A pause under way ends its waits.
         if node_elsewhere() {
-            lock(&self.watcher).client_paused = false;
-            if let Ok(dir) = self.data_dir() {
-                bridge::resume_sends(dir);
+            let seq = args.opt_u64("seq")?;
+            {
+                let mut w = lock(&self.watcher);
+                if let Some(seq) = seq {
+                    if seq <= w.client_seq {
+                        // A later pause came first: the app is away again.
+                        drop(w);
+                        let mut status = self.node_status_op()?;
+                        status["stale"] = true.into();
+                        return Ok(status);
+                    }
+                    w.client_seq = seq;
+                }
+                // Both marks under one guard, as the pause sets them: no
+                // send is ever held by one of them alone.
+                w.client_paused = false;
+                if let Ok(dir) = self.data_dir() {
+                    bridge::resume_sends(dir);
+                }
             }
             return self.node_start();
         }
@@ -950,46 +1043,78 @@ impl Inner {
     /// while it holds a lock there (0xdead10cc).
     ///
     /// Until `node.resume` no send of this engine starts (`paused_here`;
-    /// held back, kept as not sent), none is let go from the held ones,
-    /// a send under way that has written nothing yet waits in the CLI's
-    /// send (`bridge::pause_sends`), no pictures pass starts and no watcher
-    /// runs. Within `budget` in all: the watcher's beat under way ends, the
-    /// sends that have not gone are kept on disk, and the work of this
-    /// engine's own threads ([`Workers`]) ends or waits. The status as
+    /// held back, kept as not sent), none is let go from the held ones, a
+    /// send under way waits in the CLI's send after its look at the friend
+    /// and before its next store work (`bridge::pause_sends`), no pictures
+    /// pass starts and no watcher runs. Within `budget` in all: the
+    /// watcher's beat under way ends, the sends that have not gone are kept
+    /// on disk, and this engine's own work ([`Workers`]: its threads and
+    /// the calls under way) ends or holds nothing. The status as
     /// `node.pause` answers it, with `was_running` (the tunnel's node, as
     /// it answered first), `nearby: "stopped"` (no background node here)
     /// and a `note` when work was still under way at the end of the budget.
-    fn pause_client(&self, dir: &Path, budget: Duration) -> Value {
+    ///
+    /// `seq` (the app's count of its trips to the background and back): a
+    /// pause whose `seq` is not above the last pause's or resume's came
+    /// after a later resume, and changes nothing (`stale: true`). A resume
+    /// meanwhile ends the waits: the app is open again.
+    fn pause_client(&self, dir: &Path, budget: Duration, seq: Option<u64>) -> Value {
         let until = Instant::now() + budget;
         {
             // With the queues locked: a release of held sends either went
             // before (its sends are workers by now) or sees the pause.
-            let _queues = lock(&self.send_queues);
+            let queues = lock(&self.send_queues);
             let mut w = lock(&self.watcher);
+            let stale = seq.is_some_and(|seq| seq <= w.client_seq);
+            if stale {
+                drop(w);
+                drop(queues);
+                let mut status = self.note_probe(&probe(dir), false);
+                status["stale"] = true.into();
+                return status;
+            }
+            if let Some(seq) = seq {
+                w.client_seq = seq;
+            }
             w.client_paused = true;
             w.last_poll = None;
+            // The CLI's sends wait with this mark, set under the same guard
+            // as `node.resume` ends both.
+            bridge::pause_sends(dir);
         }
-        bridge::pause_sends(dir);
         // A question on the socket file, no file of the profile opened.
-        let before = probe(dir);
+        let left = until.saturating_duration_since(Instant::now());
+        let before = probe_within(dir, left.clamp(CLIENT_PAUSE_PROBE_LEAST, PROBE_TIMEOUT));
+        let resumed = || !self.client_paused();
         let beat_ended = wait_until(until, || {
-            !matches!(
-                self.beat.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            )
+            resumed()
+                || !matches!(
+                    self.beat.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                )
         });
         // A send that has not gone is kept on disk now, while the app still
-        // has time (iOS may end a suspended app at will). Store writes of a
-        // few milliseconds each: made even when the beat took the budget.
-        self.keep_unfinished_sends();
-        let work_ended = wait_until(until, || self.workers.busy() == 0);
+        // has time (iOS may end a suspended app at will): one kept at its
+        // intake is not written again. Not past the budget.
+        if !resumed() {
+            self.keep_unfinished_sends_until(until);
+        }
+        let mut busy = Busy::default();
+        let work_ended = wait_until(until, || {
+            busy = self.workers.busy();
+            resumed() || busy.none()
+        });
         let mut status = self.note_probe(&before, false);
         status["was_running"] = before.running().into();
         status["nearby"] = "stopped".into();
-        if !(beat_ended && work_ended) {
-            status["note"] = "A message was still being sent when Raven went to the background. \
-                              Raven shows how it went when it opens again."
-                .into();
+        // A resume meanwhile: the app is open again, and nothing waits for
+        // its next opening.
+        if !resumed() {
+            if !work_ended && busy.sends > 0 {
+                status["note"] = CLIENT_PAUSE_SENDING.into();
+            } else if !(beat_ended && work_ended) {
+                status["note"] = CLIENT_PAUSE_BUSY.into();
+            }
         }
         status
     }
@@ -1377,28 +1502,57 @@ mod tests {
     #[test]
     fn a_worker_counts_from_its_spawn_to_the_end_of_its_turn() {
         let workers = Workers::default();
-        assert_eq!(workers.busy(), 0);
-        workers.starting();
-        assert_eq!(workers.busy(), 1);
-        workers.not_started();
-        assert_eq!(workers.busy(), 0);
-        workers.starting();
+        let none = Busy::default();
+        let sends = |n| Busy {
+            sends: n,
+            others: 0,
+        };
+        assert_eq!(workers.busy(), none);
+        workers.starting(Work::Send);
+        assert_eq!(workers.busy(), sends(1));
+        workers.not_started(Work::Send);
+        assert_eq!(workers.busy(), none);
+        workers.starting(Work::Send);
         std::thread::scope(|s| {
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
             let workers = &workers;
             let worker = s.spawn(move || {
-                let _turn = workers.enter();
+                let _turn = workers.enter(Work::Send);
                 entered_tx.send(()).unwrap();
                 let _ = end_rx.recv();
             });
             entered_rx.recv().unwrap();
             // Spawned and at work: one, not two.
-            assert_eq!(workers.busy(), 1);
+            assert_eq!(workers.busy(), sends(1));
+            // A call under way counts beside it, as other work.
+            {
+                let _call = workers.call();
+                assert_eq!(
+                    workers.busy(),
+                    Busy {
+                        sends: 1,
+                        others: 1
+                    }
+                );
+            }
+            assert_eq!(workers.busy(), sends(1));
             end_tx.send(()).unwrap();
             worker.join().unwrap();
         });
-        assert_eq!(workers.busy(), 0);
+        assert_eq!(workers.busy(), none);
+        // The pictures pass's spawn is its own: a send's end does not end it.
+        workers.starting(Work::Pictures);
+        workers.not_started(Work::Send);
+        assert_eq!(
+            workers.busy(),
+            Busy {
+                sends: 0,
+                others: 1
+            }
+        );
+        workers.not_started(Work::Pictures);
+        assert!(workers.busy().none());
     }
 
     /// Speed design M9: an app that waits for events learns of a receipt at
