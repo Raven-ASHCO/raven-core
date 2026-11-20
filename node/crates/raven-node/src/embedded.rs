@@ -469,6 +469,38 @@ fn send_note_line(peer: &[u8; 32], line: &str) -> String {
     )
 }
 
+/// One note of the send path of an engine that is only the client of this
+/// profile's node, which runs in another program of the app (iOS with Keep
+/// watch: the tunnel's, docs/IOS.md 8.2): the line goes into the profile's
+/// service log all the same, after the tunnel's own lines, marked as the
+/// app's. The friend's tag is this process's own, not the tunnel's. The
+/// file is opened for each note and closed again (the tunnel's node may
+/// start that log afresh meanwhile, and the app holds nothing open there
+/// when iOS suspends it), and the line goes in one write. A note that
+/// cannot be written is lost.
+pub fn client_send_note(dir: &Path, peer: &[u8; 32], line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut text = crate::netutil::stamped(format_args!("{}", client_send_note_line(peer, line)));
+    text.push('\n');
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(LOG_FILE_NAME));
+    if let Ok(mut f) = file {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+fn client_send_note_line(peer: &[u8; 32], line: &str) -> String {
+    format!(
+        "raven-client send: contact {} (the app's tag), {line}",
+        crate::netutil::link_tag(peer)
+    )
+}
+
 /// Stops the node (if one runs) and waits for it, at most `wait`. The
 /// pause stays as it is. `true`: one was running.
 pub fn stop(wait: Duration) -> bool {

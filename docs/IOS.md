@@ -612,9 +612,11 @@ over the file, and the other way round); moving a profile into the app
 group (its keys into the shared group, the profile binding of section 4
 for a path in the group, the old profile kept until the move is proven; an
 erase must then reach the items left outside the group too); a notice from
-the tunnel when a message comes; the Keep watch page; the send notes of
-the app's engine (its sends write no line in the node's log, which is the
-tunnel's). Two iOS rules shape it. iOS ends an app that is suspended while
+the tunnel when a message comes; the Keep watch page. The send notes of the
+app's engine go into the profile's service log beside the tunnel's lines,
+as `raven-client send: contact #tag (the app's tag), ...` (its tags are its
+own, not the tunnel's; the file is opened for each note, so the app holds
+nothing open there). Two iOS rules shape it. iOS ends an app that is suspended while
 it holds a lock on a file in a shared folder (`0xdead10cc`): the app must
 hold no store or lock open there when it leaves the screen (the engine's
 reads and sends take theirs for the moment of the operation, and the pause

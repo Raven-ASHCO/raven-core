@@ -401,10 +401,39 @@ pub(crate) const CLIENT_PAUSED_TEXT: &str =
      is opened";
 
 /// Points the CLI's starts in this process at [`Elsewhere`] (engine.rs,
-/// once, when [`node_elsewhere`]). IPC still goes to the profile's socket
-/// file: nothing here makes it in-process only.
-pub(crate) fn install_elsewhere() {
+/// when [`node_elsewhere`]). IPC still goes to the profile's socket file:
+/// nothing here makes it in-process only. The send path's notes go into
+/// `data_dir`'s service log ([`client_send_note`]).
+pub(crate) fn install_elsewhere(data_dir: Option<&Path>) {
     bridge::set_embedded_node(&ELSEWHERE);
+    #[cfg(feature = "embedded-node")]
+    if let Some(dir) = data_dir {
+        *CLIENT_NOTES.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+        bridge::set_send_note_sink(client_send_note);
+    }
+    #[cfg(not(feature = "embedded-node"))]
+    let _ = data_dir;
+}
+
+/// The profile whose service log takes this engine's send notes while it
+/// is the client of the tunnel's node ([`node_elsewhere`]): one profile per
+/// app process, as on iOS (the engine made last sets it).
+#[cfg(feature = "embedded-node")]
+static CLIENT_NOTES: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// One note of the send path (the engine's own and ash's) of an engine that
+/// is the client of the tunnel's node: into the profile's service log, as
+/// the app's (raven-node `client_send_note`), since the node's own log is
+/// the tunnel's and an iPhone app keeps no stdout or stderr.
+#[cfg(feature = "embedded-node")]
+pub(crate) fn client_send_note(peer: &[u8; 32], line: &str) {
+    let dir = CLIENT_NOTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(dir) = dir {
+        raven_node::embedded::client_send_note(&dir, peer, line);
+    }
 }
 
 /// Whether this engine runs its node inside the app (embedded.rs).

@@ -2708,15 +2708,26 @@ pub(crate) fn deadline_words(expires_at_ms: u64, now_ms: u64) -> String {
 /// and the W4v-f-1 live test could not tell where one stopped): the friend
 /// is named by the tag the node's log gives it, never by its key or
 /// address, and never with the text. Only where the node runs in this
-/// process (the iPhone app): elsewhere raven-node keeps its own log.
+/// process (the iPhone app), or where this engine is the client of the
+/// tunnel's node (Keep watch: the line goes into the profile's service log
+/// as the app's, `node::client_send_note`); elsewhere raven-node keeps its
+/// own log.
 pub(crate) fn send_note(peer_hex: &str, line: &str) {
     #[cfg(feature = "embedded-node")]
-    if crate::node::embedded_mode() {
-        let key = hex::decode(peer_hex.trim())
-            .ok()
-            .and_then(|k| <[u8; 32]>::try_from(k).ok());
-        if let Some(key) = key {
-            raven_node::embedded::send_note(&key, &format!("engine: {line}"));
+    {
+        let embedded = crate::node::embedded_mode();
+        if embedded || crate::node::node_elsewhere() {
+            let key = hex::decode(peer_hex.trim())
+                .ok()
+                .and_then(|k| <[u8; 32]>::try_from(k).ok());
+            if let Some(key) = key {
+                let line = format!("engine: {line}");
+                if embedded {
+                    raven_node::embedded::send_note(&key, &line);
+                } else {
+                    crate::node::client_send_note(&key, &line);
+                }
+            }
         }
     }
     #[cfg(not(feature = "embedded-node"))]

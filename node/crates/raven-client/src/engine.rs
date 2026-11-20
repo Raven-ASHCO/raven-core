@@ -179,7 +179,7 @@ impl Inner {
         // Keep watch runs the node (the app's tunnel): the CLI's own starts
         // in this process refuse instead of starting one (node.rs).
         if crate::node::node_elsewhere() {
-            crate::node::install_elsewhere();
+            crate::node::install_elsewhere(data_dir.as_ref().ok().map(PathBuf::as_path));
         }
         Arc::new_cyclic(|me| Inner {
             me: me.clone(),

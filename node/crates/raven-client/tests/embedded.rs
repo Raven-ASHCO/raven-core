@@ -1477,6 +1477,16 @@ fn keep_watch_client() {
     );
     b.send(&tunnel, "to the app through Keep watch");
     app.wait_incoming(&b, "to the app through Keep watch", Duration::from_secs(60));
+    // The app's send notes are in the profile's service log beside the
+    // tunnel's lines (an iPhone app keeps no stdout or stderr), marked as
+    // the app's, in counts and words only: no friend's address or key.
+    let log = tunnel.log();
+    assert!(
+        log.contains("raven-client send: contact #")
+            && log.contains("(the app's tag), engine: a send asked"),
+        "{log}"
+    );
+    assert!(!log.contains(&b.address()), "{log}");
 
     // The app goes to the background: the tunnel's node runs on, and only
     // the app's own work pauses (iOS suspends it with nothing of it halfway

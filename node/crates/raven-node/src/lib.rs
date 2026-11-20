@@ -1864,7 +1864,7 @@ pub(crate) mod netutil {
     /// start a line or steer the terminal showing the log written as an
     /// escape ([`LogSafe`]): a field from a peer, a helper or a file cannot
     /// pass for a line of its own.
-    fn stamped(line: std::fmt::Arguments<'_>) -> String {
+    pub(crate) fn stamped(line: std::fmt::Arguments<'_>) -> String {
         let ms = raven_core::clock::now_ms();
         let mut out = raven_core::local_time::utc_stamp(ms);
         out.push(' ');

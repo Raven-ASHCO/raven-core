@@ -119,6 +119,7 @@ independent review.
   the keychain group set, a key that is only ever added and that the program keeps outside the
   group is never made a second time inside it. The errors about the socket file, about a profile
   folder that cannot be made and about a node of another profile in the process name no folder.
+  The client engine's send notes go into the profile's service log, marked as the app's.
 - Lab builds of the engine with Tor in process have one more C function, `raven_watch_probe`: Tor
   alone with a throwaway onion service, for the iPhone app's lab tunnel to measure how much memory
   Tor takes there and whether it lives through an iPhone's sleeps (`docs/IOS.md`, section 8.1). It
