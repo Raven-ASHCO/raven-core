@@ -127,6 +127,7 @@ use tokio::time::Instant;
 use crate::learning::DialMeta;
 use crate::netutil;
 use crate::onion::race::{RaceGuard, Side as RaceSide};
+use crate::service_life::{Life, ServiceRuntime};
 
 /// Without a kick or a due object the store is still re-read this often while
 /// something is tracked, so a message staged by an older `raven send` (which
@@ -2139,6 +2140,24 @@ impl Inner {
     /// network (cutoff pack F5): how many other contacts that woke
     /// ([`Self::network_proven_now`]).
     fn apply(&mut self, peer: &[u8; 32], report: PeerReport, now: Instant, wall: u64) -> usize {
+        // Ended by the node's stop (service_life.rs): the schedule counts
+        // nothing against it, as against an attempt the node's end cut off.
+        // Only what its finished dials did is taken (the owed ACKs they
+        // carried), and what waited for it to end is let go (its riders, a
+        // rescan). The peer stays in flight until the worker ends with the
+        // node ([`RunningGuard`]), so no attempt of it begins meanwhile.
+        if report.stopped {
+            for digest in &report.acks_done {
+                self.unsent_acks.remove(digest);
+            }
+            for digest in &report.attempted {
+                self.riding.remove(digest);
+            }
+            if self.rescan_after.remove(peer) {
+                self.refresh = true;
+            }
+            return 0;
+        }
         self.in_flight.remove(peer);
         self.in_flight_messages.remove(peer);
         // A sign that it is back came meanwhile (S7): acted on below, once
@@ -2666,6 +2685,12 @@ pub(crate) struct PeerReport {
     /// object whose attempt dialled Tor and reached nobody waits at most
     /// [`TOR_SEEN_RETRY`] and half as long again (T8).
     pub(crate) tor_seen_lately: bool,
+    /// The node's stop came during the attempt's dials (service_life.rs):
+    /// what the finished ones brought back was recorded, what a dial the
+    /// stop ended carried was left as a node that ended there leaves it
+    /// (never called unsent again), and the schedule counts nothing against
+    /// it ([`Inner::apply`]).
+    pub(crate) stopped: bool,
 }
 
 impl PeerReport {
@@ -2688,7 +2713,7 @@ impl PeerReport {
                     | Outcome::Deposited { .. }
             )
         });
-        if progress || self.attempted.is_empty() {
+        if progress || self.attempted.is_empty() || self.stopped {
             return None;
         }
         self.attempted
@@ -2867,6 +2892,14 @@ pub(crate) trait Dialer: Send + Sync {
         self.dial_path_meta(data_dir, route, expected_pub_hex, &none, meta)
             .map(|(_, path)| path)
     }
+
+    /// Whether the service's stop has come (service_life.rs): every dial
+    /// then ends at once ([`crate::service_life::STOPPED`]), and an attempt
+    /// ends where the stop found it ([`PeerReport::stopped`]). Test dialers
+    /// need not override it.
+    fn stopping(&self) -> bool {
+        false
+    }
 }
 
 /// A dial's deadline when its caller names none: [`DIAL_DEADLINE`], and an
@@ -2882,9 +2915,9 @@ fn default_deadline(route: &OutboxRoute) -> Duration {
 }
 
 /// The real carriers. Runs on a blocking-pool thread, so it may block on the
-/// runtime.
+/// runtime; the service's stop ends its dial (service_life.rs).
 struct NetDialer {
-    handle: tokio::runtime::Handle,
+    rt: ServiceRuntime,
 }
 
 impl NetDialer {
@@ -2903,7 +2936,7 @@ impl NetDialer {
         // An onion dial has Tor's waits (design 2026-10-tor-fallback §3.5).
         let deadline = deadline.min(default_deadline(route));
         let direct = |replies| (replies, Some(DeliveryPath::Direct));
-        self.handle.block_on(async {
+        self.rt.block_on(async {
             let work = async {
                 match route.carrier {
                     OutboxCarrier::Lan => crate::lan_direct::dial_with_meta(
@@ -3072,6 +3105,10 @@ impl Dialer for NetDialer {
             meta,
         )
         .map(|(_, path)| path)
+    }
+
+    fn stopping(&self) -> bool {
+        self.rt.stopping()
     }
 }
 
@@ -3774,9 +3811,11 @@ fn find_failed(why: &str) -> bool {
 /// the custodian ([`find_failed`])? Then the beacon must forget it, as a
 /// delivery dial makes it (review A-5): else it is dialled first on every
 /// pass for up to ten minutes and holds back the query that would find the
-/// custodian's new address.
+/// custodian's new address. A dial the node's stop ended (service_life.rs)
+/// tells nothing about it.
 pub(crate) fn custody_find_failed(finds: &[String], planned: &OutboxRoute, err: &str) -> bool {
     planned.carrier == OutboxCarrier::Lan
+        && !crate::service_life::is_stopped(err)
         && raven_core::outbox::beacon_lan_dials(finds).contains(&planned.dial)
         && find_failed(dial_error_code(err))
 }
@@ -4036,23 +4075,28 @@ pub(crate) fn attempt_peer(
     owed_acks: &[([u8; 32], UnsentAck)],
 ) -> PeerReport {
     let mut report = attempt_peer_inner(ctx, peer, due, owed_acks);
-    report.lan_seen_lately = crate::delivery_paths::lan_linked_within_span(peer);
-    report.tor_seen_lately = crate::delivery_paths::tor_seen_lately(peer);
-    // Carry choice (P6.16): who held what this attempt finished.
-    carry_outcomes(peer, due, &report);
-    // Why LAN could not carry it (Phase 3 diagnosis), before the custody
-    // status replaces the reachability codes it reads.
-    if let Some(facts) = lan_reason(&report, due, raven_core::lan_user_off(), || {
-        beacon_asked_in_vain(peer)
-    }) {
-        let them = raven_core::reach_diag::TheirFacts {
-            heard_s: crate::delivery_paths::heard_age(peer).map(|a| a.as_secs()),
-            ..Default::default()
-        };
-        let why = raven_core::reach_diag::diagnose_lan(&facts, &them);
-        crate::delivery_paths::note_lan(peer, why);
+    // Ended by the node's stop (service_life.rs): what its dials did not
+    // finish says nothing about the contact, so it teaches and diagnoses
+    // nothing; its owed ACKs are kept count of below as usual.
+    if !report.stopped {
+        report.lan_seen_lately = crate::delivery_paths::lan_linked_within_span(peer);
+        report.tor_seen_lately = crate::delivery_paths::tor_seen_lately(peer);
+        // Carry choice (P6.16): who held what this attempt finished.
+        carry_outcomes(peer, due, &report);
+        // Why LAN could not carry it (Phase 3 diagnosis), before the custody
+        // status replaces the reachability codes it reads.
+        if let Some(facts) = lan_reason(&report, due, raven_core::lan_user_off(), || {
+            beacon_asked_in_vain(peer)
+        }) {
+            let them = raven_core::reach_diag::TheirFacts {
+                heard_s: crate::delivery_paths::heard_age(peer).map(|a| a.as_secs()),
+                ..Default::default()
+            };
+            let why = raven_core::reach_diag::diagnose_lan(&facts, &them);
+            crate::delivery_paths::note_lan(peer, why);
+        }
+        custody_status_codes(ctx, peer, due, &mut report);
     }
-    custody_status_codes(ctx, peer, due, &mut report);
     // Every owed ACK ends up in exactly one list; one this attempt could not
     // send (or decide) backs off.
     report.acks_done.sort_unstable();
@@ -4211,6 +4255,11 @@ fn attempt_peer_inner(
         attempted: due.iter().map(|e| e.object_digest).collect(),
         ..PeerReport::default()
     };
+    // The node's stop has come (service_life.rs): no attempt begins.
+    if ctx.dialer.stopping() {
+        report.stopped = true;
+        return report;
+    }
     let data_dir = ctx.data_dir.as_path();
     let wall = now_ms();
     let mono = Instant::now();
@@ -4981,6 +5030,9 @@ fn attempt_peer_inner(
     // (below, at the onion route).
     let mut out_of_range: Vec<OutboxRoute> = Vec::new();
     let mut redialled: Vec<OutboxRoute> = Vec::new();
+    // Candidates a dial the node's stop ended on the way carried
+    // (service_life.rs): they may have reached the contact.
+    let mut maybe_written: HashSet<usize> = HashSet::new();
     let mut queue: VecDeque<(OutboxRoute, OutboxRoute)> = order.iter().cloned().collect();
     while let Some((planned, dial)) = queue.pop_front() {
         let (planned, dial) = (&planned, &dial);
@@ -4991,6 +5043,12 @@ fn attempt_peer_inner(
             continue;
         }
         let is_onion = planned.carrier == OutboxCarrier::Onion;
+        // The node's stop has come (service_life.rs): no other dial is
+        // asked for. The race's onion dial, on its own thread, is waited
+        // for at its route as usual: what it did is recorded below.
+        if ctx.dialer.stopping() && !(is_onion && onion_branch.is_some()) {
+            continue;
+        }
         // The onion side won the race: no other path is dialled.
         if !is_onion
             && race
@@ -5121,6 +5179,23 @@ fn attempt_peer_inner(
         {
             continue;
         }
+        // The node's stop ended the dial on the way, or came before it
+        // (service_life.rs): neither evidence nor a failure of its route.
+        // What a dial it ended carried may have reached the contact (one
+        // that lost the race once the stop had come says the stop's word
+        // too, and what it would have carried is taken for maybe written:
+        // the safe side). The dials after it end at once (the race's onion
+        // dial too, which is then waited for at its route as usual).
+        if let Some(e) = result
+            .as_ref()
+            .err()
+            .filter(|e| crate::service_life::is_stopped(e))
+        {
+            if !crate::service_life::ran_nothing(e) {
+                maybe_written.extend(in_batch.iter().copied());
+            }
+            continue;
+        }
         // The route memory's evidence, by the planned route (its key). A dial
         // that carried messages and got no ACK back did not show the route
         // works (G3 tries it last next time): it never earns the lead. Nor
@@ -5232,6 +5307,11 @@ fn attempt_peer_inner(
     // (its route was not reached, a hold skipped it).
     drop(onion_branch);
     drop(race);
+    // The node's stop came during the dials (service_life.rs): what the
+    // finished ones brought back is recorded below as usual, but the
+    // attempt teaches nothing (its dials are not all there), and asks no
+    // session and no friend.
+    let stopped = ctx.dialer.stopping();
     // What this attempt saw teaches the route memory, without the send lock
     // (it has its own). Custodian, reset and query dials are not ours to
     // learn from. `wall` (the attempt start) bounds what a forget removes.
@@ -5244,7 +5324,9 @@ fn attempt_peer_inner(
     // order it applied the start of the next ranking (its hysteresis). Not
     // an order that contradicted a plan: that contact-network is pinned to
     // the static order.
-    if learning {
+    if stopped {
+        // Cut short: nothing taught.
+    } else if learning {
         let reached = dialled.iter().any(|(_, ok)| *ok);
         if let (true, Some((order, lnet))) = (reached, learned) {
             if !resolver.contradicted() {
@@ -5278,7 +5360,7 @@ fn attempt_peer_inner(
     }
     // Session reset: a dial the peer closed on a Message: ask, alone, whether
     // it still holds that session (one query per session, backed off).
-    let queries = if reset_live {
+    let queries = if reset_live && !stopped {
         query_refused_sessions(ctx, peer, &candidates)
     } else {
         Vec::new()
@@ -5287,7 +5369,7 @@ fn attempt_peer_inner(
     // friends (design §7.3 step 3), without the lock.
     let mut owed_held: Vec<([u8; 32], [u8; 32])> = Vec::new();
     let mut letter_moved: HashMap<[u8; 16], (Outcome, bool)> = HashMap::new();
-    if custody_live && !custody_set.is_empty() {
+    if custody_live && !custody_set.is_empty() && !ctx.dialer.stopping() {
         letter_moved = deposit_with_custodians(
             ctx,
             peer,
@@ -5300,8 +5382,13 @@ fn attempt_peer_inner(
             &acks_sent,
             wall,
             &mut owed_held,
+            // What a friend's dial the stop ended carried.
+            &mut maybe_written,
         );
     }
+    // Ended by the node's stop anywhere in its dials: it did not finish, and
+    // its schedule counts nothing against it ([`Inner::apply`]).
+    report.stopped = ctx.dialer.stopping();
     // Moved into a letter session: the new copies are scanned at once. A
     // waiting letter message whose letter was just placed says so.
     report.rescan |= !letter_moved.is_empty();
@@ -5433,8 +5520,10 @@ fn attempt_peer_inner(
                 .get(&c.message_id)
                 .is_some_and(|(_, held)| *held)
     };
+    // Not one a dial the node's stop ended may have carried either: it may
+    // have reached the contact.
     for &i in &was_unsent {
-        if !written(&candidates[i]) {
+        if !written(&candidates[i]) && !maybe_written.contains(&i) {
             let _ = raven_core::outbox::set_object_unsent(
                 data_dir,
                 &candidates[i].message_id,
@@ -5972,6 +6061,12 @@ fn custody_steps(
 /// dials follow it; an object already held by [`CARRY_CAP`] of the
 /// candidates gets no further copy, and the log lines end with its token
 /// (`carry=cold|ranked`).
+///
+/// The node's stop (service_life.rs): a dial it ended may have left what it
+/// carried with the friend, so those candidates go into `maybe_written`
+/// (never called unsent again), and so does a message moved into a letter
+/// session that no friend is known to hold, once the stop came by the end
+/// of the letter step. A candidate no cut dial carried is left out.
 #[allow(clippy::too_many_arguments)]
 fn deposit_with_custodians(
     ctx: &AttemptCtx,
@@ -5985,6 +6080,7 @@ fn deposit_with_custodians(
     acks_sent: &HashSet<[u8; 32]>,
     wall: u64,
     owed_held: &mut Vec<([u8; 32], [u8; 32])>,
+    maybe_written: &mut HashSet<usize>,
 ) -> HashMap<[u8; 16], (Outcome, bool)> {
     use raven_core::custody_client::{
         custodian_routes, custody_batch, deposit_chunks, CustodyItem, ItemAnswer, PlanStep,
@@ -6053,6 +6149,21 @@ fn deposit_with_custodians(
     } else {
         crate::letters::letter_branch(ctx, store, peer, &plain, &direct, owed, wall)
     };
+    // The node's stop came by the end of the letter step (service_life.rs):
+    // a letter dial it cut may have left a letter with a friend, and the
+    // step does not say which, so no message moved into one is called
+    // unsent again unless a friend is known to hold its letter.
+    if !letters.moved.is_empty() && ctx.dialer.stopping() {
+        for (i, c) in candidates.iter().enumerate() {
+            if letters
+                .moved
+                .get(&c.message_id)
+                .is_some_and(|(_, held)| !held)
+            {
+                maybe_written.insert(i);
+            }
+        }
+    }
     let mut objects: Vec<Obj> = Vec::new();
     for (i, c) in candidates.iter().enumerate() {
         if !custody_may(c) || letters.moved.contains_key(&c.message_id) {
@@ -6173,6 +6284,7 @@ fn deposit_with_custodians(
                 .collect();
             let forwards_only = chunk.iter().all(|(_, hop)| hop.is_some());
             let mut linked: Option<(OutboxCarrier, Option<DeliveryPath>)> = None;
+            let mut cut = false;
             let mut dial = |frames: &[Vec<u8>]| {
                 let mut last = Err("no custodian route".to_string());
                 for (planned, route) in &routes {
@@ -6185,6 +6297,14 @@ fn deposit_with_custodians(
                         });
                     match &last {
                         Ok(_) => break,
+                        // The node's stop ended the dial on the way, or came
+                        // before it (service_life.rs): what a dial it ended
+                        // carried may be with the friend now. The other
+                        // routes would run nothing.
+                        Err(e) if crate::service_life::is_stopped(e) => {
+                            cut |= !crate::service_life::ran_nothing(e);
+                            break;
+                        }
                         // A find that does not lead to the custodian is
                         // one no longer (§7, review A-5).
                         Err(e) if custody_find_failed(&finds, planned, e) => {
@@ -6200,6 +6320,23 @@ fn deposit_with_custodians(
             });
             if let Some((_, Some(path))) = linked {
                 crate::custody::note_path(&custodian, path);
+            }
+            // Not called unsent again: a message of this chunk may have
+            // reached the friend (or, by a FORWARD, the next hop). So may
+            // one the friend gave no answer for once the stop had come: the
+            // stop's shutdown may have closed the link between her answers,
+            // which ends a dial as a link that closes ends it, with what
+            // came.
+            if cut {
+                maybe_written.extend(chunk.iter().filter_map(|&(j, _)| objects[j].cand));
+            } else if let (Ok(answers), true) = (&answered, ctx.dialer.stopping()) {
+                maybe_written.extend(
+                    answers
+                        .iter()
+                        .zip(chunk)
+                        .filter(|(answer, _)| answer.is_none())
+                        .filter_map(|(_, &(j, _))| objects[j].cand),
+                );
             }
             match answered {
                 Ok(answers) => {
@@ -6935,8 +7072,9 @@ fn beacon_find_failed(peer: &[u8; 32], dial: &str) {
     let _ = (peer, dial);
 }
 
-/// The service's outbox worker (supervised in `main`).
-pub async fn run_worker(data_dir: PathBuf) -> Result<(), String> {
+/// The service's outbox worker (supervised in `main`). Its attempts run on
+/// the blocking pool, in the service's `life`.
+pub(crate) async fn run_worker(data_dir: PathBuf, life: Arc<Life>) -> Result<(), String> {
     let identity = Arc::new(
         netutil::retry_until_ok("outbox", || {
             let dd = data_dir.clone();
@@ -6954,7 +7092,7 @@ pub async fn run_worker(data_dir: PathBuf) -> Result<(), String> {
         data_dir,
         identity,
         dialer: Arc::new(NetDialer {
-            handle: tokio::runtime::Handle::current(),
+            rt: ServiceRuntime::current(&life),
         }),
         // `raven lan off` (Phase 3) holds LAN routes at once, for the app
         // channel too (it shares this context).
@@ -7242,6 +7380,11 @@ pub(crate) mod test_rig {
     /// Bob takes and commits the frames; his ACK comes back with its
     /// signature broken, so Alice refuses it (`AckRejected::Refused`).
     pub(crate) const BAD_ACK: u8 = 11;
+    /// Bob takes and commits the frames, then the node's stop ends the dial
+    /// before his ACK comes back (service_life.rs); from then on every dial
+    /// ends at once and runs nothing, as the real dialer's do
+    /// (`STOPPED_FIRST`, neither counted nor logged).
+    pub(crate) const STOP: u8 = 12;
 
     /// B's side of a dial, in process: the frames go to B's real dispatcher.
     pub(crate) struct FakeNet {
@@ -7281,9 +7424,18 @@ pub(crate) mod test_rig {
         /// Set by a test: the times the learning hook reports (the reply
         /// time only on a dial that brought an ACK); none by default.
         pub(crate) timing: Mutex<Option<raven_core::learning::observe::DialTiming>>,
+        /// The node's stop came ([`STOP`]).
+        pub(crate) stopped: AtomicBool,
+        /// Dials asked for after the stop: refused, as the real dialer
+        /// refuses them, and counted here only.
+        pub(crate) refused: AtomicUsize,
     }
 
     impl Dialer for FakeNet {
+        fn stopping(&self) -> bool {
+            self.stopped.load(Ordering::SeqCst)
+        }
+
         fn dial_path(
             &self,
             data_dir: &Path,
@@ -7338,6 +7490,11 @@ pub(crate) mod test_rig {
             expected: &str,
             frames: &[Vec<u8>],
         ) -> Result<Vec<Vec<u8>>, String> {
+            // As the real dialer's: once the stop came, nothing runs.
+            if self.stopped.load(Ordering::SeqCst) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(crate::service_life::STOPPED_FIRST.into());
+            }
             self.dials.fetch_add(1, Ordering::SeqCst);
             self.log.lock().unwrap().push((route.clone(), frames.len()));
             let rsr1 = frames
@@ -7410,7 +7567,7 @@ pub(crate) mod test_rig {
             }
             for f in frames {
                 match dispatch_frame(&self.b_dir, &self.bob, &self.a_bundle, &self.alice_pub, f) {
-                    Ok(_) if mode == ACK_LOST => {}
+                    Ok(_) if mode == ACK_LOST || mode == STOP => {}
                     Ok(more) => replies.extend(more),
                     Err(_) if strict && replies.len() == 1 => {
                         return Err("LAN_DIAL_PEER_CLOSED: the peer closed the connection \
@@ -7420,6 +7577,10 @@ pub(crate) mod test_rig {
                     Err(_) if strict => break,
                     Err(_) => {}
                 }
+            }
+            if mode == STOP {
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err(crate::service_life::STOPPED.into());
             }
             if mode == BAD_ACK {
                 for reply in replies.iter_mut().skip(1) {
@@ -7610,6 +7771,8 @@ pub(crate) mod test_rig {
                 paths: Mutex::new(HashMap::new()),
                 metas: Mutex::new(Vec::new()),
                 timing: Mutex::new(None),
+                stopped: AtomicBool::new(false),
+                refused: AtomicUsize::new(0),
             }
         }
     }
@@ -7839,6 +8002,11 @@ mod tests {
 
         fn dials(&self) -> usize {
             self.net.dials.load(Ordering::SeqCst)
+        }
+
+        /// Dials asked for after the node's stop ([`FakeNet::refused`]).
+        fn refused(&self) -> usize {
+            self.net.refused.load(Ordering::SeqCst)
         }
 
         /// The route memory off (`no_net`): every test's dial order is the
@@ -12687,6 +12855,169 @@ mod tests {
         assert_eq!(rig.bob_inbox(), ["rotate"]);
     }
 
+    /// The node's stop ends an attempt's dial after Bob took the message and
+    /// before his ACK came back (service_life.rs): the attempt ends there,
+    /// as a node that ends in the middle of its dial leaves it. Its other
+    /// route is not dialled, the message that had never left this computer
+    /// is not called unsent again (it left), the schedule takes nothing from
+    /// the attempt, and no attempt begins after the stop. A dial that failed
+    /// by itself is recorded as before.
+    #[test]
+    fn an_attempt_the_stop_ends_is_left_as_the_node_left_it() {
+        if !lab_backends() {
+            return;
+        }
+        // Bob's LAN route and his Internet one, both on this computer.
+        let here = |port: u16| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)).to_string()
+        };
+        let (l, i) = (lan(&here(9)), inet(&here(10)));
+        let attempt = |seed: u8, mode: u8| {
+            let rig = Rig::new(seed);
+            // Verified: Internet routes are for verified contacts only.
+            contacts(rig.a.path(), &rig.bob_pub, &l.dial, &i.dial, true);
+            let mid = rig.stage("cut", DAY);
+            rig.record(&mid, CarrierChoice::Auto, &[]);
+            // Nothing of it went on the wire yet.
+            raven_core::outbox::set_object_unsent(rig.a.path(), &mid, true, now_ms()).unwrap();
+            rig.set(DOWN);
+            rig.set_route(l.clone(), mode);
+            let ctx = rig.ctx_with(on, on);
+            let t0 = Instant::now();
+            let mut inner = schedule(&rig, t0);
+            let mut work = inner.take_due(t0 + RETRY_MAX * 2);
+            assert_eq!(work.len(), 1, "one peer");
+            let work = work.remove(0);
+            let report = attempt_peer(&ctx, &work.peer, &work.entries, &work.acks);
+            let stopped = report.stopped;
+            let before = inner.entries.values().next().unwrap().clone();
+            inner.apply(&work.peer, report, Instant::now(), now_ms());
+            let after = inner.entries.values().next().unwrap().clone();
+            let unsent = object_route_records(rig.a.path(), now_ms()).unwrap()[&mid].unsent;
+            (
+                rig,
+                ctx,
+                inner,
+                work.entries,
+                (before, after),
+                stopped,
+                unsent,
+            )
+        };
+
+        let (rig, ctx, inner, entries, (before, after), stopped, unsent) = attempt(0xc5, STOP);
+        assert!(stopped);
+        assert_eq!(
+            rig.dialled(),
+            std::slice::from_ref(&l),
+            "a route after the stop"
+        );
+        assert_eq!(rig.refused(), 0, "a dial asked for after the stop");
+        assert_eq!(rig.bob_inbox(), ["cut"]);
+        assert!(!unsent, "called unsent though it left");
+        assert!(inner.in_flight.contains(&rig.bob_pub), "taken up meanwhile");
+        assert_eq!(
+            (after.attempts, after.failures, after.next_due),
+            (before.attempts, before.failures, before.next_due),
+            "the schedule took something from it"
+        );
+        let again = attempt_peer(&ctx, &rig.bob_pub, &entries, &[]);
+        assert!(again.stopped);
+        assert_eq!(
+            (rig.dials(), rig.refused()),
+            (1, 0),
+            "an attempt began after the stop"
+        );
+        assert!(again.outcomes.is_empty(), "an attempt began after the stop");
+
+        let (rig, _, inner, _, (_, after), stopped, unsent) = attempt(0xc7, DOWN);
+        assert!(!stopped);
+        assert_eq!(rig.dialled(), [l, i]);
+        assert!(unsent, "dials failed: it never left");
+        assert!(!inner.in_flight.contains(&rig.bob_pub));
+        assert_eq!(after.failures, 1);
+    }
+
+    /// Two messages that never left this computer, each on its own route
+    /// (a carrier choice each: LAN, then Internet), and the node's stop ends
+    /// one of the attempt's two dials (service_life.rs). Stopped in the
+    /// second: what the first brought back is recorded as usual (Bob's ACK
+    /// delivers its message), and the message the stop cut off may have
+    /// reached Bob, so it is not called unsent again. Stopped in the first:
+    /// the second dial runs nothing, and its message, which never left, is
+    /// unsent as before.
+    #[test]
+    fn a_stopped_attempt_keeps_what_its_finished_dials_did() {
+        if !lab_backends() {
+            return;
+        }
+        let here = |port: u16| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)).to_string()
+        };
+        let (l, i) = (lan(&here(9)), inet(&here(10)));
+        let attempt = |seed: u8, lan_mode: u8, inet_mode: u8| {
+            let rig = Rig::new(seed);
+            contacts(rig.a.path(), &rig.bob_pub, &l.dial, &i.dial, true);
+            // Queued, so that a second can follow the first.
+            let by_lan = rig.stage_queued("by lan", DAY);
+            rig.record(&by_lan, CarrierChoice::Lan, &[]);
+            let by_inet = rig.stage_queued("by internet", DAY);
+            rig.record(&by_inet, CarrierChoice::Internet, &[]);
+            for mid in [&by_lan, &by_inet] {
+                raven_core::outbox::set_object_unsent(rig.a.path(), mid, true, now_ms()).unwrap();
+            }
+            rig.set(DOWN);
+            rig.set_route(l.clone(), lan_mode);
+            rig.set_route(i.clone(), inet_mode);
+            let ctx = rig.ctx_with(on, on);
+            let t0 = Instant::now();
+            let mut inner = schedule(&rig, t0);
+            let work = inner.take_due(t0 + RETRY_MAX * 2).remove(0);
+            assert_eq!(work.entries.len(), 2, "both messages due");
+            let report = attempt_peer(&ctx, &work.peer, &work.entries, &work.acks);
+            let outcome = |mid: &[u8; 16]| {
+                let entry = work.entries.iter().find(|e| e.message_id == *mid).unwrap();
+                report.outcomes.get(&entry.object_digest).cloned()
+            };
+            let records = object_route_records(rig.a.path(), now_ms()).unwrap();
+            let unsent = |mid: &[u8; 16]| records.get(mid).map(|r| r.unsent);
+            let mut inbox = rig.bob_inbox();
+            inbox.sort();
+            assert_eq!(rig.refused(), 0, "a dial asked for after the stop");
+            (
+                report.stopped,
+                (outcome(&by_lan), unsent(&by_lan)),
+                unsent(&by_inet),
+                rig.dialled(),
+                inbox,
+            )
+        };
+
+        // Stopped in the second dial.
+        let (stopped, (by_lan, by_lan_unsent), by_inet_unsent, dialled, inbox) =
+            attempt(0xc9, UP, STOP);
+        assert!(stopped);
+        assert_eq!(dialled, [l.clone(), i.clone()]);
+        assert_eq!(inbox, ["by internet", "by lan"]);
+        assert_eq!(
+            by_lan,
+            Some(Outcome::Delivered {
+                carrier: Some(OutboxCarrier::Lan)
+            }),
+            "the finished dial's ACK was not recorded"
+        );
+        assert_eq!(by_lan_unsent, None, "a delivered message keeps its record");
+        assert_eq!(by_inet_unsent, Some(false), "called unsent though it left");
+
+        // Stopped in the first dial.
+        let (stopped, (_, by_lan_unsent), by_inet_unsent, dialled, inbox) = attempt(0xcb, STOP, UP);
+        assert!(stopped);
+        assert_eq!(dialled, [l], "a dial after the stop");
+        assert_eq!(inbox, ["by lan"]);
+        assert_eq!(by_lan_unsent, Some(false), "called unsent though it left");
+        assert_eq!(by_inet_unsent, Some(true), "it never left: not unsent");
+    }
+
     /// P6.13, Karn: the dial that resends an object which went silent on
     /// a route before tells the carrier so (`karn_exclude`), and its ACK
     /// gives learning a connect sample but no reply-time sample (it may
@@ -13772,6 +14103,221 @@ mod tests {
         // A deposit is never a delivery.
         assert_eq!(rig.history(&mid).as_deref(), Some("queued"));
         raven_core::custody_gate::set_custody_gates_for_this_thread(None);
+    }
+
+    /// [`ThreeNet`] whose dial to the custodian the node's stop ends once she
+    /// took what it carried (service_life.rs): before her answers come back
+    /// (`answers: None`), or once that many came back and the stop's
+    /// shutdown closed the link (`Some(n)`: the dial ends as a link that
+    /// closes ends, with what came). From then on every dial runs nothing,
+    /// as the real dialer's do.
+    struct StopAtCustodian {
+        net: ThreeNet,
+        carol_hex: String,
+        answers: Option<usize>,
+        stopped: AtomicBool,
+    }
+
+    impl Dialer for StopAtCustodian {
+        fn stopping(&self) -> bool {
+            self.stopped.load(Ordering::SeqCst)
+        }
+
+        fn dial(
+            &self,
+            data_dir: &Path,
+            route: &OutboxRoute,
+            expected: &str,
+            frames: &[Vec<u8>],
+        ) -> Result<Vec<Vec<u8>>, String> {
+            if self.stopping() {
+                return Err(crate::service_life::STOPPED_FIRST.into());
+            }
+            let got = self.net.dial(data_dir, route, expected, frames);
+            if expected != self.carol_hex {
+                return got;
+            }
+            let mut got = got.expect("Carol did not take the deposit");
+            self.stopped.store(true, Ordering::SeqCst);
+            match self.answers {
+                // Her offer comes first.
+                Some(n) => {
+                    got.truncate(1 + n);
+                    Ok(got)
+                }
+                None => Err(crate::service_life::STOPPED.into()),
+            }
+        }
+    }
+
+    /// Alice's messages to Bob, who is down, each queued `ago` ms ago and
+    /// not yet sent, and Carol, Bob's custodian, whose dial the stop ends
+    /// as `answers` says ([`StopAtCustodian`]). Whether the attempt ended
+    /// stopped, how many objects Carol holds, and per message whether Alice
+    /// knows Carol holds it and whether it is unsent.
+    fn deposit_the_stop_ends(
+        seed: u8,
+        carol_seed: u8,
+        ago: &[u64],
+        answers: Option<usize>,
+    ) -> (bool, i64, Vec<(bool, bool)>) {
+        // Custody routes and the custodian's links read `raven lan off`.
+        let _lan = crate::lan_direct::lan_switch_untouched();
+        raven_core::custody_gate::set_custody_gates_for_this_thread(Some(
+            raven_core::custody_gate::CustodyGates {
+                live: true,
+                wan: false,
+            },
+        ));
+        let rig = Rig::new(seed);
+        let carol = Identity::from_seed(&[carol_seed; 32]);
+        let c_dir = tempfile::tempdir().unwrap();
+        ensure_local_device_certificate(c_dir.path(), &carol, PRIMARY_DEVICE_ID).unwrap();
+        raven_core::ensure_local_prekey(c_dir.path(), &carol).unwrap();
+        let hexk = |k: &[u8; 32]| hex::encode(k);
+        let (alice_pub, carol_pub) = (rig.alice.public_key_bytes(), carol.public_key_bytes());
+        // Alice: Bob (pinned, custodian Carol) and Carol (pinned).
+        std::fs::write(
+            rig.a.path().join("contacts.json"),
+            format!(
+                r#"[{{"petname":"Bob","pub_hex":"{}","pinned":true,"lan_dial":"127.0.0.1:9","custodians":["{}"]}},
+                   {{"petname":"Carol","pub_hex":"{}","pinned":true,"lan_dial":"192.168.1.50:7420"}}]"#,
+                hexk(&rig.bob_pub),
+                hexk(&carol_pub),
+                hexk(&carol_pub)
+            ),
+        )
+        .unwrap();
+        // Carol: both pinned, custody on.
+        std::fs::write(
+            c_dir.path().join("contacts.json"),
+            format!(
+                r#"[{{"petname":"Alice","pub_hex":"{}","pinned":true}},{{"petname":"Bob","pub_hex":"{}","pinned":true}}]"#,
+                hexk(&alice_pub),
+                hexk(&rig.bob_pub)
+            ),
+        )
+        .unwrap();
+        raven_core::save_policy(
+            c_dir.path(),
+            &raven_core::NodePolicy {
+                custody: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mids: Vec<[u8; 16]> = ago
+            .iter()
+            .enumerate()
+            .map(|(i, ago)| {
+                let mid = rig.stage_with(&format!("message {i}"), now_ms() - ago, DAY, true);
+                rig.record(&mid, CarrierChoice::Auto, &[lan("127.0.0.1:9")]);
+                raven_core::outbox::set_object_custody(rig.a.path(), &mid, now_ms()).unwrap();
+                raven_core::outbox::set_object_unsent(rig.a.path(), &mid, true, now_ms()).unwrap();
+                mid
+            })
+            .collect();
+        let bob = Identity::from_seed(&[seed.wrapping_add(1); 32]);
+        let net = Arc::new(StopAtCustodian {
+            net: ThreeNet {
+                alice_bundle: local_bundle(rig.a.path(), &rig.alice).unwrap(),
+                alice_pub,
+                nodes: vec![
+                    (hexk(&rig.bob_pub), rig.b.path().to_path_buf(), bob),
+                    (hexk(&carol_pub), c_dir.path().to_path_buf(), carol),
+                ],
+                bob_hex: hexk(&rig.bob_pub),
+                bob_down: AtomicBool::new(true),
+            },
+            carol_hex: hexk(&carol_pub),
+            answers,
+            stopped: AtomicBool::new(false),
+        });
+        let ctx = AttemptCtx {
+            data_dir: rig.a.path().to_path_buf(),
+            identity: Arc::clone(&rig.alice),
+            dialer: net.clone(),
+            lan_live: on,
+            internet_live: off,
+            p2p_live: off,
+            nearby_live: off,
+            nearby_available: no_nearby,
+            onion_live: || false,
+            onion_available: || false,
+            onion_head_start: crate::onion::head_start,
+            net_tag: no_net,
+            on_link: unknown_link,
+            connected: never_connected,
+            lan_beacon_routes: no_finds,
+            lan_want: no_want,
+            lan_beacon_failed: no_find_failed,
+            reset_backoff: Mutex::default(),
+            kept_receipts: Mutex::default(),
+        };
+        let report = rig.attempt_with(&ctx);
+        let held = raven_core::friend_custody::CustodyStore::open_existing(c_dir.path())
+            .unwrap()
+            .unwrap()
+            .usage()
+            .unwrap();
+        let records = object_route_records(rig.a.path(), now_ms()).unwrap();
+        let each = mids
+            .iter()
+            .map(|mid| {
+                (
+                    !records[mid].custodians_held.is_empty(),
+                    records[mid].unsent,
+                )
+            })
+            .collect();
+        raven_core::custody_gate::set_custody_gates_for_this_thread(None);
+        (report.stopped, held.0, each)
+    }
+
+    /// The node's stop ends the dial that left a message with a friend
+    /// (service_life.rs): that message may be with her now, so it is not
+    /// called unsent again. One the dial did not carry (too new for custody)
+    /// is unsent as before.
+    #[test]
+    fn a_deposit_the_stop_cuts_keeps_only_what_it_carried_in_flight() {
+        if !lab_backends() {
+            return;
+        }
+        // One queued two minutes ago (the direct path had its chance), one
+        // just now (custody waits for it).
+        let (stopped, at_carol, each) = deposit_the_stop_ends(0xf1, 0xf9, &[120_000, 0], None);
+        assert!(stopped, "the stop did not come");
+        assert_eq!(at_carol, 1, "Carol holds the old one alone");
+        let [(old_known, old_unsent), (_, new_unsent)] = each[..] else {
+            panic!("two messages: {each:?}");
+        };
+        assert!(!old_known, "no answer came back");
+        assert!(!old_unsent, "called unsent though Carol may hold it");
+        assert!(new_unsent, "no dial carried it: unsent as before");
+    }
+
+    /// The stop's shutdown closes the link to the friend after her first
+    /// answer (service_life.rs): what she answered for is hers as usual, and
+    /// the message she gave no answer for may be with her too, so it is not
+    /// called unsent again.
+    #[test]
+    fn a_deposit_the_stop_closes_before_every_answer_keeps_the_rest_in_flight() {
+        if !lab_backends() {
+            return;
+        }
+        let (stopped, at_carol, each) =
+            deposit_the_stop_ends(0x13, 0x1b, &[120_000, 120_000], Some(1));
+        assert!(stopped, "the stop did not come");
+        assert_eq!(at_carol, 2, "Carol took both");
+        assert_eq!(
+            each.iter().filter(|(known, _)| *known).count(),
+            1,
+            "one answer came back: {each:?}"
+        );
+        assert!(
+            each.iter().all(|(_, unsent)| !unsent),
+            "called unsent though Carol holds it: {each:?}"
+        );
     }
 
     /// [`ThreeNet`] that logs the custodian's routes and refuses its saved
@@ -16655,7 +17201,7 @@ mod tests {
             .build()
             .unwrap();
         let dialer = NetDialer {
-            handle: rt.handle().clone(),
+            rt: rt.block_on(async { ServiceRuntime::current(&Life::new()) }),
         };
         let started = std::time::Instant::now();
         let err = dialer

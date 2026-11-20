@@ -77,6 +77,7 @@ mod relay;
 mod relay_probe;
 mod renewal;
 mod security;
+mod service_life;
 mod update_exchange;
 
 #[cfg(any(unix, windows))]
@@ -135,6 +136,12 @@ const DEFAULT_CONNECTION_LIMITS: ConnectionLimits = ConnectionLimits {
 /// Longest `--timeout-secs` honoured (also keeps `Instant + Duration` from
 /// overflowing on absurd values).
 const MAX_RUN_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// How long a stopping service waits for its work on the blocking pool to
+/// leave the runtime ([`service_life::Life::drain`]). A dial in progress
+/// ends at the stop itself: this only bounds the wait.
+#[cfg(any(unix, windows))]
+const BLOCKING_DRAIN: Duration = Duration::from_secs(1);
 
 /// Limits for a connection *we* dialed (`run --peer`): it has to survive for as
 /// long as the user asked to wait, not the 10 s idle bound that protects the
@@ -5897,6 +5904,11 @@ pub(crate) async fn run_service(
     if host.is_process() {
         spawn_service_log_bound();
     }
+    // This life's work on the blocking pool (the custody passes, the
+    // outbox's attempts, the attachment and update passes) has its dials
+    // ended by the service's end, however it ends (service_life.rs).
+    let life = service_life::Life::new();
+    let _life_ends = service_life::StopOnDrop(Arc::clone(&life));
     let full = !host.mail_check_only();
     // Lock v2 (P6.40, gated): the profile the lock serves; a Raven
     // passphrase this process cannot read by itself starts it
@@ -6154,16 +6166,18 @@ pub(crate) async fn run_service(
     // Retries staged messages (and ACKs we owe) in the background until
     // the first verified ACK or expiry (transports design §2.4).
     let data_outbox = data_dir.clone();
+    let life_outbox = Arc::clone(&life);
     let mut outbox_task = tokio::spawn(supervise_unlocked("outbox", None, move || {
-        outbox::run_worker(data_outbox.clone())
+        outbox::run_worker(data_outbox.clone(), Arc::clone(&life_outbox))
     }));
     // One line per received message and per hand-over as a keeper
     // (E2 r9): the hooks raven-core calls.
     arrivals::install();
     // Collects mail left for us with friends (friend custody, gated).
     let data_custody = data_dir.clone();
+    let life_custody = Arc::clone(&life);
     let custody_task = tokio::spawn(supervise_unlocked("custody_fetch", None, move || {
-        custody::run_fetcher(data_custody.clone())
+        custody::run_fetcher(data_custody.clone(), Arc::clone(&life_custody))
     }));
     // Renews a contact's session on a live link when less than 12 h
     // remain (session renewal, Phase 3, gated; renewal.rs). Like
@@ -6239,20 +6253,22 @@ pub(crate) async fn run_service(
     // update_exchange.rs). It installs and runs nothing; like the
     // announcer, the service never ends because of it.
     let data_updates = data_dir.clone();
+    let life_updates = Arc::clone(&life);
     let updates_task = spawn_if(
         full,
         supervise_unlocked("update_exchange", None, move || {
-            update_exchange::run(data_updates.clone())
+            update_exchange::run(data_updates.clone(), Arc::clone(&life_updates))
         }),
     );
     // Carries the chunks of attachments between verified friends (RAX1,
     // gated; attachments.rs). Idle while the gate is shut; like the
     // announcer, the service never ends because of it.
     let data_attachments = data_dir.clone();
+    let life_attachments = Arc::clone(&life);
     let attachments_task = spawn_if(
         full,
         supervise_unlocked("attachments", None, move || {
-            attachments::run(data_attachments.clone())
+            attachments::run(data_attachments.clone(), Arc::clone(&life_attachments))
         }),
     );
     // Mock BLE stays on ble_listen. Do not fanout the production LAN port.
@@ -6284,6 +6300,13 @@ pub(crate) async fn run_service(
         host.stop_requested(),
     )
     .await;
+    // The work on the blocking pool begins no dial from now on, and a
+    // dial of it that fails meanwhile failed because of the stop (a link
+    // the shutdown below closed, say); one that succeeds meanwhile keeps
+    // what it got. Tokio cannot cancel that work: the tasks aborted below
+    // only let go of it, and its dials still in progress are cut further
+    // down, while the runtime still runs (service_life.rs).
+    life.stop();
     // A clean libp2p shutdown first: its connections are closed (QUIC
     // sends its close frame), so a relay frees our reservation at
     // once and a restart is not refused while it still holds it. The
@@ -6314,6 +6337,21 @@ pub(crate) async fn run_service(
     friend_task.abort();
     reach_task.abort();
     meeting_task.abort();
+    // As a rule none of that work's dials is still on the runtime when
+    // this returns (an embedded node's runtime shuts down next): those
+    // still in progress end now, and the wait for them gives up after
+    // BLOCKING_DRAIN and says so. What a dial noted for the security
+    // ledger is queued before the ledger's writer ends below; a note the
+    // work makes after its dial ended (it goes on, off the runtime) may
+    // come later and is then dropped, as before.
+    life.cut();
+    let drain = Arc::clone(&life);
+    let left = tokio::task::spawn_blocking(move || drain.drain(BLOCKING_DRAIN))
+        .await
+        .unwrap_or(0);
+    if left > 0 {
+        eprintln!("raven-node: {left} dial(s) of the blocking pool still running at the stop");
+    }
     // What the security ledger writer holds goes in (gated; at most
     // 2 s).
     let _ = tokio::task::spawn_blocking(|| security::shutdown(Duration::from_secs(2))).await;

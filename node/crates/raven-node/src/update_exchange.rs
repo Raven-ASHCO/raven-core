@@ -87,6 +87,8 @@ use raven_core::update_state::{
 use raven_core::{OutboxCarrier, CAP_LINK_RUP1};
 use tokio::sync::Notify;
 
+use crate::service_life::{Life, ServiceRuntime};
+
 /// A friend's HAVE counts this long for fetch decisions.
 const HAVE_FRESH: Duration = Duration::from_secs(24 * 3_600);
 /// The same claims of a friend are fetched again at most this often.
@@ -379,6 +381,18 @@ impl Shared {
         self.catch_ups.insert(*peer, today);
     }
 
+    /// A catch-up dial to `peer` the node's stop ended (service_life.rs):
+    /// not one of the day's.
+    fn give_back_catch_up(&mut self, peer: &[u8; 32], now: Instant) {
+        if let Some(today) = self
+            .catch_ups
+            .get_mut(peer)
+            .filter(|c| now.saturating_duration_since(c.since) < DAY)
+        {
+            today.dials = today.dials.saturating_sub(1);
+        }
+    }
+
     /// `peer` brought a rotation today (`now`).
     fn note_rotation(&mut self, peer: &[u8; 32], now: Instant) {
         let mut today = self.catch_ups(peer, now);
@@ -480,6 +494,17 @@ impl Plan {
         }
         out
     }
+}
+
+/// How asking a friend for its notices ended ([`Node::fetch_notices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// As far as it went: the friends after it are asked next.
+    Done,
+    /// The update state cannot be read: the pass ends.
+    Unreadable,
+    /// The node's stop came (service_life.rs): the pass ends.
+    Stopped,
 }
 
 /// What one pass did (counts; the tests read them).
@@ -886,9 +911,21 @@ impl<'a> Node<'a> {
             self.prune(wall);
         }
         let due = std::mem::take(&mut lock(self.shared).due);
-        for peer in due {
-            if !self.fetch_notices(&peer, now, dial, &mut report) {
-                return report;
+        for (at, peer) in due.iter().enumerate() {
+            match self.fetch_notices(peer, now, dial, &mut report) {
+                Asked::Done => {}
+                Asked::Unreadable => return report,
+                // The node's stop came (service_life.rs): that friend and
+                // the ones after it are the next node's to ask, at once.
+                Asked::Stopped => {
+                    let mut s = lock(self.shared);
+                    for peer in &due[at..] {
+                        if !s.due.contains(peer) {
+                            s.due.push(*peer);
+                        }
+                    }
+                    return report;
+                }
             }
         }
         if !bundles {
@@ -910,7 +947,9 @@ impl<'a> Node<'a> {
                 report.completed += 1;
                 continue;
             }
-            self.download(&row, now, dial, &mut report);
+            if self.download(&row, now, dial, &mut report) {
+                return report;
+            }
             if report.dials >= MAX_DOWNLOAD_DIALS_PER_PASS {
                 report.busy = true;
                 break;
@@ -921,19 +960,19 @@ impl<'a> Node<'a> {
 
     /// Ask `peer` for its notices (one dial, or a few to catch up with key
     /// rotations it took and this node missed: Phase 6 review
-    /// updates-protocol-3). `false`: the update state cannot be read.
+    /// updates-protocol-3).
     fn fetch_notices(
         &self,
         peer: &[u8; 32],
         now: Instant,
         dial: &mut DialFn<'_>,
         report: &mut PassReport,
-    ) -> bool {
+    ) -> Asked {
         let mut catch_up = false;
         for _ in 0..MAX_NOTICE_ROUNDS {
             // Read again each round: what the last one took counts.
             let Some(state) = self.state() else {
-                return false;
+                return Asked::Unreadable;
             };
             let plan = if catch_up {
                 self.catch_up_plan(peer, &state, now)
@@ -950,6 +989,18 @@ impl<'a> Node<'a> {
             let took = match dial(peer, &plan.frames(), false) {
                 Ok((replies, carrier)) => {
                     self.take_notices(peer, carrier, &plan, &replies, catch_up, now)
+                }
+                // The node's stop ended the dial, or came before it
+                // (service_life.rs): no failure of the friend's. It is
+                // asked again as if this round had not been: no catch-up of
+                // the day spent, its HAVE not taken as asked.
+                Err(e) if crate::service_life::is_stopped(&e) => {
+                    let mut s = lock(self.shared);
+                    if catch_up {
+                        s.give_back_catch_up(peer, now);
+                    }
+                    s.fetched.remove(peer);
+                    return Asked::Stopped;
                 }
                 Err(_) => {
                     lock(self.shared).park(peer, now + DIAL_RETRY);
@@ -993,7 +1044,7 @@ impl<'a> Node<'a> {
                 break;
             }
         }
-        true
+        Asked::Done
     }
 
     /// `peer`'s notices under a key set this node never trusted, with no
@@ -1174,8 +1225,16 @@ impl<'a> Node<'a> {
     }
 
     /// Fetch an approved release: its manifest, then its chunks, from every
-    /// friend that offered it, round and round while they give.
-    fn download(&self, row: &Row, now: Instant, dial: &mut DialFn<'_>, report: &mut PassReport) {
+    /// friend that offered it, round and round while they give. Whether
+    /// the node's stop ended it (service_life.rs): no other download
+    /// begins then.
+    fn download(
+        &self,
+        row: &Row,
+        now: Instant,
+        dial: &mut DialFn<'_>,
+        report: &mut PassReport,
+    ) -> bool {
         let digest = row.digest;
         loop {
             let friends: Vec<[u8; 32]> = {
@@ -1191,12 +1250,12 @@ impl<'a> Node<'a> {
                 .filter(|f| pinned(self.data_dir, f))
                 .collect();
             if friends.is_empty() {
-                return;
+                return false;
             }
             let mut progress = false;
             for friend in friends {
                 let Some(plan) = self.download_plan(&digest) else {
-                    return;
+                    return false;
                 };
                 report.dials += 1;
                 report.busy = true;
@@ -1205,6 +1264,9 @@ impl<'a> Node<'a> {
                         self.take_download(&friend, carrier, row, &plan, &replies, now, report),
                         Took::Progress
                     ),
+                    // The node's stop ended the dial (service_life.rs): no
+                    // failure of the friend's; the next node goes on.
+                    Err(e) if crate::service_life::is_stopped(&e) => return true,
                     Err(_) => false,
                 };
                 if gave {
@@ -1215,14 +1277,14 @@ impl<'a> Node<'a> {
                 }
                 if self.finished(&digest) {
                     report.busy = false;
-                    return;
+                    return false;
                 }
                 if report.dials >= MAX_DOWNLOAD_DIALS_PER_PASS {
-                    return;
+                    return false;
                 }
             }
             if !progress {
-                return;
+                return false;
             }
         }
     }
@@ -2428,15 +2490,24 @@ pub(crate) const NOT_SPOKEN: &str = "UPDATE_EXCHANGE_NOT_OFFERED: this contact's
 /// One follow-up dial to `peer` from the blocking pool: its routes as the
 /// outbox worker plans them (`crate::hints::announce_routes`), tried in
 /// order, Bluetooth skipped for a release, each with the follow-up reply
-/// budget and [`DIAL_DEADLINE`].
+/// budget and [`DIAL_DEADLINE`]. The service's stop ends it
+/// (service_life.rs).
 fn dial_peer(
-    handle: &tokio::runtime::Handle,
+    rt: &ServiceRuntime,
     data_dir: &Path,
     peer: &[u8; 32],
     frames: &[Vec<u8>],
     bundle: bool,
 ) -> Result<(Vec<Vec<u8>>, OutboxCarrier), String> {
-    let ctx = crate::outbox::attempt_ctx().ok_or("no outbox worker: no route plan")?;
+    // The node's stop came first: nothing is asked. Its outbox worker,
+    // which the stop ends, is no answer of the friend's either.
+    let ctx = crate::outbox::attempt_ctx().filter(|_| !rt.stopping());
+    let Some(ctx) = ctx else {
+        if rt.stopping() {
+            return Err(crate::service_life::STOPPED_FIRST.into());
+        }
+        return Err("no outbox worker: no route plan".into());
+    };
     let routes = crate::hints::announce_routes(&ctx, peer, raven_core::clock::now_ms());
     let pub_hex = hex::encode(peer);
     let mut last = Err("no route to this contact".to_string());
@@ -2472,7 +2543,7 @@ fn dial_peer(
                 }
             }
         };
-        let got = handle.block_on(crate::netutil::INTERNAL_REPLY_BUDGET.scope(
+        let got = rt.block_on(crate::netutil::INTERNAL_REPLY_BUDGET.scope(
             DIAL_REPLY_BUDGET,
             async {
                 tokio::time::timeout(DIAL_DEADLINE, work)
@@ -2482,6 +2553,8 @@ fn dial_peer(
         ));
         match got {
             Ok(replies) => return Ok((replies, route.carrier)),
+            // The stop: no other route, and its own word comes back.
+            Err(e) if crate::service_life::is_stopped(&e) => return Err(e),
             Err(e) => last = Err(e),
         }
     }
@@ -2492,16 +2565,20 @@ fn dial_peer(
 /// exchange is not [`active`]; otherwise a pass ([`Node::pass`]) after every
 /// kick (a HAVE with work, an approval) and every minute, every 2 s while a
 /// download goes on.
-pub(crate) async fn run(data_dir: PathBuf) -> Result<(), String> {
+pub(crate) async fn run(data_dir: PathBuf, life: Arc<Life>) -> Result<(), String> {
     loop {
+        // A stopping node starts no pass: this task is aborted next.
+        if life.stopping() {
+            std::future::pending::<()>().await;
+        }
         let wait = if active() {
             let dd = data_dir.clone();
-            let handle = tokio::runtime::Handle::current();
+            let rt = ServiceRuntime::current(&life);
             let report = blocking(move || {
                 let build = build();
                 let node = Node::new(&dd, &build, shared());
                 let mut dial = |peer: &[u8; 32], frames: &[Vec<u8>], bundle: bool| {
-                    dial_peer(&handle, &dd, peer, frames, bundle)
+                    dial_peer(&rt, &dd, peer, frames, bundle)
                 };
                 node.pass(Instant::now(), &mut dial)
             })

@@ -646,8 +646,14 @@ pub fn run_renewal_step(env: &RenewEnv, io: &mut dyn ResetIo) -> Result<RenewSte
         // The peer's send lock was busy (an `ash send` to this contact holds
         // it past the wait) before a PairInit was created: a quick retry
         // (the caller's), and the round goes back so the cooldown does not
-        // hold it (review C-4). A busy lock here too leaves it counted.
-        (Err(e), Some(prior)) if !created && crate::outbox::send_lock_busy(&e) => {
+        // hold it (review C-4). A busy lock here too leaves it counted. So
+        // too when the node stopped on the way (raven-node's service life):
+        // the contact gave no answer, and the next node's step is no new
+        // round.
+        (Err(e), Some(prior))
+            if !created
+                && (crate::outbox::send_lock_busy(&e) || crate::outbox::node_stopping(&e)) =>
+        {
             let _ = io.locked(&mut |store| {
                 store
                     .give_back_repair_attempt(&peer, now, &prior)
@@ -691,6 +697,8 @@ fn probe_and_renew(
         };
         let replies = match io.dial(&route, &[]) {
             Ok(replies) => replies,
+            // The node is stopping: no other route, and no failure.
+            Err(e) if crate::outbox::node_stopping(&e) => return Err(e),
             Err(e) => {
                 last = e;
                 continue;
@@ -746,7 +754,11 @@ fn probe_and_renew(
             }),
             // Our own lock, not the contact: no failure, no backoff; the
             // caller tries again shortly (a kept PairInit is resent then).
-            Err(e) if crate::outbox::send_lock_busy(&e) => Err(e),
+            // The node stopping on the way is not the contact either: the
+            // next node's step resends what was kept.
+            Err(e) if crate::outbox::send_lock_busy(&e) || crate::outbox::node_stopping(&e) => {
+                Err(e)
+            }
             Err(e) if e.starts_with(crate::lan_dispatch::PEER_PREKEY_RESET) => {
                 fail(env, io)?;
                 Ok(RenewStep::Held(crate::lan_dispatch::PEER_PREKEY_RESET))
@@ -979,6 +991,8 @@ fn exchange(
                     return Ok(response);
                 }
             }
+            // The node is stopping: no resend.
+            Err(e) if crate::outbox::node_stopping(&e) => return Err(e),
             Err(e) => last = e,
         }
     }

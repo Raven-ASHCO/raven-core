@@ -38,13 +38,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use raven_core::attachment::exchange::{self, Exchange, Memory};
 use raven_core::attachment::{link as rax1, peers};
 use raven_core::{attachment_gate, security_gate, OutboxCarrier, CAP_LINK_ATT1};
 use tokio::sync::Notify;
+
+use crate::service_life::{Life, ServiceRuntime};
 
 /// The task looks again this soon while something waits: for its time,
 /// for a friend, or for its offer's delivery, which another program on
@@ -468,14 +470,22 @@ pub(crate) fn check_frames(frames: &[Vec<u8>], link: &AttLink) -> Result<(), Str
 /// One dial to `peer` from the blocking pool: its routes as the outbox
 /// worker plans a send's (`crate::hints::send_routes`: Tor too, last),
 /// tried in order, never Bluetooth, each with the internal reply budget
-/// and [`DIAL_DEADLINE`].
+/// and [`DIAL_DEADLINE`]. The service's stop ends it (service_life.rs).
 fn dial_peer(
-    handle: &tokio::runtime::Handle,
+    rt: &ServiceRuntime,
     data_dir: &Path,
     peer: &[u8; 32],
     frames: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, String> {
-    let ctx = crate::outbox::attempt_ctx().ok_or(NO_WORKER)?;
+    // The node's stop came first: nothing is asked. Its outbox worker,
+    // which the stop ends, is no answer of the friend's either.
+    let ctx = crate::outbox::attempt_ctx().filter(|_| !rt.stopping());
+    let Some(ctx) = ctx else {
+        if rt.stopping() {
+            return Err(crate::service_life::STOPPED_FIRST.into());
+        }
+        return Err(NO_WORKER.into());
+    };
     // The routes a send to this friend takes, Tor last: two phones often
     // reach each other over Tor alone.
     let routes = crate::hints::send_routes(&ctx, peer, raven_core::clock::now_ms());
@@ -511,7 +521,7 @@ fn dial_peer(
                 OutboxCarrier::Nearby => Err("attachments do not travel over Bluetooth".into()),
             }
         };
-        let got = handle.block_on(crate::netutil::INTERNAL_REPLY_BUDGET.scope(
+        let got = rt.block_on(crate::netutil::INTERNAL_REPLY_BUDGET.scope(
             DIAL_REPLY_BUDGET,
             async {
                 tokio::time::timeout(DIAL_DEADLINE, work)
@@ -521,6 +531,8 @@ fn dial_peer(
         ));
         match got {
             Ok(replies) => return Ok(replies),
+            // The stop: no other route, and its own word comes back.
+            Err(e) if crate::service_life::is_stopped(&e) => return Err(e),
             Err(e) => last = Err(e),
         }
     }
@@ -653,6 +665,16 @@ pub(crate) fn pass(data_dir: &Path, dial: &DialFn<'_>) -> PassReport {
         })
     };
     for (plan, (got, took)) in planned.plans.iter().zip(results) {
+        // The node's stop ended the dial (service_life.rs): the exchange
+        // takes nothing from it (no backoff, no wait for the friend's other
+        // attachments); the next node's pass plans it again.
+        if got
+            .as_ref()
+            .err()
+            .is_some_and(|e| crate::service_life::is_stopped(e))
+        {
+            continue;
+        }
         report.dials += 1;
         // One line a dial: the contact's tag, counts and a code, never an
         // address or a handle.
@@ -673,8 +695,9 @@ pub(crate) fn pass(data_dir: &Path, dial: &DialFn<'_>) -> PassReport {
 
 /// The attachments task (`raven-node service`, supervised): idle while
 /// attachments are off; otherwise a pass after every kick and at the
-/// intervals above.
-pub(crate) async fn run(data_dir: PathBuf) -> Result<(), String> {
+/// intervals above. Its passes run on the blocking pool, in the service's
+/// `life`.
+pub(crate) async fn run(data_dir: PathBuf, life: Arc<Life>) -> Result<(), String> {
     // An offer delivered by this process: its chunks go at once.
     raven_core::attachment::flow::set_delivered_hook(kick);
     if live() {
@@ -685,6 +708,10 @@ pub(crate) async fn run(data_dir: PathBuf) -> Result<(), String> {
     let mut adopted = false;
     let mut next_sweep = tokio::time::Instant::now();
     loop {
+        // A stopping node starts no pass: this task is aborted next.
+        if life.stopping() {
+            std::future::pending::<()>().await;
+        }
         let wait = if live() {
             if tokio::time::Instant::now() >= next_sweep {
                 // An attachment goes with its message: what the history no
@@ -716,10 +743,9 @@ pub(crate) async fn run(data_dir: PathBuf) -> Result<(), String> {
                 }
             }
             let dd = data_dir.clone();
-            let handle = tokio::runtime::Handle::current();
+            let rt = ServiceRuntime::current(&life);
             let report = blocking(move || {
-                let dial =
-                    |peer: &[u8; 32], frames: &[Vec<u8>]| dial_peer(&handle, &dd, peer, frames);
+                let dial = |peer: &[u8; 32], frames: &[Vec<u8>]| dial_peer(&rt, &dd, peer, frames);
                 pass(&dd, &dial)
             })
             .await
@@ -746,6 +772,26 @@ pub(crate) async fn run(data_dir: PathBuf) -> Result<(), String> {
 mod tests {
     use super::*;
     use raven_core::attachment::{jpeg, picture, store};
+
+    /// Once the node's stop came, a dial asks nothing, and it says the stop
+    /// came first: not that the outbox worker (which the stop ends) has no
+    /// route plan, which the exchange takes for a friend not reached (a
+    /// backoff, and its other attachments wait as long).
+    #[test]
+    fn a_dial_after_the_stop_says_the_stop_came_first() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let life = Life::new();
+        let srt = rt.block_on(async { ServiceRuntime::current(&life) });
+        life.stop();
+        let dir = tempfile::tempdir().unwrap();
+        let got = dial_peer(&srt, dir.path(), &[7; 32], &[]);
+        assert_eq!(got.unwrap_err(), crate::service_life::STOPPED_FIRST);
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
 
     /// The task's look takes what is kept for a contact whose verification
     /// was taken back off the disk: here my offer's row with its key. A

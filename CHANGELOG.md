@@ -115,6 +115,12 @@ independent review.
   only Tor reaches could wait a minute, or up to 30 minutes after the last check there.
 - On the iPhone, the short mail check when the app opens no longer cuts the node's own fetch: mail
   that needs a new Tor connection arrives when that fetch ends, not a minute or more later.
+- When Raven pauses or stops while a mail check still waits for a mail friend that does not answer
+  (the iPhone app pausing it, for one), the stop now ends that wait and the engine stops cleanly.
+  Before, the wait went on after the stop and failed inside the engine (a panic the engine caught;
+  a build that ends the program on a panic would have closed the app). The stop is not taken for
+  the friend's failure: the next start asks again at once, and a send, photo, update notice or
+  session renewal that the stop cut short is tried again without an extra wait.
 - The iPhone's background refresh asks every mail friend, also one that had nothing just before the
   app went to the background.
 - A message to a friend whose Tor connection died without notice gets a new connection after 6

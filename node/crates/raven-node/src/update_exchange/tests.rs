@@ -8,6 +8,25 @@
 
 use super::*;
 
+/// Once the node's stop came, a follow-up dial asks nothing, and it says the
+/// stop came first: not that the outbox worker (which the stop ends) has no
+/// route plan, which would park the friend.
+#[test]
+fn a_dial_after_the_stop_says_the_stop_came_first() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let life = Life::new();
+    let srt = rt.block_on(async { ServiceRuntime::current(&life) });
+    life.stop();
+    let dir = tempfile::tempdir().unwrap();
+    let got = dial_peer(&srt, dir.path(), &[7; 32], &[], false);
+    assert_eq!(got.unwrap_err(), crate::service_life::STOPPED_FIRST);
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 /// What the exchange does with its gate shut (both builds): no bit 10, no
 /// HAVE, nothing taken from a link, no status.
 #[test]
@@ -412,6 +431,11 @@ mod with_the_gate {
         forger: Option<[u8; 32]>,
         /// (friend, frames of its replies that arrive before the drop).
         cut: Option<([u8; 32], usize)>,
+        /// The friend whose dial the node's stop ends (service_life.rs).
+        stop_at: Option<[u8; 32]>,
+        /// The stop came: every dial after it is refused, as the real
+        /// dialer refuses it.
+        stopped: bool,
         dials: Vec<[u8; 32]>,
         chunks_served: AtomicUsize,
     }
@@ -425,6 +449,8 @@ mod with_the_gate {
                 down: Vec::new(),
                 forger: None,
                 cut: None,
+                stop_at: None,
+                stopped: false,
                 dials: Vec::new(),
                 chunks_served: AtomicUsize::new(0),
             }
@@ -436,7 +462,14 @@ mod with_the_gate {
             frames: &[Vec<u8>],
             _bundle: bool,
         ) -> Result<(Vec<Vec<u8>>, OutboxCarrier), String> {
+            if self.stopped {
+                return Err(crate::service_life::STOPPED_FIRST.into());
+            }
             self.dials.push(*peer);
+            if self.stop_at == Some(*peer) {
+                self.stopped = true;
+                return Err(crate::service_life::STOPPED.into());
+            }
             if self.down.contains(peer) {
                 return Err("no route".into());
             }
@@ -602,6 +635,89 @@ mod with_the_gate {
         let mut net = Net::new(&b, &[&a], now);
         assert_eq!(pass(&b, &mut net).notices, 1);
         assert_eq!(b.state().log().unwrap().entries().len(), 3);
+    }
+
+    /// The node's stop ends the notice dial to the first friend with work
+    /// (service_life.rs): neither that friend nor the one after it is
+    /// parked or taken as asked, both are due again, and the next node's
+    /// pass takes the notice at once (not ten minutes later, when a HAVE
+    /// with the same claims would be asked again).
+    #[test]
+    fn a_notice_dial_the_stop_ends_is_asked_again_at_once() {
+        let _gates = Gates::open(false);
+        let (a, b, c) = (Peer::new(0xA3), Peer::new(0xB3), Peer::new(0xC3));
+        a.befriend(&[(&b, true)]);
+        c.befriend(&[(&b, true)]);
+        b.befriend(&[(&a, true), (&c, true)]);
+        let mut project = Project::new();
+        let notice = project.advisory(1, 1, true);
+        a.import_advisory(&notice, &project.snapshot());
+        c.import_advisory(&notice, &project.snapshot());
+        let now = Instant::now();
+        assert_eq!(link(&b, &a, now), (true, false));
+        assert_eq!(link(&b, &c, now), (true, false));
+        let due = b.shared.lock().unwrap().due.clone();
+        assert_eq!(due.len(), 2, "both friends have work");
+
+        let mut net = Net::new(&b, &[&a, &c], now);
+        net.stop_at = Some(due[0]);
+        let report = pass(&b, &mut net);
+        assert_eq!((report.dials, report.notices), (1, 0));
+        assert_eq!(net.dials, [due[0]], "a dial after the stop");
+        assert!(b.state().advisory().is_none());
+        {
+            let s = b.shared.lock().unwrap();
+            assert_eq!(s.due, due, "not both due again, in their order");
+            assert!(s.fetched.is_empty(), "taken as asked");
+            assert!(
+                due.iter().all(|f| !s.parked(f, now)),
+                "the stop parked a friend"
+            );
+        }
+
+        let mut net = Net::new(&b, &[&a, &c], now);
+        let report = pass(&b, &mut net);
+        assert_eq!(report.notices, 1, "the next pass did not take it");
+        assert_eq!(b.state().advisory().map(|n| n.serial), Some(1));
+    }
+
+    /// The node's stop ends a download's dial (service_life.rs): the pass
+    /// ends with it, no other download asks for a dial, and the friend is
+    /// not parked.
+    #[test]
+    fn a_download_the_stop_ends_ends_the_pass() {
+        let _gates = Gates::open(true);
+        let (a, b) = (Peer::new(0xAB), Peer::new(0xBB));
+        a.befriend(&[(&b, true)]);
+        b.befriend(&[(&a, true)]);
+        let now = Instant::now();
+        // Two releases A offers (approved at once here): the first dial for
+        // either asks for its manifest.
+        let offer = |build_serial: u64, digest: u8| Have {
+            offers: vec![Offer {
+                build_serial,
+                target: THIS_TARGET.into(),
+                manifest_digest: [digest; 32],
+                payload_len: 7,
+            }],
+            ..Have::nothing()
+        };
+        b.node().take_have(&a.key, offer(5, 0x51), now);
+        b.node().take_have(&a.key, offer(6, 0x61), now);
+        assert_eq!(b.rows().rows.iter().filter(|r| r.wanted()).count(), 2);
+        lock(&b.shared).due.clear();
+        let (mut dials, mut refused) = (0, 0);
+        let report = b.node().pass(now, &mut |_, _, _| {
+            if dials > 0 {
+                refused += 1;
+                return Err(crate::service_life::STOPPED_FIRST.into());
+            }
+            dials += 1;
+            Err(crate::service_life::STOPPED.into())
+        });
+        assert_eq!((dials, refused), (1, 0), "a download began after the stop");
+        assert_eq!((report.dials, report.chunks), (1, 0));
+        assert!(!lock(&b.shared).parked(&a.key, now), "the stop parked A");
     }
 
     /// The lab dry run of the suite retirement procedure (step P6.50,

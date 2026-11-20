@@ -43,8 +43,9 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// How long [`start`] waits for the node's IPC (the identity and the
 /// at-rest key load first; a keychain answer is quick on iOS).
 const READY_WAIT: Duration = Duration::from_secs(30);
-/// How long a stop waits for the service's goodbyes (p2p, friend relay,
-/// learning, the security ledger: about 3 s at most) and its runtime.
+/// How long a stop waits for the service's goodbyes (p2p, the friend relay
+/// and learning together, then the blocking pool's dials and the security
+/// ledger: 5 s at most) and its runtime ([`RUNTIME_GRACE`] more at most).
 const STOP_WAIT: Duration = Duration::from_secs(8);
 /// The runtime's grace for tasks still running once the service ended.
 const RUNTIME_GRACE: Duration = Duration::from_secs(2);

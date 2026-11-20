@@ -340,6 +340,29 @@ fn own_process(name: &str) -> bool {
     mine
 }
 
+/// Every panic in this process from now on, as "thread: message" (a
+/// scenario in a process of its own counts its own). The default hook
+/// still prints each.
+fn count_panics() -> Arc<Mutex<Vec<String>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        kept.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{}: {what}", thread.name().unwrap_or("unnamed")));
+        default(info);
+    }));
+    seen
+}
+
 /// This process as an embedded engine with no raven-node program to find.
 fn embedded_env() {
     common::lab_env();
@@ -856,7 +879,10 @@ fn send_held_by_pause_and_lock() {
 /// the iPhone app checks when it opens): it waits out its budget, and
 /// meanwhile a send goes at once and the node can pause at once. Neither
 /// waits for the check (it held the engine's node gate and the node's
-/// turn for all of its 20 s).
+/// turn for all of its 20 s). The pause stops the node in the middle of the
+/// check's dial to C, and no task of the node panics on the way (that dial
+/// outlived the node's runtime and its timeout panicked: "A Tokio 1.x
+/// context was found, but it is being shutdown").
 #[test]
 fn a_mail_check_holds_up_no_send_and_no_pause() {
     in_own_process("mail_check_beside_a_send_and_a_pause");
@@ -868,6 +894,7 @@ fn mail_check_beside_a_send_and_a_pause() {
     if !own_process("mail_check_beside_a_send_and_a_pause") {
         return;
     }
+    let panics = count_panics();
     embedded_env();
     std::env::set_var("RAVEN_LAB_TEST_A", "1");
     std::env::set_var("RAVEN_LAB_TOR", "0");
@@ -928,6 +955,16 @@ fn mail_check_beside_a_send_and_a_pause() {
     );
     drop(silent);
     a.ok("node.resume", json!({}));
+    // Its last stop too.
+    drop(_stops);
+    let panics = panics
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        panics.is_empty(),
+        "a task of A's node panicked while the node stopped: {panics:?}"
+    );
 }
 
 /// A TCP link to `to` that comes up `delay` after each connection (as a

@@ -395,6 +395,16 @@ pub fn send_lock_busy(err: &str) -> bool {
     err.contains("database is locked") || err.contains("database is busy")
 }
 
+/// The code of raven-node's dials once its service stops: the stop ended the
+/// dial on the way, or came before it began.
+pub const NODE_STOPPING: &str = "NODE_STOPPING";
+
+/// True when a dial's error is [`NODE_STOPPING`]: no answer of the contact's
+/// and no failure of its, only the end of this node's run.
+pub fn node_stopping(err: &str) -> bool {
+    err.contains(NODE_STOPPING)
+}
+
 // ── ACK acceptance and history ───────────────────────────────────────────────
 
 /// Start of the error [`finish_outbound_delivered`] returns when the ACK that

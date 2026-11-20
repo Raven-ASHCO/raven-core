@@ -962,6 +962,48 @@ fn every_custodian_full_keeps_the_letter_and_retries() {
     assert_eq!(w.history(&mid).as_deref(), Some("queued"));
 }
 
+/// The node's stop ends the dials that offer a letter, or comes before
+/// them (service_life.rs): that is no round the letter missed, so its next
+/// offer waits for no backoff.
+#[test]
+fn a_letter_offer_the_stop_ends_is_no_round() {
+    if !lab_backends() {
+        return;
+    }
+    let _on = LettersOn::new();
+    let w = World::new(0x2c, true, true);
+    w.letters_known();
+    w.fill(w.carol_pub);
+    w.fill(w.dave_pub);
+    w.stage("offered when the stop came");
+    assert_eq!(only(&w.attempt()), Outcome::Resealed);
+    let row = w.book(false).letters[0].clone();
+    assert!(row.held_by.is_empty() && row.tries > 0, "{row:?}");
+    let capable = vec![(w.carol_pub, None), (w.dave_pub, None)];
+    for stop in [
+        crate::service_life::STOPPED,
+        crate::service_life::STOPPED_FIRST,
+    ] {
+        let mut stopped = |_: &[u8; 32],
+                           _: Option<u8>,
+                           _: &[Vec<u8>]|
+         -> Result<Vec<Vec<u8>>, String> { Err(stop.into()) };
+        place(
+            w.a.path(),
+            &w.bob_pub,
+            &capable,
+            row.next_try_ms,
+            &mut stopped,
+        );
+        let after = w.book(false).letters[0].clone();
+        assert_eq!(
+            (after.tries, after.next_try_ms),
+            (row.tries, row.next_try_ms),
+            "the stop ended a round ({stop})"
+        );
+    }
+}
+
 /// A letter Carol refused for space is offered again at once after Alice's
 /// fetcher released a letter there (room was made meanwhile), not an hour
 /// later.
