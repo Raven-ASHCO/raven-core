@@ -106,12 +106,15 @@ independent review.
   waits and goes when it runs again). A profile in the app group's folder has its socket there,
   and `RAVEN_KEYCHAIN_ACCESS_GROUP` puts its keys in the keychain group both programs share
   (`docs/IOS.md`, section 8.2). Nothing changes without these settings. In the client engine,
-  `node.pause` pauses only the app's own work (its watcher, its sends) while the tunnel's node
-  runs on, `node.resume` ends that pause, `network.path` sets the app's own network kind (typing
-  warm-ups stay off on mobile data unless turned on), and the command line's own starts inside
-  it never start a program or touch the socket file. With the keychain group set, a key the
-  program keeps outside the group is never made a second time inside it. No error names the app
-  group's folder.
+  `node.pause` pauses only the app's own work (its watcher, its sends, its pictures pass) while
+  the tunnel's node runs on, within a budget of 6 s by default (`budget_ms`): a send that has
+  written nothing yet waits for the resume, the rest gets the budget to end. `node.resume` ends
+  that pause and lets the waiting messages go in the order they were written, `network.path`
+  sets the app's own network kind (typing warm-ups stay off on mobile data unless turned on), and
+  the command line's own starts inside it never start a program or touch the socket file. With
+  the keychain group set, a key that is only ever added and that the program keeps outside the
+  group is never made a second time inside it. The errors about the socket file, about a profile
+  folder that cannot be made and about a node of another profile in the process name no folder.
 - Lab builds of the engine with Tor in process have one more C function, `raven_watch_probe`: Tor
   alone with a throwaway onion service, for the iPhone app's lab tunnel to measure how much memory
   Tor takes there and whether it lives through an iPhone's sleeps (`docs/IOS.md`, section 8.1). It

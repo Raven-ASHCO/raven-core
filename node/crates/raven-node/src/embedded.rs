@@ -279,11 +279,11 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
         reap(&mut c);
         if let Some(r) = &c.running {
             if !same_profile(&r.data_dir, &dir) {
-                return Err(format!(
-                    "an embedded raven-node already runs for another profile ({}) in this \
-                     process",
-                    r.data_dir.display()
-                ));
+                // No folder named: on iOS it is the app group's container.
+                return Err(
+                    "an embedded raven-node already runs for another profile in this process"
+                        .into(),
+                );
             }
             // The full node does all a small one does; a small node gives
             // way to any other kind.

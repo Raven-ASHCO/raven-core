@@ -316,6 +316,10 @@ impl Inner {
     }
 
     fn pictures_pass_if_due(&self) {
+        // Keep watch's pause (the app in the background): none starts.
+        if self.client_paused() {
+            return;
+        }
         {
             let mut watch = lock(&self.pictures);
             let soon = watch.changed.is_some_and(|at| at.elapsed() < SOON_FOR)
@@ -330,29 +334,36 @@ impl Inner {
             watch.last_pass = Some(Instant::now());
         }
         let me = self.me.clone();
+        self.workers.starting();
         let spawned = std::thread::Builder::new()
             .name("raven-client-pictures".into())
             .spawn(move || {
                 let Some(inner) = me.upgrade() else {
                     return;
                 };
+                let turn = inner.workers.enter();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     inner.pictures_pass();
                 }));
                 let mut watch = lock(&inner.pictures);
                 watch.passing = false;
                 watch.views = None;
+                drop(watch);
+                drop(turn);
             });
         if spawned.is_err() {
+            self.workers.not_started();
             lock(&self.pictures).passing = false;
         }
     }
 
     /// The look, and each offer it made sent as a message of its own. A
     /// send that makes no message (the node is paused or locked, the friend
-    /// is gone from the list) leaves the friend due at the next look.
+    /// is gone from the list, Keep watch's pause came) leaves the friend
+    /// due at the next look. An offer whose send is under way when Keep
+    /// watch's pause comes waits in the CLI's send for the resume.
     fn pictures_pass(&self) {
-        if self.open().is_err() {
+        if self.client_paused() || self.open().is_err() {
             return;
         }
         let (Ok(identity), Ok(dir)) = (self.identity(), self.data_dir().map(Path::to_path_buf))
@@ -370,7 +381,9 @@ impl Inner {
             let unsent = || {
                 let _ = picture::offer_unsent(&dir, &to_send.peer, to_send.seq);
             };
-            if node.is_err() {
+            // Keep watch's pause waits for this pass: the rest are due
+            // again at the next look (a store write each, of milliseconds).
+            if node.is_err() || self.client_paused() {
                 unsent();
                 continue;
             }

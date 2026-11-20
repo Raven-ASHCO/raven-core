@@ -147,6 +147,9 @@ pub(crate) struct Inner {
     /// `node.pause` waits on it for a beat to end, so that no beat is left
     /// halfway through the profile's files when iOS suspends the app.
     pub(crate) beat: Mutex<()>,
+    /// The sends' and the pictures pass's threads (node.rs `Workers`): what
+    /// Keep watch's `node.pause` waits for.
+    pub(crate) workers: crate::node::Workers,
     /// Well-formed words that did not match, per friend, this session.
     pub(crate) mismatches: Mutex<HashMap<String, u32>>,
     /// Read markers `messages.mark_read` set that could not be saved (a
@@ -198,6 +201,7 @@ impl Inner {
             send_queues: Mutex::new(SendQueues::default()),
             watcher: Mutex::new(WatcherState::default()),
             beat: Mutex::new(()),
+            workers: crate::node::Workers::default(),
             mismatches: Mutex::new(HashMap::new()),
             marks_unsaved: Mutex::new(ReadMarks::new()),
             groups: Mutex::new(crate::groups::GroupWatch::default()),
@@ -452,8 +456,13 @@ impl Inner {
                 // read: it may be there.
                 Err(why) => return Err(identity_error(&why)),
                 Ok(None) => {
+                    // No folder named: on iOS it is the app group's
+                    // container (the app knows which folder it gave).
                     bridge::create_private_data_dir(&dir).map_err(|e| {
-                        ApiError::of(code::PROFILE_UNREADABLE, format!("{}: {e}", dir.display()))
+                        ApiError::of(
+                            code::PROFILE_UNREADABLE,
+                            format!("the profile's folder could not be made: {e}"),
+                        )
                     })?;
                     // As `raven init` and the terminal app's first run: a
                     // profile created now also picks its own LAN port while

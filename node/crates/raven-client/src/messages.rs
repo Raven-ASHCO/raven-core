@@ -1615,10 +1615,12 @@ impl Inner {
             queues.alone_runs.insert(peer.to_owned());
         }
         let (me, friend, job) = (self.me.clone(), peer.to_owned(), id.clone());
+        self.workers.starting();
         let started = std::thread::Builder::new()
             .name("raven-client-send".into())
             .spawn(move || send_job(me, friend, job, alone));
         if let Err(e) = started {
+            self.workers.not_started();
             // As it was: the send waits at the head of the queue.
             if let Some(queue) = queues.by_peer.get_mut(peer) {
                 queue.push_front(id);
@@ -1726,6 +1728,11 @@ impl Inner {
         };
         send_note(peer, &format!("{id} held back ({why}), {waiting} held"));
         self.keep_until_sent(id);
+        // What held it back may have ended before it was among the held
+        // ones (a resume's release found none): it goes now.
+        if !self.sends_held_back() {
+            self.release_held_sends();
+        }
     }
 
     /// The node runs and the profile is open again (`node.resume`,
@@ -1749,7 +1756,9 @@ impl Inner {
             return false;
         }
         let mut queues = lock(&self.send_queues);
-        if queues.held.is_empty() {
+        // Keep watch's pause sets its mark with the queues locked: one that
+        // came after the look above holds them still.
+        if queues.held.is_empty() || self.client_paused() {
             return false;
         }
         let held = std::mem::take(&mut queues.held);
@@ -2076,6 +2085,15 @@ impl Inner {
         body: &str,
         attachment: Option<&raven_core::attachment::link::Handle>,
     ) -> (Outcome, String) {
+        // Keep watch's pause (the app in the background): held back before
+        // anything of the profile is read (its files may be locked by
+        // nothing of this app now).
+        if self.client_paused() {
+            return (
+                Outcome::HeldBack,
+                crate::node::CLIENT_PAUSED_TEXT.to_owned(),
+            );
+        }
         // The profile as an operation opens it: refused while an erase or a
         // key change is unfinished (profile.rs).
         if let Err(e) = self.open() {
@@ -2738,6 +2756,8 @@ fn send_job(me: std::sync::Weak<Inner>, peer: String, id: String, alone: bool) {
     let Some(inner) = me.upgrade() else {
         return;
     };
+    // At work until the send ended and the friend's next one is started.
+    let _turn = inner.workers.enter();
     {
         let (me, friend, job) = (me.clone(), peer.clone(), id.clone());
         let _on_its_way = bridge::note_on_its_way(Box::new(move |over_tor| {

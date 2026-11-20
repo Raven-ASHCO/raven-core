@@ -391,6 +391,12 @@ fn start_refusal(text: &str) -> Option<Words> {
             "Raven is waiting for Keep watch.",
             "Keep watch starts Raven again in a moment. If it does not, turn Keep watch off and on again.",
         )),
+        // Keep watch's pause: the app is in the background (node.resume
+        // ends it), and the tunnel's node runs on.
+        crate::node::CLIENT_PAUSED_TEXT => Some((
+            "Raven is in the background.",
+            "Open Raven to send again. Keep watch goes on meanwhile.",
+        )),
         _ => None,
     }
 }
@@ -655,6 +661,18 @@ mod tests {
                 "local raven-node service is not running and could not be started: {paused}"
             );
             assert!(held_back(&in_send), "{in_send}");
+        }
+        // Keep watch: the tunnel's node does not run now, or the app is in
+        // the background; both as the CLI's start or the engine say them.
+        for waits in [crate::node::ELSEWHERE_TEXT, crate::node::CLIENT_PAUSED_TEXT] {
+            assert!(held_back(waits), "{waits}");
+            let in_send = format!(
+                "local raven-node service is not running and could not be started: {waits}"
+            );
+            assert!(held_back(&in_send), "{in_send}");
+            let words = explain_node_start(waits);
+            let plain = |w: &str| !w.contains(['-', '\u{2013}', '\u{2014}', '\'', '\u{2019}']);
+            assert!(plain(&words.headline) && plain(&words.next), "{words:?}");
         }
         for ended in [
             bridge::LOCKED_TEXT,

@@ -534,15 +534,21 @@ process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In
 answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") when none runs; `node.stop`
 leaves it running with `stop: "managed"`, or answers `stop: "not_running"` with Keep watch's
 `note` when none runs; a send while it does not run is held back as above and goes when it runs
-again. `node.pause` (the app goes to the background) leaves the tunnel's node running and pauses
-only the app's engine: its watcher ends, a send meanwhile is held back until `node.resume`, and
-the sends under way get up to 10 s to end; it answers `was_running`, `nearby: "stopped"` and a
-`note` when a send was still under way. `node.resume` ends that pause and looks for the tunnel's
-node as `node.start` does. `network.path` sets the app engine's own network kind (typing
-warm-ups read it). `mail.check` answers `NOT_AVAILABLE_YET`. `RAVEN_KEYCHAIN_ACCESS_GROUP` (both
-engines: the app group's identifier) puts the profile's keychain items in the access group the
-two programs share; an item the program keeps outside that group is never added again inside
-it (the add is refused as a duplicate).
+again. `node.pause {nearby?, budget_ms?}` (the app goes to the background) leaves the tunnel's
+node running and pauses only the app's engine, within `budget_ms` (default 6000, at most 20000;
+read by this engine only): no watcher runs and no pictures pass starts, a message to a friend
+meanwhile is held back until `node.resume`, a send under way that has written nothing yet waits
+inside the CLI's send, `node.start` is refused (`NODE_NOT_RUNNING`, "Raven is in the background.
+..."), and the sends and the pictures pass already writing get the rest of the budget to end. A
+group message is handed to the tunnel's node as always. It answers `was_running` (as the tunnel's
+node answered first), `nearby: "stopped"` and a `note` when work was still under way at the end of
+the budget. `node.resume` ends that pause, lets the waiting and held sends go in the order they
+were written, and looks for the tunnel's node as `node.start` does. `network.path` sets the app
+engine's own network kind (typing warm-ups read it). `mail.check` answers `NOT_AVAILABLE_YET`.
+`RAVEN_KEYCHAIN_ACCESS_GROUP` (both engines: the app group's identifier) puts the profile's
+keychain items in the access group the two programs share; a key that is only ever added (the
+identity's seed, the chat history's key) and that the program keeps outside that group is never
+added again inside it (the add is refused as a duplicate).
 
 ### Warm-ups (Tor, lab)
 

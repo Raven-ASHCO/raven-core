@@ -28,10 +28,18 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_secs(1);
 /// The watcher stops when nobody polled for this long.
 pub(crate) const WATCH_IDLE_STOP: Duration = Duration::from_secs(30);
-/// Keep watch's `node.pause` waits at most this long for this engine's
-/// running sends to end (the app calls it once its own wait for them is
-/// over, inside the time iOS gives it).
-const CLIENT_PAUSE_WAIT: Duration = Duration::from_secs(10);
+/// Keep watch's `node.pause` takes at most this long in all by default
+/// (`budget_ms`): the watcher's beat under way and this engine's own work
+/// (its sends, the pictures pass) get that long to end. The app calls it
+/// once its own wait for its sends is over and the hand off is made, with
+/// at least 10 s of the time iOS gives it left (the iPhone app's
+/// `enteredBackground`).
+const CLIENT_PAUSE_BUDGET: Duration = Duration::from_secs(6);
+/// The largest `budget_ms` of Keep watch's `node.pause`.
+pub(crate) const CLIENT_PAUSE_MOST_MS: u64 = 20_000;
+/// How often Keep watch's `node.pause` looks whether the work it waits
+/// for ended.
+const CLIENT_PAUSE_LOOK: Duration = Duration::from_millis(20);
 /// The longest `events.wait` (speed design M9), in ms: below
 /// [`WATCH_IDLE_STOP`], so a caller that waits again at once keeps the
 /// watcher running.
@@ -195,8 +203,74 @@ pub(crate) struct WatcherState {
     pub running: bool,
     pub last_poll: Option<Instant>,
     /// Keep watch's `node.pause` (the app goes to the background; the
-    /// tunnel's node runs on): no watcher runs until `node.resume`.
+    /// tunnel's node runs on): no watcher runs until `node.resume`. Set
+    /// with the send queues locked (`Inner::pause_client`).
     pub client_paused: bool,
+}
+
+/// The threads of this engine that work on the profile's files on their
+/// own, outside any call: a send's (messages.rs `send_job`) and the
+/// pictures pass's. Keep watch's `node.pause` waits for each to end or to
+/// wait in the CLI's send for the pause to end ([`Inner::pause_client`]).
+#[derive(Default)]
+pub(crate) struct Workers(std::sync::Mutex<WorkerSet>);
+
+#[derive(Default)]
+struct WorkerSet {
+    /// Spawned, and not yet at work ([`Workers::enter`]).
+    starting: usize,
+    at_work: Vec<std::thread::ThreadId>,
+}
+
+/// One worker's time at work: it counts until this is dropped.
+pub(crate) struct WorkerTurn<'a> {
+    workers: &'a Workers,
+    id: std::thread::ThreadId,
+}
+
+impl Workers {
+    /// A worker's thread is about to be spawned: it counts from now on
+    /// (`Self::enter` on that thread, or [`Self::not_started`]).
+    pub(crate) fn starting(&self) {
+        lock(&self.0).starting += 1;
+    }
+
+    /// The spawn [`Self::starting`] announced failed.
+    pub(crate) fn not_started(&self) {
+        let mut set = lock(&self.0);
+        set.starting = set.starting.saturating_sub(1);
+    }
+
+    /// First on a worker's thread: the calling thread is at work until the
+    /// turn is dropped.
+    pub(crate) fn enter(&self) -> WorkerTurn<'_> {
+        let id = std::thread::current().id();
+        let mut set = lock(&self.0);
+        set.starting = set.starting.saturating_sub(1);
+        set.at_work.push(id);
+        WorkerTurn { workers: self, id }
+    }
+
+    /// The workers that are spawned or at work, less those waiting in the
+    /// CLI's send for Keep watch's pause to end (they hold nothing).
+    fn busy(&self) -> usize {
+        let set = lock(&self.0);
+        set.starting
+            + set
+                .at_work
+                .iter()
+                .filter(|id| !bridge::send_waits(**id))
+                .count()
+    }
+}
+
+impl Drop for WorkerTurn<'_> {
+    fn drop(&mut self) {
+        let mut set = lock(&self.workers.0);
+        if let Some(at) = set.at_work.iter().position(|id| *id == self.id) {
+            set.at_work.swap_remove(at);
+        }
+    }
 }
 
 /// The profile's node runs in another program of this app, which this
@@ -500,7 +574,7 @@ impl Inner {
         // Keep watch's pause (the app in the background): no send starts
         // in this engine until the resume; it waits, as one does while the
         // app's own node is paused (`explain::held_back`).
-        if node_elsewhere() && lock(&self.watcher).client_paused {
+        if self.client_paused() {
             return Err(CLIENT_PAUSED_TEXT.to_owned());
         }
         if self.full_node_runs_here() {
@@ -541,6 +615,11 @@ impl Inner {
         // (on Windows the app could say "not running" instead).
         if raven_core::privacy::lock_state(self.data_dir()?).locked_by_user {
             return Err(start_error(bridge::LOCKED_TEXT));
+        }
+        // Keep watch's pause holds this engine's own work until
+        // `node.resume` (as the embedded node's pause refuses a start).
+        if self.client_paused() {
+            return Err(start_error(CLIENT_PAUSED_TEXT));
         }
         let started = {
             let _gate = lock(&self.node_gate);
@@ -629,7 +708,8 @@ impl Inner {
     /// `release_held_sends`). Extra field `was_running`.
     ///
     /// With Keep watch the tunnel's node runs on and only this engine's own
-    /// work pauses ([`Self::pause_client`]).
+    /// work pauses ([`Self::pause_client`], within `budget_ms`; no other
+    /// engine reads it).
     pub(crate) fn node_pause(&self, args: &Args) -> OpResult {
         let keep = match args.opt_str("nearby")? {
             None | Some("stop") => false,
@@ -640,9 +720,18 @@ impl Inner {
                 )))
             }
         };
+        let budget = match args.opt_u64("budget_ms")? {
+            None => CLIENT_PAUSE_BUDGET,
+            Some(ms) if ms <= CLIENT_PAUSE_MOST_MS => Duration::from_millis(ms),
+            Some(_) => {
+                return Err(ApiError::bad_request(format!(
+                    "\"budget_ms\" must be at most {CLIENT_PAUSE_MOST_MS}"
+                )))
+            }
+        };
         let dir = self.data_dir()?.to_path_buf();
         if node_elsewhere() {
-            return Ok(self.pause_client(&dir));
+            return Ok(self.pause_client(&dir, budget));
         }
         #[cfg(feature = "embedded-node")]
         if embedded_mode() {
@@ -681,18 +770,22 @@ impl Inner {
             }
             return Ok(status);
         }
-        let _ = (dir, keep);
+        let _ = (dir, keep, budget);
         Err(embedded_only_op("node.pause"))
     }
 
     /// `node.resume` (the app is open again): the pause ends and the node
     /// starts as `node.start` starts it (with Keep watch: is looked for).
     pub(crate) fn node_resume(&self) -> OpResult {
-        // Keep watch: this engine's own work goes on (the watcher at the
-        // next poll, the held sends now) and the tunnel's node is looked
-        // for as `node.start` looks for it.
+        // Keep watch: this engine's own work goes on (the sends that wait
+        // in the CLI's send, the watcher at the next poll, the held sends
+        // now) and the tunnel's node is looked for as `node.start` looks
+        // for it.
         if node_elsewhere() {
             lock(&self.watcher).client_paused = false;
+            if let Ok(dir) = self.data_dir() {
+                bridge::resume_sends(dir);
+            }
             return self.node_start();
         }
         #[cfg(feature = "embedded-node")]
@@ -843,42 +936,57 @@ impl Inner {
         }
     }
 
+    /// Keep watch's pause holds this engine's own work (`node.pause` in
+    /// the client engine, until `node.resume`).
+    pub(crate) fn client_paused(&self) -> bool {
+        node_elsewhere() && lock(&self.watcher).client_paused
+    }
+
     /// Keep watch's `node.pause` (the app goes to the background): the
     /// tunnel's node runs on, as this engine may not stop it; this engine's
     /// own work stops, so that iOS suspends the app with nothing of it
     /// halfway through the profile's files. They lie in the app group's
     /// folder the tunnel's process shares, and iOS ends an app it suspends
-    /// while it holds a lock there (0xdead10cc). The watcher ends (a beat
-    /// under way first), no send starts until `node.resume` (`paused_here`),
-    /// and the running ones get up to [`CLIENT_PAUSE_WAIT`] to end. The
-    /// status as `node.pause` answers it, with `nearby: "stopped"` (no
-    /// background node here) and a `note` when a send was still running.
-    fn pause_client(&self, dir: &Path) -> Value {
+    /// while it holds a lock there (0xdead10cc).
+    ///
+    /// Until `node.resume` no send of this engine starts (`paused_here`;
+    /// held back, kept as not sent), none is let go from the held ones,
+    /// a send under way that has written nothing yet waits in the CLI's
+    /// send (`bridge::pause_sends`), no pictures pass starts and no watcher
+    /// runs. Within `budget` in all: the watcher's beat under way ends, the
+    /// sends that have not gone are kept on disk, and the work of this
+    /// engine's own threads ([`Workers`]) ends or waits. The status as
+    /// `node.pause` answers it, with `was_running` (the tunnel's node, as
+    /// it answered first), `nearby: "stopped"` (no background node here)
+    /// and a `note` when work was still under way at the end of the budget.
+    fn pause_client(&self, dir: &Path, budget: Duration) -> Value {
+        let until = Instant::now() + budget;
         {
+            // With the queues locked: a release of held sends either went
+            // before (its sends are workers by now) or sees the pause.
+            let _queues = lock(&self.send_queues);
             let mut w = lock(&self.watcher);
             w.client_paused = true;
             w.last_poll = None;
         }
-        drop(lock(&self.beat));
-        let until = Instant::now() + CLIENT_PAUSE_WAIT;
-        let ended = loop {
-            let flying: usize = lock(&self.send_queues).flying.values().sum();
-            if flying == 0 {
-                break true;
-            }
-            if Instant::now() >= until {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        bridge::pause_sends(dir);
+        // A question on the socket file, no file of the profile opened.
+        let before = probe(dir);
+        let beat_ended = wait_until(until, || {
+            !matches!(
+                self.beat.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        });
         // A send that has not gone is kept on disk now, while the app still
-        // has time (iOS may end a suspended app at will).
+        // has time (iOS may end a suspended app at will). Store writes of a
+        // few milliseconds each: made even when the beat took the budget.
         self.keep_unfinished_sends();
-        let after = probe(dir);
-        let mut status = self.note_probe(&after, false);
-        status["was_running"] = after.running().into();
+        let work_ended = wait_until(until, || self.workers.busy() == 0);
+        let mut status = self.note_probe(&before, false);
+        status["was_running"] = before.running().into();
         status["nearby"] = "stopped".into();
-        if !ended {
+        if !(beat_ended && work_ended) {
             status["note"] = "A message was still being sent when Raven went to the background. \
                               Raven shows how it went when it opens again."
                 .into();
@@ -902,12 +1010,31 @@ impl Inner {
         self.release_held_sends_with(Some(p.running()));
         // The profile as an operation opens it (profile.rs): nothing is read
         // while it is closed (or locked: no identity then), and a key
-        // raven-node's start made necessary is loaded.
-        if self.cached_identity().is_some() && self.open().is_ok() {
+        // raven-node's start made necessary is loaded. Keep watch's pause,
+        // come during this beat, ends it here (it waits for the beat).
+        if self.cached_identity().is_some() && !self.client_paused() && self.open().is_ok() {
             let _ = self.refresh(Duration::from_millis(900));
+            if self.client_paused() {
+                return;
+            }
             self.refresh_groups();
             self.refresh_pictures();
         }
+    }
+}
+
+/// Asks `done` every [`CLIENT_PAUSE_LOOK`] until it says yes or `until`
+/// passes: whether it said yes (asked once more at `until`).
+fn wait_until(until: Instant, mut done: impl FnMut() -> bool) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        std::thread::sleep(CLIENT_PAUSE_LOOK.min(until - now));
     }
 }
 
@@ -1242,6 +1369,36 @@ mod tests {
     /// calls it).
     fn events_wait(inner: &Inner, args: Value) -> Value {
         inner.handle(&json!({"v": 1, "op": "events.wait", "args": args}).to_string())
+    }
+
+    /// What Keep watch's pause waits for: a worker counts from the moment
+    /// its spawn is announced until its turn ends; a spawn that failed
+    /// counts no more.
+    #[test]
+    fn a_worker_counts_from_its_spawn_to_the_end_of_its_turn() {
+        let workers = Workers::default();
+        assert_eq!(workers.busy(), 0);
+        workers.starting();
+        assert_eq!(workers.busy(), 1);
+        workers.not_started();
+        assert_eq!(workers.busy(), 0);
+        workers.starting();
+        std::thread::scope(|s| {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+            let workers = &workers;
+            let worker = s.spawn(move || {
+                let _turn = workers.enter();
+                entered_tx.send(()).unwrap();
+                let _ = end_rx.recv();
+            });
+            entered_rx.recv().unwrap();
+            // Spawned and at work: one, not two.
+            assert_eq!(workers.busy(), 1);
+            end_tx.send(()).unwrap();
+            worker.join().unwrap();
+        });
+        assert_eq!(workers.busy(), 0);
     }
 
     /// Speed design M9: an app that waits for events learns of a receipt at

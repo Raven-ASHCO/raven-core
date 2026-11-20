@@ -550,13 +550,22 @@ What the engine does for it:
   fetches its own mail.
 - **The app in the background.** `node.pause` in the app's engine leaves
   the tunnel's node running and pauses only that engine, for the iOS rule
-  below (`0xdead10cc`): its watcher ends once a beat under way has ended,
-  a send written or due meanwhile waits (Sending, kept as not sent) until
-  `node.resume`, and the sends already under way get up to 10 seconds to
-  end. It answers `was_running` (the tunnel's node runs), `nearby:
-  "stopped"` (the app has no background node of its own) and a `note` when
-  a send was still under way. `node.resume` ends the pause, lets the held
-  sends go and looks for the tunnel's node as `node.start` does.
+  below (`0xdead10cc`), within one budget (`budget_ms`, 6000 by default,
+  at most 20000; the app calls it with at least 10 s of its background
+  time left). Until `node.resume`: no watcher runs (a beat under way ends
+  first) and no pictures pass starts; a message to a friend written or due
+  meanwhile waits (Sending, kept as not sent); a send under way that has
+  written nothing yet (it was still looking at the friend) waits inside the
+  CLI's send, holding nothing; `node.start` is refused (`NODE_NOT_RUNNING`,
+  "Raven is in the background. ...") and a typing warm-up is skipped
+  (`paused`). The sends and the pictures pass already writing get the rest
+  of the budget to end. A group message is handed to the tunnel's node as
+  always (it sends the parked copies). The pause answers `was_running` (the
+  tunnel's node ran, as it answered first), `nearby: "stopped"` (the app
+  has no background node of its own) and a `note` when work was still
+  under way at the end of the budget. `node.resume` ends the pause, lets
+  the waiting and held sends go in the order they were written (no poll is
+  needed) and looks for the tunnel's node as `node.start` does.
   `network.path` sets the app engine's own kind of network: a typing
   warm-up asks it, and is off on mobile data unless turned on, as with the
   embedded node. The tunnel's node is told nothing yet.
@@ -567,9 +576,9 @@ What the engine does for it:
   bytes `sun_path` takes); the instance lock lies beside it. Only the
   programs of the group can open that folder: the sandbox keeps everyone
   else out (every app runs as the same user on iOS, so the peer check says
-  nothing there). No error or log line names that folder: the app's engine
-  says "the profile's socket file", and the node's errors for the file it
-  serves name none. In the iOS Simulator the group's folder is too long
+  nothing there). The errors and log lines about the socket name no
+  folder: the app's engine says "the profile's socket file", and the node's
+  errors for the file it serves name none. In the iOS Simulator the group's folder is too long
   for `sun_path` (its path holds the Mac's home folder and two UUIDs), so
   the socket falls back to `/tmp/raven-<uid>/` as on other systems: Keep
   watch is tried on devices only.
@@ -580,8 +589,12 @@ What the engine does for it:
   own default group. An item the program keeps outside the shared group
   (one made before the group was set) is never made again inside it: the
   add is refused as a duplicate, since a second key beside the first would
-  leave a chat history unread. Moving such items is the profile move
-  (below).
+  leave a chat history unread. That rule is for the keys that are only
+  ever added (the identity's seed, the chat history's key); a value that
+  is set (the passphrase, the sessions' and the prekeys' secrets) is
+  written in the group and read from there. The tunnel cannot read the app's items outside the
+  group at all: moving them is the profile move (below), before the
+  tunnel opens such a profile.
 
 The iPhone app's lab build runs this on a device: the tunnel's node on a
 lab profile in the group's folder, and the app as its client when a lab
@@ -598,13 +611,18 @@ tunnel's). Two iOS rules shape it. iOS ends an app that is suspended while
 it holds a lock on a file in a shared folder (`0xdead10cc`): the app must
 hold no store or lock open there when it leaves the screen (the engine's
 reads and sends take theirs for the moment of the operation, and the pause
-above ends the rest). And Apple writes that a packet tunnel is for a VPN's
+above ends the rest within its budget). A send whose message dial is
+under way keeps its session store open across the dial (an SQLite store
+in write ahead mode, which holds a shared lock on its memory file while
+it is open); the pause waits for such a send to end, and whether iOS
+counts that lock at a suspension is to be seen on a device. And Apple writes that a packet tunnel is for a VPN's
 traffic (TN3120), so running Raven's node there is a known risk at review
 (section 11).
 
 The engine's part is tested on macOS with two processes on one profile
 (`the_app_is_a_client_of_the_node_keep_watch_runs`,
-`the_cli_starts_nothing_in_an_app_keep_watch_runs`; the lab switch
+`the_cli_starts_nothing_in_an_app_keep_watch_runs`,
+`the_apps_pause_keeps_to_its_budget_beside_a_slow_send`; the lab switch
 `RAVEN_LAB_NODE_ELSEWHERE=1`, debug builds only, stands in for `external`).
 
 ## 9. Building and testing

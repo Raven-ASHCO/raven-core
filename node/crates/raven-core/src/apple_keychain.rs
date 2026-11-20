@@ -201,6 +201,13 @@ mod ios {
         if super::access_group().is_some() && exists_in_any_group(service, account)? {
             return Err(Error::from_code(errSecDuplicateItem));
         }
+        add_in_group(service, account, value)
+    }
+
+    /// The add itself, in the shared group when there is one: an item of
+    /// that name outside the group is not looked for (a value that is set
+    /// is written before it is read, so the group's copy is the one read).
+    fn add_in_group(service: &str, account: &str, value: &[u8]) -> Result<()> {
         let mut attrs = query(service, Some(account));
         attrs.push((
             key(unsafe { kSecAttrAccessible }),
@@ -216,9 +223,11 @@ mod ios {
     }
 
     /// Add, or update the value of the existing item (its protection
-    /// stays the one it was added with).
+    /// stays the one it was added with). Not add-only: with Keep watch's
+    /// group an item of that name outside the group does not stop it (the
+    /// value goes to the group, where every read looks).
     pub(crate) fn set_generic_password(service: &str, account: &str, value: &[u8]) -> Result<()> {
-        match add_generic_password(service, account, value) {
+        match add_in_group(service, account, value) {
             Err(e) if e.code() == errSecDuplicateItem => {
                 let found = CFDictionary::from_CFType_pairs(&query(service, Some(account)));
                 let change = CFDictionary::from_CFType_pairs(&[(

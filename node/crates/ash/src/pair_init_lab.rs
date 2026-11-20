@@ -143,8 +143,27 @@ fn acquire_send_lock_noting_within(
         Err(_) => {}
     }
     note(&send_lock_waiting_text(who, wait));
-    acquire_send_lock_within(data_dir, peer_device, wait)
+    // In short turns, so that Keep watch's pause of the app, come while
+    // the send waits for the lock, holds it before it takes the lock (as
+    // [`wait_while_sends_paused`] holds a send before it takes it first);
+    // the time it waits for the resume does not count.
+    let mut until = Instant::now() + wait;
+    loop {
+        let began = Instant::now();
+        wait_while_sends_paused(data_dir, peer_device);
+        until += began.elapsed();
+        let left = until.saturating_duration_since(Instant::now());
+        let turn = left.min(SEND_LOCK_TURN);
+        match PeerSendLock::acquire_within(data_dir, peer_device, turn) {
+            Ok(lock) => return Ok(lock),
+            Err(e) if send_lock_busy(&e) && left > turn => {}
+            Err(e) => return Err(send_lock_refusal(&e, wait)),
+        }
+    }
 }
+
+/// How long one turn of [`acquire_send_lock_noting_within`]'s wait lasts.
+const SEND_LOCK_TURN: Duration = Duration::from_millis(250);
 
 /// The one line a send prints while it waits for the per-peer send lock.
 fn send_lock_waiting_text(who: &str, wait: Duration) -> String {
@@ -160,18 +179,22 @@ fn acquire_send_lock_within(
     peer_device: &[u8; 32],
     wait: Duration,
 ) -> Result<PeerSendLock, String> {
-    PeerSendLock::acquire_within(data_dir, peer_device, wait).map_err(|e| {
-        if send_lock_busy(&e) {
-            format!(
-                "NOT SENT, nothing queued: another `ash send` to this peer from this \
-                 profile (or raven-node's outbox retrying an earlier message) was still \
-                 running after {}s; try again shortly",
-                wait.as_secs()
-            )
-        } else {
-            format!("NOT SENT, nothing queued: send lock: {e}")
-        }
-    })
+    PeerSendLock::acquire_within(data_dir, peer_device, wait)
+        .map_err(|e| send_lock_refusal(&e, wait))
+}
+
+/// Why a send did not get the friend's send lock within `wait`.
+fn send_lock_refusal(e: &str, wait: Duration) -> String {
+    if send_lock_busy(e) {
+        format!(
+            "NOT SENT, nothing queued: another `ash send` to this peer from this \
+             profile (or raven-node's outbox retrying an earlier message) was still \
+             running after {}s; try again shortly",
+            wait.as_secs()
+        )
+    } else {
+        format!("NOT SENT, nothing queued: send lock: {e}")
+    }
 }
 
 /// The friend's send lock as a send holds it (T13 b, Tor messaging audit
@@ -207,6 +230,75 @@ impl<'a> SendLockHold<'a> {
         *self.held.borrow_mut() = again.ok();
         out
     }
+}
+
+/// Keep watch's pause of the app (raven-client's `node.pause` in the client
+/// engine, iOS): the profiles whose sends wait in this process before they
+/// first take a friend's send lock ([`wait_while_sends_paused`]), and the
+/// threads that wait there now. iOS ends an app it suspends while the app
+/// holds a file lock in the app group's folder (0xdead10cc): a send that
+/// waits there holds none, has no store open and has written nothing.
+struct SendPause {
+    paused: Vec<std::path::PathBuf>,
+    waiting: Vec<std::thread::ThreadId>,
+}
+
+static SEND_PAUSE: std::sync::Mutex<SendPause> = std::sync::Mutex::new(SendPause {
+    paused: Vec::new(),
+    waiting: Vec::new(),
+});
+static SEND_PAUSE_ENDED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn send_pause() -> std::sync::MutexGuard<'static, SendPause> {
+    SEND_PAUSE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// From now on a send of this process to a friend of the profile in
+/// `data_dir` (named as the send names it) waits before it takes the
+/// friend's send lock, until [`resume_sends`].
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+pub(crate) fn pause_sends(data_dir: &Path) {
+    let mut p = send_pause();
+    if !p.paused.iter().any(|d| d == data_dir) {
+        p.paused.push(data_dir.to_path_buf());
+    }
+}
+
+/// The pause of `data_dir` ends: the sends that wait go on.
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+pub(crate) fn resume_sends(data_dir: &Path) {
+    send_pause().paused.retain(|d| d != data_dir);
+    SEND_PAUSE_ENDED.notify_all();
+}
+
+/// Whether the thread `thread` waits for a pause to end now.
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+pub(crate) fn send_waits(thread: std::thread::ThreadId) -> bool {
+    send_pause().waiting.contains(&thread)
+}
+
+/// Waits while [`pause_sends`] holds the profile in `data_dir` (a send to
+/// `peer`). Called with nothing held: before the send's first store work.
+fn wait_while_sends_paused(data_dir: &Path, peer: &[u8; 32]) {
+    let paused = |p: &SendPause| p.paused.iter().any(|d| d == data_dir);
+    if !paused(&send_pause()) {
+        return;
+    }
+    send_note(peer, "send waits: Raven is in the background");
+    let began = Instant::now();
+    let me = std::thread::current().id();
+    {
+        let mut p = send_pause();
+        p.waiting.push(me);
+        while paused(&p) {
+            p = SEND_PAUSE_ENDED.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+        p.waiting.retain(|t| *t != me);
+    }
+    send_note(
+        peer,
+        &format!("send goes on after {} ms", began.elapsed().as_millis()),
+    );
 }
 
 /// Where the send path's notes go besides the terminal (D1 b, Tor
@@ -2273,6 +2365,9 @@ pub fn run_pair_init_and_send_routes(
     }
     // Outside the send lock (the memory has its own).
     probe_plan.teach(data_dir, &peer_pub, &probed, probes_started);
+    // Keep watch's pause of the app (iOS): nothing of the send is written
+    // yet and nothing is held; it goes on when the app is opened again.
+    wait_while_sends_paused(data_dir, &peer_pub);
     // From here on the send reads and writes per-peer session state: serialise it
     // with every other `ash send` to this peer (see `PeerSendLock`). After the
     // probe, so an unreachable peer's timeouts are not serialised.
@@ -8383,6 +8478,44 @@ mod send_path_tests {
             .unwrap_err();
             assert_eq!((calls, err.as_str()), (1, other));
         }
+    }
+
+    /// Keep watch's pause of the app: a send of the paused profile waits
+    /// before its first store work, and is seen waiting; one of another
+    /// profile goes on; the resume lets the waiting one go.
+    #[test]
+    fn a_send_waits_while_its_profile_is_paused() {
+        let paused = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let peer = [7u8; 32];
+        // Nothing paused: at once.
+        wait_while_sends_paused(paused.path(), &peer);
+        pause_sends(paused.path());
+        pause_sends(paused.path());
+        let started = Instant::now();
+        wait_while_sends_paused(other.path(), &peer);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let dir = paused.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send = std::thread::spawn(move || {
+            wait_while_sends_paused(&dir, &peer);
+            tx.send(()).unwrap();
+        });
+        let id = send.thread().id();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !send_waits(id) {
+            assert!(Instant::now() < until, "never seen waiting");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(!send_waits(std::thread::current().id()));
+        resume_sends(other.path());
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        resume_sends(paused.path());
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("goes on at the resume");
+        send.join().unwrap();
+        assert!(!send_waits(id));
     }
 
     #[test]
