@@ -1673,9 +1673,10 @@ impl Inner {
     }
 
     /// Whether a send would be held back now ([`Outcome::HeldBack`]): Lock
-    /// v2 holds the profile, or `node.pause` holds the app's own node.
+    /// v2 holds the profile, `node.pause` holds the app's own node, or the
+    /// node Keep watch runs is not running (it asks the node).
     pub(crate) fn sends_held_back(&self) -> bool {
-        self.locked() || crate::node::paused_here(self)
+        self.locked() || crate::node::paused_here(self) || crate::node::waits_for_keep_watch(self)
     }
 
     /// A send the worker held back ([`Outcome::HeldBack`]; `raw` says why)
@@ -1705,7 +1706,13 @@ impl Inner {
             send_note(peer, &format!("{id} goes again at once"));
             return;
         };
-        let why = if by_lock { "locked" } else { "paused" };
+        let why = if by_lock {
+            "locked"
+        } else if crate::node::node_elsewhere() {
+            "waiting for Keep watch"
+        } else {
+            "paused"
+        };
         send_note(peer, &format!("{id} held back ({why}), {waiting} held"));
         self.keep_until_sent(id);
     }

@@ -22,6 +22,10 @@
 //! A short mail check while A's node runs bounds only its own wait: a fetch
 //! from a mail friend that takes longer goes on and brings the mail.
 //!
+//! Keep watch: the node of one engine answers on its profile's socket file
+//! too, and another process on that profile (the iPhone app beside its
+//! tunnel) is only its client.
+//!
 //! `tor_in_process_bootstraps` (ignored: it needs the Tor network) runs
 //! real Arti in an engine's process until Tor is ready.
 
@@ -1339,6 +1343,167 @@ fn hangup_before_the_answer() {
     let st = a.ok("node.status", json!({}));
     assert_eq!(st["running"], true, "{st}\n{}", a.log());
     assert!(sigpipe_is_ignored(), "the engine left SIGPIPE's default");
+}
+
+/// Keep watch (docs/IOS.md): the profile's one node runs in the iPhone
+/// app's tunnel, in process and on the profile's socket file
+/// (`RAVEN_NODE_SERVES_SOCKET=1`), and the app's engine, another program on
+/// the same profile, is only its client (`RAVEN_NODE_MODE=external` on iOS;
+/// on this computer the lab switch [`raven_client::NODE_ELSEWHERE_LAB`]).
+/// The app sees that node, a message goes each way through it, and the
+/// app's start and stop leave it alone. Its socket file is bound again when
+/// its path goes. With the tunnel's node stopped the app starts none of its
+/// own: a start is refused in Keep watch's words, and a message written
+/// meanwhile waits (Sending) and goes once the tunnel's node runs again.
+#[test]
+fn the_app_is_a_client_of_the_node_keep_watch_runs() {
+    in_own_process("keep_watch_client");
+}
+
+#[test]
+#[ignore = "run in a process of its own by the_app_is_a_client_of_the_node_keep_watch_runs"]
+fn keep_watch_client() {
+    if !own_process("keep_watch_client") {
+        return;
+    }
+    embedded_env();
+    std::env::set_var("RAVEN_LAB_TEST_A", "1");
+    std::env::set_var("RAVEN_LAB_TOR", "0");
+    std::env::remove_var("RAVEN_LAB_TOR_LOOPBACK");
+    let root = common::short_dir();
+    let dir = |n: &str| root.path().join(n);
+    let b = Peer::new("B", dir("b"), Box::new(Remote::spawn(&dir("b"), &[])));
+    // The tunnel: an engine whose node answers on the socket file too.
+    let remote = Remote::spawn(&dir("a"), &[(raven_client::SERVES_SOCKET_ENV, "1")]);
+    let tunnel_pid = remote.child.id();
+    let tunnel = Peer::new("A tunnel", dir("a"), Box::new(remote));
+    tunnel.befriend(&b);
+    b.befriend(&tunnel);
+    let (la, lb) = (tunnel.start(), b.start());
+    tunnel.set_lan(&b, &lb);
+    b.set_lan(&tunnel, &la);
+    let sock = raven_core::ipc::default_socket_path(&dir("a"));
+    assert!(sock.exists(), "no socket file\n{}", tunnel.log());
+    // An embedded node that serves no file leaves none.
+    assert!(!raven_core::ipc::default_socket_path(&dir("b")).exists());
+    // Its log says so, and never where the file is.
+    let log = tunnel.log();
+    assert!(
+        log.contains("raven-node ipc: listening in process and on the profile's socket file"),
+        "{log}"
+    );
+    assert!(!log.contains(&*sock.to_string_lossy()), "{log}");
+
+    // The app: the same profile, a client only.
+    let mut app = Peer {
+        name: "A app".into(),
+        path: dir("a"),
+        engine: Box::new(Remote::spawn(
+            &dir("a"),
+            &[
+                (raven_client::NODE_MODE_ENV, "process"),
+                (raven_client::NODE_ELSEWHERE_LAB, "1"),
+            ],
+        )),
+        me: Value::Null,
+    };
+    app.me = app.ok("identity.me", json!({}));
+    assert_eq!(app.address(), tunnel.address());
+    let st = app.ok("node.status", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+    assert!(st["embedded"].is_null(), "{st}");
+    // Its start finds the tunnel's node: nothing is started.
+    let st = app.ok("node.start", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+    assert_eq!(st["started_by_app"], false, "{st}");
+
+    // A message each way, through the tunnel's node.
+    let id = app.send(&b, "from the app through Keep watch");
+    let m = app.wait_state(&b, &id, &["delivered", "failed"], Duration::from_secs(90));
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    b.wait_incoming(
+        &tunnel,
+        "from the app through Keep watch",
+        Duration::from_secs(30),
+    );
+    b.send(&tunnel, "to the app through Keep watch");
+    app.wait_incoming(&b, "to the app through Keep watch", Duration::from_secs(60));
+
+    // The app's stop leaves the tunnel's node running.
+    let st = app.ok("node.stop", json!({}));
+    assert_eq!(st["stop"], "managed", "{st}");
+    assert!(
+        st["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Keep watch")),
+        "{st}"
+    );
+    assert_eq!(tunnel.ok("node.status", json!({}))["running"], true);
+
+    // The socket file's path goes (a cleanup that took it for stale): the
+    // node binds it again within its watch, and the app reaches it.
+    std::fs::remove_file(&sock).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "not bound again\n{}",
+            tunnel.log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        tunnel
+            .log()
+            .contains("raven-node ipc: socket file bound again"),
+        "{}",
+        tunnel.log()
+    );
+    assert_eq!(app.ok("node.status", json!({}))["running"], true);
+
+    // The tunnel stops its node: the app sees it stopped and starts none.
+    tunnel.ok("node.stop", json!({}));
+    assert_eq!(app.ok("node.status", json!({}))["running"], false);
+    let refused = app.err("node.start", json!({}));
+    assert_eq!(refused["code"], "NODE_NOT_RUNNING", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Raven is waiting for Keep watch.")),
+        "{refused}"
+    );
+    // A message written now waits for it: Sending, not refused.
+    let waiting = app.send(&b, "written while Keep watch was starting");
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        // Polling keeps the app's watcher looking.
+        app.ok("events.poll", json!({"after_seq": 0}));
+        let m = message(&app, &b, &waiting);
+        assert_eq!(m["state"], "sending", "{m}\n{}", tunnel.log());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(!b.has_incoming(&tunnel, "written while Keep watch was starting"));
+    // The tunnel's node runs again (its socket file left by the stop is
+    // replaced): the app's watcher lets the message go.
+    let la = tunnel.start();
+    b.set_lan(&tunnel, &la);
+    let m = app.wait_state(
+        &b,
+        &waiting,
+        &["delivered", "failed"],
+        Duration::from_secs(90),
+    );
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    b.wait_incoming(
+        &tunnel,
+        "written while Keep watch was starting",
+        Duration::from_secs(30),
+    );
+    let st = app.ok("node.status", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
 }
 
 /// Real Arti inside an engine's process (feature `tor-embedded`) until Tor

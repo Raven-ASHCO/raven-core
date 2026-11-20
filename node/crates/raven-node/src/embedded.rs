@@ -66,6 +66,10 @@ pub struct NodeConfig {
     pub service: ServiceOptions,
     /// Worker threads of the node's runtime.
     pub workers: usize,
+    /// The whole node's IPC answers on the profile's socket file as well as
+    /// in process (Keep watch: the node runs in the app's tunnel, and the
+    /// app, another program, is its client). A small node never does.
+    pub socket_file: bool,
 }
 
 impl NodeConfig {
@@ -79,6 +83,7 @@ impl NodeConfig {
         Self {
             service,
             workers: DEFAULT_WORKERS,
+            socket_file: false,
         }
     }
 
@@ -301,10 +306,11 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
     let (done_tx, done_rx) = mpsc::channel::<String>();
     let workers = config.workers.max(1);
     let opts = config.service.clone();
+    let socket_file = config.socket_file && kind == Kind::Full;
     let thread = std::thread::Builder::new()
         .name("raven-node".into())
         .spawn(move || {
-            let end = run_on_own_runtime(opts, workers, stop_rx, kind);
+            let end = run_on_own_runtime(opts, workers, stop_rx, kind, socket_file);
             let _ = done_tx.send(end);
         })
         .map_err(|e| format!("the node's thread did not start: {e}"))?;
@@ -344,6 +350,7 @@ fn run_on_own_runtime(
     workers: usize,
     stop: tokio::sync::watch::Receiver<bool>,
     kind: Kind,
+    socket_file: bool,
 ) -> String {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -358,6 +365,7 @@ fn run_on_own_runtime(
         stop,
         mail_check_only: kind != Kind::Full,
         nearby_background: kind == Kind::Background,
+        socket_file,
     };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(run_service(opts, host))

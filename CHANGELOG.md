@@ -98,6 +98,14 @@ independent review.
   as a file), `raven lab attachments`, `raven lab attachment-ask HANDLE` and
   `raven lab attachment-save HANDLE --out PATH` (it prints the SHA-256 to compare with the
   sender's).
+- For Keep watch on the iPhone (lab, in no app yet), the engine can run a profile's node in one
+  program of the app and be only its client in another: with `RAVEN_NODE_SERVES_SOCKET=1` the
+  node inside an engine answers on the profile's socket file too, and an engine with
+  `RAVEN_NODE_MODE=external` starts and stops no node of its own (a start says Raven is waiting
+  for Keep watch, a stop leaves that node running, and a message written while it does not run
+  waits and goes when it runs again). A profile in the app group's folder has its socket there,
+  and `RAVEN_KEYCHAIN_ACCESS_GROUP` puts its keys in the keychain group both programs share
+  (`docs/IOS.md`, section 8.2). Nothing changes without these settings.
 - Lab builds of the engine with Tor in process have one more C function, `raven_watch_probe`: Tor
   alone with a throwaway onion service, for the iPhone app's lab tunnel to measure how much memory
   Tor takes there and whether it lives through an iPhone's sleeps (`docs/IOS.md`, section 8.1). It

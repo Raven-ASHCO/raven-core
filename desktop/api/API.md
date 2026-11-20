@@ -526,6 +526,17 @@ version is too old for the Tor network; update Raven"); the node and the app kee
 Architecture, lifecycle and limits:
 [`docs/IOS.md`](../../docs/IOS.md).
 
+**Keep watch (iOS, lab).** The node can run in the app's tunnel instead, and the app's engine is
+then its client over the profile's socket file (docs/IOS.md section 8.2). The tunnel's engine
+runs with `RAVEN_NODE_SERVES_SOCKET=1` (its node answers on the socket file as well as in
+process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In that engine
+`NodeStatus` has the tunnel's `pid` and no `embedded`; `node.start` finds the tunnel's node, or
+answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") when none runs; `node.stop`
+leaves it running with `stop: "managed"`; a send while it does not run is held back as above
+and goes when it runs again; `node.pause`, `node.resume`, `mail.check` and `network.path`
+answer `NOT_AVAILABLE_YET`. `RAVEN_KEYCHAIN_ACCESS_GROUP` (both engines: the app group's
+identifier) puts the profile's keychain items in the access group the two programs share.
+
 ### Warm-ups (Tor, lab)
 
 `contacts.warm` warms the Tor path to a verified friend before the user sends (speed design M3;

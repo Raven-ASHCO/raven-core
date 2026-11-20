@@ -5807,6 +5807,10 @@ pub(crate) enum ServiceHost {
         /// kept (Task 2 Phase B, `embedded::pause_keeping_nearby`): it
         /// runs the nearby carrier too, as a background life.
         nearby_background: bool,
+        /// The IPC server answers on the profile's socket file as well
+        /// (Keep watch, docs/IOS.md: the node runs in the app's tunnel and
+        /// the app is its client): `embedded::NodeConfig::socket_file`.
+        socket_file: bool,
     },
 }
 
@@ -5823,6 +5827,16 @@ impl ServiceHost {
             Self::Embedded {
                 mail_check_only, ..
             } => *mail_check_only,
+        }
+    }
+
+    /// Its IPC answers on the socket file too (Keep watch); the program's
+    /// always does, on that file alone.
+    #[cfg(all(unix, feature = "embedded"))]
+    fn socket_file(&self) -> bool {
+        match self {
+            Self::Process => true,
+            Self::Embedded { socket_file, .. } => *socket_file,
         }
     }
 
@@ -5937,10 +5951,12 @@ pub(crate) async fn run_service(
     }
     let data_ipc = data_dir.clone();
     let in_process = !host.is_process();
+    #[cfg(all(unix, feature = "embedded"))]
+    let socket_file = host.socket_file();
     let mut ipc_task = tokio::spawn(async move {
         #[cfg(all(unix, feature = "embedded"))]
         let served = if in_process {
-            ipc_server::run_inproc_server(data_ipc, fwd).await
+            ipc_server::run_inproc_server(data_ipc, fwd, socket_file).await
         } else {
             ipc_server::run_ipc_server(data_ipc, fwd).await
         };

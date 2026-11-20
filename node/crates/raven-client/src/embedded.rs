@@ -26,17 +26,45 @@ use ash_engine::engine as bridge;
 use raven_node::embedded::{self as node, NodeConfig};
 
 /// `RAVEN_NODE_MODE`: `embedded` runs the node in this process (any OS with
-/// the feature), `process` or unset starts the program (not on iOS).
+/// the feature), `process` or unset starts the program (not on iOS). On iOS
+/// `external` (Keep watch, docs/IOS.md): the node runs in another program
+/// of the app, its tunnel, and this engine is its client over the profile's
+/// socket file, as a desktop app is the program's; it never starts or stops
+/// that node itself (`node::node_elsewhere`).
 pub const NODE_MODE_ENV: &str = "RAVEN_NODE_MODE";
 
-/// Whether this engine runs its node embedded: always on iOS, else when
-/// [`NODE_MODE_ENV`] says `embedded`. Read once per process.
+/// `RAVEN_NODE_SERVES_SOCKET=1`: the node this engine runs in process
+/// answers on the profile's socket file too (Keep watch: the engine in the
+/// app's tunnel, whose node the app's own engine is a client of).
+pub const SERVES_SOCKET_ENV: &str = "RAVEN_NODE_SERVES_SOCKET";
+
+/// Whether this engine runs its node embedded: on iOS unless
+/// [`NODE_MODE_ENV`] says `external`, elsewhere when it says `embedded`.
+/// Read once per process.
 pub(crate) fn mode_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(target_os = "ios")
-            || std::env::var(NODE_MODE_ENV).is_ok_and(|v| v.trim() == "embedded")
+        mode_from(
+            cfg!(target_os = "ios"),
+            std::env::var(NODE_MODE_ENV).ok().as_deref(),
+        )
     })
+}
+
+/// [`mode_on`]'s rule, for `ios` and the variable's value.
+fn mode_from(ios: bool, value: Option<&str>) -> bool {
+    let value = value.map(str::trim);
+    if ios {
+        value != Some("external")
+    } else {
+        value == Some("embedded")
+    }
+}
+
+/// [`SERVES_SOCKET_ENV`] is `1`. Read once per process.
+fn serves_socket() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(SERVES_SOCKET_ENV).is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The hook the CLI's start calls in this process.
@@ -48,7 +76,7 @@ impl bridge::EmbeddedNode for Embedded {
     }
 
     fn start(&self, data_dir: &Path, listen: &str) -> Result<(), String> {
-        node::start(&NodeConfig::new(data_dir, listen))
+        node::start(&config(data_dir, listen))
     }
 }
 
@@ -66,9 +94,12 @@ pub(crate) fn install() {
     });
 }
 
-/// The node for `data_dir`, listening on `listen`.
+/// The node for `data_dir`, listening on `listen` (and on the profile's
+/// socket file when [`SERVES_SOCKET_ENV`] says so).
 pub(crate) fn config(data_dir: &Path, listen: &str) -> NodeConfig {
-    NodeConfig::new(data_dir, listen)
+    let mut config = NodeConfig::new(data_dir, listen);
+    config.socket_file = serves_socket();
+    config
 }
 
 /// `node.stop` in process: `true` when one was running.
@@ -169,3 +200,30 @@ pub(crate) fn check_mail_if_running(
 }
 
 pub(crate) use node::MAIL_CHECK_MAX_BUDGET;
+
+#[cfg(test)]
+mod tests {
+    use super::mode_from;
+
+    /// iOS runs the node in the app unless Keep watch's tunnel runs it
+    /// (`external`); elsewhere the program, unless `embedded` is asked for.
+    #[test]
+    fn the_node_mode_follows_the_os_and_the_variable() {
+        for value in [
+            None,
+            Some(""),
+            Some("embedded"),
+            Some("process"),
+            Some(" x "),
+        ] {
+            assert!(mode_from(true, value), "{value:?}");
+        }
+        assert!(!mode_from(true, Some("external")));
+        assert!(!mode_from(true, Some(" external\n")));
+        assert!(mode_from(false, Some("embedded")));
+        assert!(mode_from(false, Some(" embedded ")));
+        for value in [None, Some(""), Some("process"), Some("external")] {
+            assert!(!mode_from(false, value), "{value:?}");
+        }
+    }
+}

@@ -41,10 +41,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "embedded-node")]
-pub use embedded::NODE_MODE_ENV;
+pub use embedded::{NODE_MODE_ENV, SERVES_SOCKET_ENV};
 pub use envelope::code;
 pub use ffi::{raven_call, raven_free, raven_watch_probe};
-pub use node::NODE_PROGRAM_ENV;
+pub use node::{NODE_ELSEWHERE_LAB, NODE_PROGRAM_ENV};
 
 // An iOS app may start no helper process: its node runs in the app.
 #[cfg(all(target_os = "ios", not(feature = "embedded-node")))]

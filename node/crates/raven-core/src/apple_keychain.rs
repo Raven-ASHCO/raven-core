@@ -24,6 +24,13 @@
 //! -25300, `errSecDuplicateItem` -25299, `errSecInteractionNotAllowed`
 //! -25308 while the phone was not unlocked since it started), as the
 //! macOS calls give it.
+//!
+//! **Keep watch (iOS):** a profile that the app and its Keep watch tunnel
+//! both open lives in their app group's folder, and its items in one
+//! keychain access group both belong to: the app group's identifier,
+//! named by [`ACCESS_GROUP_ENV`] before the first call. Every item is then
+//! added to that group and looked for in it only. Without the variable an
+//! item goes to the program's own default group, as before.
 
 #[cfg(target_os = "macos")]
 pub(crate) use security_framework::passwords::{
@@ -37,6 +44,36 @@ pub(crate) use ios::{
     accounts, add_generic_password, delete_generic_password, get_generic_password,
     set_generic_password,
 };
+
+/// `RAVEN_KEYCHAIN_ACCESS_GROUP` (iOS): the keychain access group of every
+/// item, for a profile that more than one program of the app opens (the
+/// app and its Keep watch tunnel: their app group's identifier). Read once
+/// per process; an empty value is no group. Read on iOS only.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub const ACCESS_GROUP_ENV: &str = "RAVEN_KEYCHAIN_ACCESS_GROUP";
+
+/// [`ACCESS_GROUP_ENV`]'s group, if it names one: trimmed, and only of the
+/// characters an access group is written with (letters, digits, `.`, `-`,
+/// `_`), at most 128 of them. Anything else is no group, so that a mistyped
+/// value never reaches the keychain as a part of a query.
+#[cfg(any(test, target_os = "ios"))]
+fn access_group_from(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    let fits = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    fits.then(|| value.to_owned())
+}
+
+#[cfg(target_os = "ios")]
+fn access_group() -> Option<&'static str> {
+    static GROUP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    GROUP
+        .get_or_init(|| access_group_from(std::env::var(ACCESS_GROUP_ENV).ok().as_deref()))
+        .as_deref()
+}
 
 #[cfg(target_os = "ios")]
 mod ios {
@@ -56,7 +93,7 @@ mod ios {
         errSecDuplicateItem, errSecItemNotFound, errSecParam, errSecSuccess,
     };
     use security_framework_sys::item::{
-        kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
+        kSecAttrAccessGroup, kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
         kSecClassGenericPassword, kSecMatchLimit, kSecMatchLimitAll, kSecReturnAttributes,
         kSecReturnData, kSecValueData,
     };
@@ -84,8 +121,21 @@ mod ios {
     }
 
     /// The items of `service` (of `account`, when given), never a
-    /// synchronized one.
+    /// synchronized one; in the shared access group when there is one
+    /// ([`super::ACCESS_GROUP_ENV`]): an add puts the item there, and a
+    /// read, an update or a delete finds it there only.
     fn query(service: &str, account: Option<&str>) -> Vec<(CFString, CFType)> {
+        let mut q = query_in(service, account);
+        if let Some(group) = super::access_group() {
+            q.push((
+                key(unsafe { kSecAttrAccessGroup }),
+                CFString::new(group).into_CFType(),
+            ));
+        }
+        q
+    }
+
+    fn query_in(service: &str, account: Option<&str>) -> Vec<(CFString, CFType)> {
         let mut q = vec![
             (
                 key(unsafe { kSecClass }),
@@ -316,5 +366,39 @@ mod tests {
             .unwrap();
         assert_eq!(again.public_key_bytes(), id.public_key_bytes());
         crate::identity_store::test_cleanup(&profile);
+    }
+}
+
+/// Keep watch's shared access group: what [`ACCESS_GROUP_ENV`] may name.
+#[cfg(test)]
+mod access_group_tests {
+    use super::access_group_from;
+
+    #[test]
+    fn the_shared_access_group_is_an_app_groups_name_or_none() {
+        assert_eq!(
+            access_group_from(Some("group.io.github.raven-ashco.Raven")).as_deref(),
+            Some("group.io.github.raven-ashco.Raven")
+        );
+        // Spaces around it are not part of it.
+        assert_eq!(
+            access_group_from(Some("  team.shared_1 \n")).as_deref(),
+            Some("team.shared_1")
+        );
+        // No variable, an empty one, or one with a character a group is
+        // never written with: no group, the program's own default.
+        for value in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("group.raven*"),
+            Some("group/raven"),
+            Some("group raven"),
+            Some("gröup.raven"),
+        ] {
+            assert_eq!(access_group_from(value), None, "{value:?}");
+        }
+        assert!(access_group_from(Some(&"a".repeat(128))).is_some());
+        assert_eq!(access_group_from(Some(&"a".repeat(129))), None);
     }
 }

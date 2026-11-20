@@ -326,10 +326,15 @@ pub fn never_reached(outcome: &str) -> bool {
 /// A send refused for a reason that ends by itself when the app is back,
 /// with nothing dialled or written: the app's own node is paused
 /// (raven-node's embedded `PAUSED_TEXT`, the iPhone app in the background)
-/// or Lock v2 holds the profile (`LOCKED_V2_TEXT`). Such a send waits for
-/// the resume or the unlock instead of ending "Not sent".
+/// or Lock v2 holds the profile (`LOCKED_V2_TEXT`), or (Keep watch) the
+/// node the app's tunnel runs is not running (node.rs `ELSEWHERE_TEXT`).
+/// Such a send waits for the resume, the unlock or that node instead of
+/// ending "Not sent".
 pub fn held_back(text: &str) -> bool {
-    text.contains(raven_core::privacy::LOCKED_V2_TEXT) || paused(text)
+    text.contains(raven_core::privacy::LOCKED_V2_TEXT)
+        || paused(text)
+        // Keep watch runs the node and runs none now: the send waits for it.
+        || text.contains(crate::node::ELSEWHERE_TEXT)
 }
 
 #[cfg(feature = "embedded-node")]
@@ -376,6 +381,12 @@ fn start_refusal(text: &str) -> Option<Words> {
         bridge::ERASE_UNFINISHED_TEXT => Some((
             "An erase of this Raven profile didn't finish.",
             OPEN_DETAILS,
+        )),
+        // Keep watch (iOS): the app's tunnel runs the node, and runs none
+        // now. Plain words without hyphens or apostrophes: the iPhone app's.
+        crate::node::ELSEWHERE_TEXT => Some((
+            "Raven is waiting for Keep watch.",
+            "Keep watch starts Raven again in a moment. If it does not, turn Keep watch off and on again.",
         )),
         _ => None,
     }
@@ -755,6 +766,13 @@ mod tests {
         assert!(explain_node_start(bridge::ERASE_UNFINISHED_TEXT)
             .technical
             .contains("raven erase"));
+        // Keep watch's refusal: its own words, never the desktop program's.
+        let waiting = explain_node_start(crate::node::ELSEWHERE_TEXT);
+        assert_eq!(
+            waiting.headline, "Raven is waiting for Keep watch.",
+            "{waiting:?}"
+        );
+        assert!(!waiting.next.contains('\''), "{waiting:?}");
         let ended = format!(
             "NOT SENT: your secure connection with Bob has ended, and a new one needs you both \
              on the same network at the same time (technical: {})",

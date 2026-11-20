@@ -2275,10 +2275,17 @@ const INPROC_BACKLOG: usize = 64;
 /// in process ([`raven_core::ipc::inproc`]: a socket pair each) instead of
 /// a socket file. The endpoint is registered once the lock is held and is
 /// gone when this future ends or is dropped.
+///
+/// `socket_file`: the socket file as well (Keep watch, docs/IOS.md: the
+/// node runs in the app's tunnel and the app is its client, as a desktop
+/// app is the program's), bound as the program binds it, after the lock,
+/// and bound again should its path be unlinked. Its path is never written
+/// to the log: in an iOS app group it names the group's folder.
 #[cfg(all(unix, feature = "embedded"))]
 pub async fn run_inproc_server(
     data_dir: PathBuf,
     forward_path: Option<PathBuf>,
+    socket_file: bool,
 ) -> Result<(), String> {
     ensure_private_data_dir(&data_dir)?;
     let sock = socket_path(&data_dir);
@@ -2295,26 +2302,73 @@ pub async fn run_inproc_server(
             })
         }),
     )?;
-    eprintln!("raven-node ipc: listening in process");
+    // Before the endpoint is published nothing answers on it; a socket left
+    // by a node that ended is replaced, a live one never.
+    let mut file = if socket_file {
+        let listener = remove_stale_socket(&sock)
+            .and_then(|()| bind_private_uds(&sock))
+            .map_err(|e| path_free(&e, &sock))?;
+        Some((listener, socket_identity(&sock)))
+    } else {
+        None
+    };
+    eprintln!(
+        "raven-node ipc: listening in process{}",
+        if file.is_some() {
+            " and on the profile's socket file"
+        } else {
+            ""
+        }
+    );
     let data_dir = Arc::new(data_dir);
     let slots = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
+    let mut watch = tokio::time::interval(SOCKET_WATCH_INTERVAL);
+    watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let permit = slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| "ipc connection limiter closed".to_string())?;
-        let Some(stream) = incoming.recv().await else {
-            return Err("ipc in-process endpoint closed".into());
-        };
-        let stream = match stream
-            .set_nonblocking(true)
-            .and_then(|()| UnixStream::from_std(stream))
-        {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("raven-node ipc: in-process connection refused: {e}");
-                continue;
+        let stream = loop {
+            let next = tokio::select! {
+                got = incoming.recv() => match got {
+                    Some(stream) => Next::InProcess(stream),
+                    None => return Err("ipc in-process endpoint closed".into()),
+                },
+                (stream, _) = accept_on(file.as_ref().map(|(listener, _)| listener)) => {
+                    Next::File(stream)
+                }
+                _ = watch.tick(), if file.is_some() => Next::Look,
+            };
+            match next {
+                Next::InProcess(stream) => match stream
+                    .set_nonblocking(true)
+                    .and_then(|()| UnixStream::from_std(stream))
+                {
+                    Ok(s) => break s,
+                    Err(e) => eprintln!("raven-node ipc: in-process connection refused: {e}"),
+                },
+                Next::File(stream) => break stream,
+                // As the program does: our path was unlinked or replaced;
+                // we hold the lock, so it is ours to bind again.
+                Next::Look => {
+                    if let Some((listener, bound)) = file.as_mut() {
+                        if bound.is_none() || socket_identity(&sock) != *bound {
+                            match bind_private_uds(&sock) {
+                                Ok(fresh) => {
+                                    *listener = fresh;
+                                    *bound = socket_identity(&sock);
+                                    eprintln!("raven-node ipc: socket file bound again");
+                                }
+                                Err(e) => eprintln!(
+                                    "raven-node ipc: socket file not bound again: {}",
+                                    path_free(&e, &sock)
+                                ),
+                            }
+                        }
+                    }
+                }
             }
         };
         if !peer_uid_matches_self(&stream) {
@@ -2327,6 +2381,38 @@ pub async fn run_inproc_server(
             let _permit = permit;
             serve_one(stream, dd, fq).await;
         });
+    }
+}
+
+/// What [`run_inproc_server`]'s wait brought.
+#[cfg(all(unix, feature = "embedded"))]
+enum Next {
+    /// A connection made in process.
+    InProcess(std::os::unix::net::UnixStream),
+    /// A connection on the socket file.
+    File(UnixStream),
+    /// Time to look whether the socket file is still ours.
+    Look,
+}
+
+/// `what` (an error of the socket file's) with the file's folder put as a
+/// word: in an iOS app group that path names the group's folder, which the
+/// node's log never says.
+#[cfg(all(unix, feature = "embedded"))]
+fn path_free(what: &str, sock: &Path) -> String {
+    match sock.parent().map(Path::to_string_lossy) {
+        Some(dir) if !dir.is_empty() => what.replace(&*dir, "<socket folder>"),
+        _ => what.to_owned(),
+    }
+}
+
+/// The next connection on `listener`; with no listener, never (a branch of
+/// a `select!` that stays quiet).
+#[cfg(all(unix, feature = "embedded"))]
+async fn accept_on(listener: Option<&UnixListener>) -> (UnixStream, tokio::net::unix::SocketAddr) {
+    match listener {
+        Some(listener) => crate::accept_retrying("raven-node ipc", || listener.accept()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2348,6 +2434,30 @@ pub async fn client_ping(sock: &Path) -> Result<IpcResponse, String> {
 mod tests {
     use super::*;
     use raven_core::ipc::{IpcRequest, IpcResponse, IPC_VERSION};
+
+    /// Keep watch: an error of the socket file the embedded node serves
+    /// keeps its reason and loses the folder's path (an iOS app group's).
+    #[cfg(all(unix, feature = "embedded"))]
+    #[test]
+    fn a_served_socket_files_errors_name_no_folder() {
+        let dir =
+            "/private/var/mobile/Containers/Shared/AppGroup/0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9";
+        let sock = Path::new(dir).join("rn-ababababab.sock");
+        for (said, kept) in [
+            (
+                format!("a live IPC server is listening on {}; refusing to unlink it", sock.display()),
+                "a live IPC server is listening on <socket folder>/rn-ababababab.sock; refusing to unlink it",
+            ),
+            (
+                format!("create {dir}/.rn0000abcd: Operation not permitted"),
+                "create <socket folder>/.rn0000abcd: Operation not permitted",
+            ),
+        ] {
+            let free = path_free(&said, &sock);
+            assert_eq!(free, kept);
+            assert!(!free.contains("AppGroup"), "{free}");
+        }
+    }
 
     /// E2 r9 #2 (carrier matrix C90): only a silent failure is kept for the
     /// next send's quick queue; a refusal or a closed port shows the

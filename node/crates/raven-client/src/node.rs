@@ -192,6 +192,27 @@ pub(crate) struct WatcherState {
     pub last_poll: Option<Instant>,
 }
 
+/// The profile's node runs in another program of this app, which this
+/// engine may neither start nor stop: on iOS with Keep watch, the app's
+/// tunnel (`RAVEN_NODE_MODE=external`, embedded.rs). The app starts and
+/// stops it through the tunnel; the engine is its client. A debug lab
+/// build stands in for it on a desktop with [`NODE_ELSEWHERE_LAB`]
+/// (tests/embedded.rs, the Keep watch scenario).
+pub(crate) fn node_elsewhere() -> bool {
+    (cfg!(target_os = "ios") || raven_core::pair_init::lab_switch(NODE_ELSEWHERE_LAB))
+        && !embedded_mode()
+}
+
+/// `RAVEN_LAB_NODE_ELSEWHERE=1` (debug builds with `RAVEN_LAB_TEST_A=1`
+/// only; a release build reads neither): this desktop engine acts as the
+/// iPhone app's does with Keep watch on ([`node_elsewhere`]).
+pub const NODE_ELSEWHERE_LAB: &str = "RAVEN_LAB_NODE_ELSEWHERE";
+
+/// Why a start was refused while [`node_elsewhere`]: the app's tunnel has
+/// not started the node (or not yet).
+pub(crate) const ELSEWHERE_TEXT: &str =
+    "raven-node runs in Keep watch on this device, and Keep watch does not run it now";
+
 /// Whether this engine runs its node inside the app (embedded.rs).
 pub(crate) fn embedded_mode() -> bool {
     #[cfg(feature = "embedded-node")]
@@ -400,6 +421,12 @@ impl Inner {
                 explain::PASSPHRASE_MARK
             ));
         }
+        // Keep watch: the app's tunnel runs it; nothing here may start one
+        // (an iOS app starts no program, and a second node would take the
+        // profile's lock from the tunnel's).
+        if node_elsewhere() {
+            return Err(ELSEWHERE_TEXT.into());
+        }
         // Embedded: the CLI's start runs the node in this process (the
         // hook embedded.rs installed); no program is looked for.
         let program = if embedded_mode() {
@@ -500,10 +527,10 @@ impl Inner {
         }
         let now = probe(&dir);
         let started_by_app = lock(&self.node).started_by_app;
-        let managed = detect_managed().is_some();
+        let managed = detect_managed();
         let plan = stop_plan(
             cfg!(windows),
-            managed,
+            managed.is_some(),
             now.running(),
             now.pid,
             started_by_app,
@@ -518,6 +545,12 @@ impl Inner {
                 Err(e) => ("failed", e.to_string()),
             },
             StopPlan::Advise(pid) => ("advice", bridge::profile_stop_advice(&dir, pid)),
+            StopPlan::Managed if managed == Some(Managed::KeepWatch) => (
+                "managed",
+                "Keep watch runs Raven on this device; it was left running. Turn Keep watch \
+                 off to stop it."
+                    .to_owned(),
+            ),
             StopPlan::Managed => (
                 "managed",
                 "Raven's background program runs as a login service, which would start it \
@@ -786,6 +819,14 @@ pub(crate) fn paused_here(inner: &Inner) -> bool {
     false
 }
 
+/// Keep watch runs this profile's node ([`node_elsewhere`]) and it is not
+/// running now: a send meanwhile is held back until it runs again (the
+/// watcher's look lets it go: `tick`). Asks the node (a ping on the
+/// socket file; none there answers at once).
+pub(crate) fn waits_for_keep_watch(inner: &Inner) -> bool {
+    node_elsewhere() && inner.data_dir().is_ok_and(|dir| !probe(dir).running())
+}
+
 /// An `events.poll` or `events.wait` answer.
 fn batch_json(batch: crate::events::Batch) -> Value {
     let mut v = json!({"seq": batch.seq, "events": batch.events, "reset": batch.reset});
@@ -969,10 +1010,17 @@ pub(crate) enum Managed {
     LaunchAgent,
     SystemdUser,
     ScheduledTask,
+    /// iOS: the app's Keep watch tunnel runs it ([`node_elsewhere`]); its
+    /// pid is another program's of this app, never signalled.
+    KeepWatch,
 }
 
-/// Whether Raven's installer set raven-node up to start at login. Read-only.
+/// Whether Raven's installer set raven-node up to start at login, or (iOS)
+/// Keep watch runs it. Read-only.
 pub(crate) fn detect_managed() -> Option<Managed> {
+    if node_elsewhere() {
+        return Some(Managed::KeepWatch);
+    }
     if cfg!(windows) {
         let schtasks = system_tool("schtasks.exe")?;
         let found = Command::new(schtasks)
