@@ -244,11 +244,21 @@ thread_local! {
     /// the process's own.
     static CHECK_DEADLINE_FOR_TESTS: std::cell::Cell<Option<CheckDeadline>> =
         const { std::cell::Cell::new(None) };
+    /// Called on the pass's thread while [`Pass::plan`] works a
+    /// custodian's turn out, just before it decides whether the turn
+    /// starts: a test's wake comes then.
+    static PLANNING_FOR_TESTS: std::cell::RefCell<Option<Planning>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`ROUTES_FOUND_FOR_TESTS`]: called with the custodian.
 #[cfg(test)]
 type RoutesFound = Arc<dyn Fn(&[u8; 32]) + Send + Sync>;
+
+/// [`PLANNING_FOR_TESTS`]: called with the pass's schedule and the
+/// custodian.
+#[cfg(test)]
+type Planning = Arc<dyn Fn(&Mutex<Shared>, &[u8; 32]) + Send + Sync>;
 
 /// The wait after a fetch round that reached the custodian on no route,
 /// the `failures`-th such round in a row (0 first): with something owed
@@ -347,6 +357,20 @@ enum Wake {
     Met,
 }
 
+/// What came for a custodian while a fetch pass had its turn out
+/// ([`Shared::in_pass`]), for the turn's end to apply
+/// ([`Shared::end_fetch`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Meanwhile {
+    /// A wake: [`peer_seen`] named it, or its new routes, an encounter, a
+    /// kick, a network change or Tor coming up ([`Shared::wake`],
+    /// [`Shared::all_due`]). It is due again as [`Woken`] says.
+    woken: bool,
+    /// The worker left mail there ([`Shared::note_deposit`]): it is due by
+    /// then at the latest, its empty rounds forgotten.
+    deposit: Option<Instant>,
+}
+
 /// The longest fetch interval after empty rounds for the base interval
 /// `base`: [`MAX_INTERVAL`], ten base intervals (a lab interval,
 /// `RAVEN_LAB_CUSTODY_FETCH_MS`, scales it too).
@@ -383,10 +407,9 @@ struct Shared {
     /// Phase 6b R6: misbehaviour strikes per custodian (within a day).
     misbehaved: HashMap<[u8; 32], Vec<Instant>>,
     /// The custodians a fetch pass asks now, several at the same time
-    /// (each one's entry is out of `states` meanwhile), each with whether
-    /// [`peer_seen`] named it since, or a kick, a network change or Tor
-    /// coming up came ([`Shared::all_due`]).
-    in_pass: HashMap<[u8; 32], bool>,
+    /// (each one's entry is out of `states` meanwhile), each with what came
+    /// for it since: a wake, a deposit ([`Meanwhile`]).
+    in_pass: HashMap<[u8; 32], Meanwhile>,
     /// Inbound store tags derived so far (§8.1), in memory only. A pass
     /// takes it out while it runs.
     tags: TagCache,
@@ -501,8 +524,8 @@ impl Shared {
             *due = now;
             *empty = 0;
         }
-        for again in self.in_pass.values_mut() {
-            *again = true;
+        for meanwhile in self.in_pass.values_mut() {
+            meanwhile.woken = true;
         }
         self.forward_everything(now);
         self.ring();
@@ -649,8 +672,8 @@ impl Shared {
             self.ring();
             return true;
         }
-        if let Some(again) = self.in_pass.get_mut(peer) {
-            *again = true;
+        if let Some(meanwhile) = self.in_pass.get_mut(peer) {
+            meanwhile.woken = true;
         }
         false
     }
@@ -714,16 +737,21 @@ impl Shared {
         hops
     }
 
-    /// A fetch pass starts on `custodian` (its entry taken out of `states`).
+    /// A fetch pass starts on `custodian`, in the lock hold its entry
+    /// leaves `states` in ([`Pass::plan`]): a wake finds it in one or the
+    /// other (one never asked has no entry yet, and is due anyway).
     fn begin_fetch(&mut self, custodian: &[u8; 32]) {
-        self.in_pass.insert(*custodian, false);
+        self.in_pass.insert(*custodian, Meanwhile::default());
     }
 
     /// A fetch pass is done with `custodian`: due at `due` after `empty`
     /// empty rounds, unless a wake came meanwhile (a link from it or its new
     /// routes: perhaps it moved while the pass dialled where it was, cutoff
     /// F8; a kick, a network change, Tor coming up, an encounter): then as
-    /// `woken` says ([`Woken`]). When it is due.
+    /// `woken` says ([`Woken`]). If the worker left mail there meanwhile,
+    /// by the deposit's due at the latest, its empty rounds forgotten, as a
+    /// deposit does at any other time ([`Self::note_deposit`]). When it is
+    /// due.
     fn end_fetch(
         &mut self,
         custodian: [u8; 32],
@@ -732,17 +760,21 @@ impl Shared {
         woken: Woken,
         now: Instant,
     ) -> Instant {
-        let again = self.in_pass.remove(&custodian).unwrap_or(false);
-        let (due, empty) = match woken {
-            Woken::AtOnce if again => (now, empty),
+        let meanwhile = self.in_pass.remove(&custodian).unwrap_or_default();
+        let (mut due, mut empty) = match woken {
+            Woken::AtOnce if meanwhile.woken => (now, empty),
             // Its own next time if that comes sooner (review mail-friends-6,
             // nit 2: a wake made it due later than none would have).
-            Woken::After(wait) if again => {
+            Woken::After(wait) if meanwhile.woken => {
                 let after = now + wait;
                 (if due > now { due.min(after) } else { after }, 0)
             }
             _ => (due, empty),
         };
+        if let Some(by) = meanwhile.deposit {
+            due = due.min(by);
+            empty = 0;
+        }
         self.states.insert(custodian, (state, due, empty));
         due
     }
@@ -761,9 +793,19 @@ impl Shared {
         self.all_due(now);
     }
 
-    /// [`note_deposit`]: `custodian` due by `due` at the latest (a base
-    /// interval on, beyond a pass's longest sleep: nothing to ring).
+    /// [`note_deposit`]: `custodian` due by `due` at the latest, its empty
+    /// rounds forgotten (a base interval on, beyond a pass's longest sleep:
+    /// nothing to ring). While a pass has its turn out, once that turn ends
+    /// ([`Self::end_fetch`]). It used to put an entry of its own in
+    /// `states` then: the turn's end wrote over it, so the deposit's due was
+    /// lost, and a link, new routes or an encounter meanwhile found that
+    /// entry, not the turn, and was lost too (review mail-friends-11, under
+    /// finding 10.4).
     fn note_deposit(&mut self, custodian: &[u8; 32], due: Instant) {
+        if let Some(meanwhile) = self.in_pass.get_mut(custodian) {
+            meanwhile.deposit = Some(meanwhile.deposit.map_or(due, |by| by.min(due)));
+            return;
+        }
         let entry = self
             .states
             .entry(*custodian)
@@ -2343,14 +2385,17 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     /// `custodian`'s turn, if it is due at `now` (monotonic, and wall ms):
-    /// worked out here, on the pass's thread, with its entry taken out of
-    /// `states` ([`Shared::begin_fetch`]). `None`: not now (parked, or not
-    /// due yet: its entry stays). `first`: the pass's first look, which
-    /// also takes a custodian that is not due but has a new tag to register
-    /// (rg3); a later look takes only what came due. What it reads beyond
-    /// the schedule (the stores' tags, the beacon) it reads with the turns'
-    /// work held ([`AtWork`]), as a turn's own work: never while another
-    /// turn is at its own.
+    /// worked out here, on the pass's thread. Its entry stays in `states`
+    /// meanwhile, and leaves it for `in_pass` as the turn starts, in one
+    /// lock hold ([`Shared::begin_fetch`]): a wake while the turn is worked
+    /// out (a kick, a network change, Tor coming up, a link, new routes, an
+    /// encounter, a deposit there) acts on its entry as at any other time.
+    /// `None`: not now (parked, or not due yet: its entry stays). `first`:
+    /// the pass's first look, which also takes a custodian that is not due
+    /// but has a new tag to register (rg3); a later look takes only what
+    /// came due. What it reads beyond the schedule (the stores' tags, the
+    /// beacon) it reads with the turns' work held ([`AtWork`]), as a turn's
+    /// own work: never while another turn is at its own.
     fn plan(
         &mut self,
         io: &PassIo<'_>,
@@ -2362,26 +2407,25 @@ impl Pass<'_> {
         let (shared, handoff) = (self.shared, self.handoff);
         let (data_dir, identity) = (self.asking.data_dir, self.asking.identity);
         let custodian = *custodian;
+        // Its next time (`now` with no entry yet: it was never asked).
+        let due_in = |s: &Shared| s.states.get(&custodian).map_or(now, |(_, due, _)| *due);
         {
             let s = lock_of(shared);
             if s.parked(&custodian, None, now).is_some() {
                 return None;
             }
-            let later = |(_, due, _): &(FetchState, Instant, u32)| *due > now;
-            if !first && s.states.get(&custodian).is_some_and(later) {
+            if !first && due_in(&s) > now {
                 return None;
             }
         }
         let _work = AtWork::begin(self.asking.work);
-        let (state, due, empty) = {
-            let mut s = lock_of(shared);
-            let entry = s
-                .states
-                .remove(&custodian)
-                .unwrap_or((FetchState::default(), now, 0));
-            drop(s);
-            entry
-        };
+        // Its entry stays where it is until the turn starts (below). It
+        // used to be taken out here, and the turn noted as out only once it
+        // started: a wake between found it in neither place and was lost,
+        // so one that was not due waited for its old time (up to its idle
+        // interval), and one that was due kept its empty rounds (review
+        // mail-friends-10, finding 10.4).
+        let due = due_in(&lock_of(shared));
         // A pair park (the custodian refused this node's DEPOSIT for that
         // peer as the recipient: it does not pin it) says the peer has no
         // mail of its own there for this node. With custody handoff live it
@@ -2413,20 +2457,43 @@ impl Pass<'_> {
             inbound_register_tags_cached(data_dir, identity, &live_peers, wall, cache)
                 .unwrap_or_default()
         };
+        // Its entry's state wants those registered (read once the tags are,
+        // the store read outside the schedule's lock).
+        let wanted_here = |tags: &BTreeMap<[u8; 16], u64>| {
+            lock_of(shared)
+                .states
+                .get(&custodian)
+                .is_some_and(|(state, _, _)| registration_wanted(state, tags, wall))
+        };
         // Not due yet: unless a contact just linked and a tag of its (a new
         // session's) waits to be registered here (rg3).
         let early = first
             && due > now
             && self.register_due
             && registering
-            && registration_wanted(&state, &register_tags(&mut self.reg_cache), wall);
-        if due > now && !early {
-            lock_of(shared)
-                .states
-                .insert(custodian, (state, due, empty));
-            return None;
+            && wanted_here(&register_tags(&mut self.reg_cache));
+        #[cfg(test)]
+        if let Some(planning) = PLANNING_FOR_TESTS.with(|p| p.borrow().clone()) {
+            planning(shared, &custodian);
         }
-        lock_of(shared).begin_fetch(&custodian);
+        // The turn starts if it was due when worked out, or is taken early.
+        // A wake since acted on its entry, which is still in `states`: a
+        // due turn takes the entry as the wake left it (the `min`: a wake
+        // makes it due at the wake's own time, after `now`, and does not
+        // stop the turn); one not due waits for the next look (the wake
+        // rang) or the next pass. The entry leaves `states` for `in_pass`
+        // in this one lock hold, so a wake finds it in one or the other
+        // (one never asked has none yet, and is due anyway).
+        let (state, empty) = {
+            let mut s = lock_of(shared);
+            if due.min(due_in(&s)) > now && !early {
+                return None;
+            }
+            let entry = s.states.remove(&custodian);
+            s.begin_fetch(&custodian);
+            let (state, _, empty) = entry.unwrap_or((FetchState::default(), now, 0));
+            (state, empty)
+        };
         // A due custodian may be on this network at another address: the
         // LAN beacon looks (RAVEN_LAN_BEACON_V1 §8), and what it found
         // leads the LAN routes.
@@ -3808,6 +3875,66 @@ mod tests {
         }
     }
 
+    /// A deposit while a custodian's turn is out stays with the turn: none
+    /// of it is in `states` meanwhile, and once the turn ends, after the
+    /// wake rule ([`Woken`]), it is due by the deposit's time at the latest
+    /// (the sooner of two), its empty rounds forgotten, however the turn
+    /// ended and whether a wake came too (review mail-friends-11, under
+    /// finding 10.4; review custody-lost-wakes, 7).
+    #[test]
+    fn a_deposit_during_a_custodians_fetch_counts_when_it_ends() {
+        let mut s = Shared::default();
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let c = [0xCC; 32];
+        // The turn ends 1 s on; its own next time is 120 s on, after five
+        // empty rounds; a cut one that a wake came for is due 60 s after
+        // its end.
+        let (ended, own) = (at(1), (at(120), 5));
+        let cut = Woken::After(Duration::from_secs(60));
+        // How the turn ended, whether a wake came, the deposits' times in
+        // the order they came (seconds on), and its next time and empty
+        // rounds then.
+        type Row = (Woken, bool, &'static [u64], (Instant, u32));
+        let rows: [Row; 17] = [
+            (Woken::Kept, false, &[], own),
+            (Woken::Kept, true, &[], own),
+            (Woken::Kept, false, &[30], (at(30), 0)),
+            (Woken::Kept, false, &[180], (at(120), 0)),
+            (Woken::Kept, true, &[90, 30], (at(30), 0)),
+            (Woken::Kept, false, &[30, 90], (at(30), 0)),
+            (Woken::AtOnce, false, &[], own),
+            (Woken::AtOnce, true, &[], (ended, 5)),
+            (Woken::AtOnce, true, &[30], (ended, 0)),
+            (Woken::AtOnce, false, &[30], (at(30), 0)),
+            (Woken::AtOnce, false, &[180], (at(120), 0)),
+            (cut, false, &[], own),
+            (cut, true, &[], (at(61), 0)),
+            (cut, true, &[30], (at(30), 0)),
+            (cut, true, &[180], (at(61), 0)),
+            (cut, false, &[30], (at(30), 0)),
+            (cut, false, &[180], (at(120), 0)),
+        ];
+        for (woken, wake, deposits, want) in rows {
+            s.states.remove(&c);
+            s.begin_fetch(&c);
+            if wake {
+                s.kick(t0);
+            }
+            for secs in deposits {
+                s.note_deposit(&c, at(*secs));
+            }
+            let alone = s.states.contains_key(&c);
+            let due = s.end_fetch(c, FetchState::default(), own, woken, ended);
+            assert_eq!(
+                (alone, due, (s.states[&c].1, s.states[&c].2)),
+                (false, want.0, want),
+                "{woken:?}, woken {wake}, deposits {deposits:?} s on"
+            );
+            assert!(s.in_pass.is_empty());
+        }
+    }
+
     /// The idle interval is the empty-round rule as it was: the base
     /// interval for the first three empty rounds, then doubling up to ten
     /// base intervals.
@@ -5017,8 +5144,9 @@ mod tests {
         }
     }
 
-    /// Whether `custodian`'s turn has ended on `shared`: its next time is
-    /// back in the schedule.
+    /// Whether `custodian`'s turn has ended on `shared`: no turn of it is
+    /// out, and its entry is in the schedule (also true before a turn
+    /// starts, while it is worked out).
     fn turn_ended(shared: &Mutex<Shared>, custodian: &[u8; 32]) -> bool {
         let s = lock_of(shared);
         s.states.contains_key(custodian) && !s.in_pass.contains_key(custodian)
@@ -6171,10 +6299,10 @@ mod tests {
     /// through). After it, at most one ask that the pass planned before can
     /// come, so two are wanted. A kick makes Carol due at once too, her
     /// empty rounds forgotten, but only while her entry is in the schedule
-    /// (not out for a turn, nor taken out for one being planned: review
-    /// mail-friends-10, 10.2). Her answers are empty, so from her fourth
-    /// turn her interval doubles: with them kept, she is asked once after
-    /// Dave's turn, not three times. So the kick waits, from 4.3 s to 5.2 s,
+    /// (not while a turn of hers is out: review mail-friends-10, 10.2). Her
+    /// answers are empty, so from her fourth turn her interval doubles:
+    /// with them kept, she is asked once after Dave's turn, not three
+    /// times. So the kick waits, from 4.3 s to 5.2 s,
     /// until her entry is in the schedule, looked at under the pass's lock
     /// (review mail-friends-9, N2: a kick at a set time can come while her
     /// turn is out; with one at 4.8 s, two stress runs asked her once after
@@ -8298,6 +8426,361 @@ mod tests {
         // A network change does not bring it back.
         lock_of(&shared).network_changed(at);
         assert!(!lock_of(&shared).states.contains_key(&elsewhere));
+    }
+
+    /// While it lives, `wake` runs each time a pass on this thread works a
+    /// turn out ([`PLANNING_FOR_TESTS`]).
+    struct WhilePlanned;
+
+    impl WhilePlanned {
+        fn on(wake: impl Fn(&Mutex<Shared>, &[u8; 32]) + Send + Sync + 'static) -> Self {
+            PLANNING_FOR_TESTS.with(|p| *p.borrow_mut() = Some(Arc::new(wake)));
+            Self
+        }
+    }
+
+    impl Drop for WhilePlanned {
+        fn drop(&mut self) {
+            PLANNING_FOR_TESTS.with(|p| *p.borrow_mut() = None);
+        }
+    }
+
+    /// One fetch pass of Alice at `now` / `wall`, as [`pass`] makes it (one
+    /// turn at a time, on the test's thread), whose dials go through `dial`.
+    fn pass_dialling(
+        fix: &Fix,
+        shared: &Mutex<Shared>,
+        dial: &PassDial<'_>,
+        now: Instant,
+        wall: u64,
+    ) {
+        let mut home_changed = |_: usize| {};
+        let mut io = PassIo {
+            dial,
+            want: &|_| {},
+            finds: &no_finds,
+            find_failed: &forget_nothing,
+            home_changed: &mut home_changed,
+            lan: true,
+            kick: &|_| {},
+            at_once: 1,
+            budget: &no_budget,
+        };
+        fetch_pass_with(shared, fix.dir(), &fix.alice, now, wall, &mut io);
+    }
+
+    /// Review mail-friends-10, finding 10.4: a pass took a custodian's
+    /// entry out of the schedule as it began to work its turn out, and
+    /// noted the turn as out only once it started. A wake between (a kick,
+    /// a network change, Tor coming up, an encounter, new routes, a link)
+    /// found the custodian in neither place and was lost: one that was not
+    /// due was put back with its old time and waited for it, up to its idle
+    /// interval; one that was due kept its empty rounds (and the idle-Tor
+    /// rule saw them). Now a wake while the turn is worked out does what it
+    /// does at any other time, and no more: one not due is due from the
+    /// wake on (the next look takes it: the wake rings the pass, or wakes
+    /// the fetcher), one due starts its turn as the wake left it, and a
+    /// link from one whose last round reached it still changes nothing. A
+    /// deposit between (the outbox worker left mail there) put an entry of
+    /// its own in the schedule, which the pass then wrote over; now it too
+    /// acts on the entry the turn takes.
+    #[test]
+    fn f19_a_wake_while_a_turn_is_worked_out_is_not_lost() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let fix = Fix::new(0xc4);
+        let wall = raven_core::clock::now_ms();
+        fix.uses_friends(Some(true));
+        fix.carol_offers(0, wall);
+        let base = PassTimes::now().base;
+        type Waking = fn(&mut Shared, &[u8; 32], Instant);
+        // Each wake, with whether her last round missed her (a link pulls
+        // only such a fetch forward), what it does to her entry in the
+        // schedule (makes her due with her empty rounds forgotten,
+        // `Some(true)`, or kept, `Some(false)`; or nothing, `None`), and
+        // when it makes her due: at once, or after a deposit a base
+        // interval on at the latest.
+        let at_once = Duration::ZERO;
+        let wakes: [(&str, Waking, bool, Option<bool>, Duration); 8] = [
+            (
+                "a kick",
+                |s, _, now| s.kick(now),
+                false,
+                Some(true),
+                at_once,
+            ),
+            (
+                "a network change",
+                |s, _, now| s.network_changed(now),
+                false,
+                Some(true),
+                at_once,
+            ),
+            (
+                "Tor ready",
+                |s, _, now| s.tor_ready(now),
+                false,
+                Some(true),
+                at_once,
+            ),
+            (
+                "an encounter",
+                |s, c, now| {
+                    let _ = s.encounter(c, false, now);
+                },
+                false,
+                Some(true),
+                at_once,
+            ),
+            (
+                "new routes",
+                |s, c, now| {
+                    let _ = s.seen(c, false, now);
+                },
+                false,
+                Some(false),
+                at_once,
+            ),
+            (
+                "a link after a round that missed her",
+                |s, c, now| {
+                    let _ = s.linked(c, false, now);
+                },
+                true,
+                Some(false),
+                at_once,
+            ),
+            (
+                "a link after a round that reached her",
+                |s, c, now| {
+                    let _ = s.linked(c, false, now);
+                },
+                false,
+                None,
+                at_once,
+            ),
+            (
+                "a deposit",
+                |s, c, now| s.note_deposit(c, now + BASE_INTERVAL),
+                false,
+                Some(true),
+                BASE_INTERVAL,
+            ),
+        ];
+        let t0 = Instant::now();
+        let from_t0 = |at: Instant| at.saturating_duration_since(t0);
+        let mut wrong = Vec::new();
+        // Her entry as the pass (at `t0`) looks at it: due in 5 minutes, or
+        // due now; six empty rounds either way.
+        for due in [t0 + Duration::from_secs(300), t0] {
+            for (what, wake, missed, does, on) in wakes {
+                let (shared, carol, seen) = (Mutex::default(), Carol::default(), Seen::default());
+                {
+                    let mut s = lock_of(&shared);
+                    s.states.insert(fix.carol, (FetchState::default(), due, 6));
+                    if missed {
+                        s.failures.insert(fix.carol, 1);
+                    }
+                }
+                // The wake comes at its own time, after the pass's.
+                let woke = Arc::new(Mutex::new(None::<Instant>));
+                let at = Arc::clone(&woke);
+                let planned = WhilePlanned::on(move |shared, c| {
+                    let now = Instant::now();
+                    *at.lock().unwrap() = Some(now);
+                    wake(&mut lock_of(shared), c, now);
+                });
+                pass(&fix, &shared, &carol, &seen, true, t0, wall);
+                drop(planned);
+                let Some(woke) = *woke.lock().unwrap() else {
+                    wrong.push(format!("{what}: no turn was worked out"));
+                    continue;
+                };
+                let s = lock_of(&shared);
+                // Dials, her next time (from the pass's time), her empty
+                // rounds.
+                let got = (
+                    carol.count(),
+                    from_t0(s.states[&fix.carol].1),
+                    s.states[&fix.carol].2,
+                );
+                // Her empty rounds as the wake left them.
+                let empty = if does == Some(true) { 0 } else { 6 };
+                let want = if due <= t0 {
+                    // Her turn: one more empty round.
+                    (1, idle_interval(empty + 1, base), empty + 1)
+                } else if does.is_some() {
+                    // Due from the wake on.
+                    (0, from_t0(woke) + on, empty)
+                } else {
+                    (0, from_t0(due), 6)
+                };
+                if got != want || !s.in_pass.is_empty() {
+                    wrong.push(format!(
+                        "{what}, due in {:?}: got {got:?}, want {want:?}",
+                        from_t0(due)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Review mail-friends-11 (under 10.4): the outbox worker left mail
+    /// with a mail friend while a fetch pass had that friend's turn out
+    /// (the worker's attempts run beside the pass: `deposit_with_custodians`
+    /// and the letters' `place` call [`note_deposit`]). The deposit put an
+    /// entry of its own in the schedule, which the turn's end then wrote
+    /// over: the deposit's due (a base interval on: an ACK may come back
+    /// there) was lost, and her empty rounds were not forgotten. A wake
+    /// meanwhile (new routes, a link, an encounter) found that entry, not
+    /// the turn, and was lost too. Now a deposit while her turn is out
+    /// leaves no entry of its own, and the turn's end does what the deposit
+    /// does at any other time.
+    #[test]
+    fn f19_a_deposit_while_a_turn_is_out_counts_when_it_ends() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        // The node's own times: with a lab interval in the environment (as
+        // short as 200 ms), a loaded machine could take a base interval
+        // over the pass, and a lost wake would pass for one kept.
+        let _t = Times::set(60_000, 5_000, 80_000);
+        let fix = Fix::new(0xd0);
+        let wall = raven_core::clock::now_ms();
+        fix.uses_friends(Some(true));
+        fix.carol_offers(0, wall);
+        let base = PassTimes::now().base;
+        let t0 = Instant::now();
+        let mut wrong = Vec::new();
+        // She answers; or she is not reached, and new routes come after
+        // the deposit. The deposit is due half a base interval on, sooner
+        // than her own next time after seven empty rounds; or two on, later
+        // than the wait her failure gives her.
+        assert!(idle_interval(7, base) > base / 2 && unreachable_wait(0, false, base) < base * 2);
+        for (down, by) in [(false, t0 + base / 2), (true, t0 + base * 2)] {
+            let (shared, carol) = (Mutex::default(), Carol::default());
+            carol.down.set(down);
+            lock_of(&shared)
+                .states
+                .insert(fix.carol, (FetchState::default(), t0, 6));
+            let alone = Told::<Option<bool>>::default();
+            let dial = |_: &OutboxRoute, expected: &str, frames: &[Vec<u8>]| {
+                assert_eq!(expected, hex::encode(fix.carol), "only Carol is dialled");
+                {
+                    let mut s = lock_of(&shared);
+                    s.note_deposit(&fix.carol, by);
+                    alone.set(Some(s.states.contains_key(&fix.carol)));
+                    if down {
+                        let _ = s.seen(&fix.carol, false, Instant::now());
+                    }
+                }
+                carol.dial(frames)
+            };
+            pass_dialling(&fix, &shared, &dial, t0, wall);
+            let ended = Instant::now();
+            let s = lock_of(&shared);
+            let (due, empty) = (s.states[&fix.carol].1, s.states[&fix.carol].2);
+            // Reached: the deposit's due. Not reached and woken: due at
+            // once (by the time the pass ended), before her own next time,
+            // which a lost wake would leave (from `t0`, the wait her failure
+            // gives her). Its empty rounds forgotten either way.
+            let on_time = if down {
+                due <= ended && due < t0 + unreachable_wait(0, false, base)
+            } else {
+                due == by
+            };
+            if !on_time
+                || empty != 0
+                || alone.get() != Some(false)
+                || carol.count() != 1
+                || !s.in_pass.is_empty()
+            {
+                wrong.push(format!(
+                    "down {down}: due in {:?} (pass ended {:?} on), empty {empty}, an entry of \
+                     its own while her turn was out {:?}, dials {}",
+                    due.saturating_duration_since(t0),
+                    ended.saturating_duration_since(t0),
+                    alone.get(),
+                    carol.count()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Finding 10.4 where several mail friends are asked at the same time
+    /// ([`Pass::ask_at_once`], whose looks work the turns out on the pass's
+    /// thread): a kick while Dave's turn is worked out, five minutes before
+    /// he is due, makes him due, and a later look of the same pass asks
+    /// him (the kick rang it) while Carol's dial is still out (it waits for
+    /// his, 10 s at most), whichever of the two comes first by key (review
+    /// custody-lost-wakes, 7). Before, the kick found him in neither place,
+    /// and he waited for his old time.
+    #[test]
+    fn f19_a_kick_while_a_turn_is_worked_out_is_taken_in_the_same_pass() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        for dave_leads in [true, false] {
+            let (fix, wall) = two_friends(dave_leads);
+            let shared: Mutex<Shared> = Mutex::default();
+            let t0 = Instant::now();
+            lock_of(&shared).states.insert(
+                fix.dave,
+                (FetchState::default(), t0 + Duration::from_secs(300), 6),
+            );
+            let (carol, dave) = (Carol::default(), Carol::default());
+            // One kick, the first time his turn is worked out.
+            let kicked = Arc::new(Mutex::new(false));
+            let once = Arc::clone(&kicked);
+            let him = fix.dave;
+            let planned = WhilePlanned::on(move |shared, c| {
+                let mut once = once.lock().unwrap();
+                if *c == him && !*once {
+                    *once = true;
+                    lock_of(shared).kick(Instant::now());
+                }
+            });
+            let carol_saw_him = Told::<Option<bool>>::default();
+            pass_at_once(
+                &fix,
+                &shared,
+                (t0, wall),
+                ASKED_AT_ONCE,
+                &no_finds,
+                &forget_nothing,
+                &|who, _, frames| match who {
+                    "dave" => dave.dial(frames),
+                    "carol" => {
+                        carol_saw_him.set(Some(wait_until(|| dave.count() > 0)));
+                        carol.dial(frames)
+                    }
+                    _ => Err(format!("{who} dialled")),
+                },
+            );
+            drop(planned);
+            let s = lock_of(&shared);
+            // The kick, whether Dave was dialled while Carol's dial was
+            // out, the dials to each, his empty rounds (the kick forgot
+            // them, and his turn had one), and no turn out.
+            assert_eq!(
+                (
+                    *kicked.lock().unwrap(),
+                    carol_saw_him.get(),
+                    carol.count(),
+                    dave.count(),
+                    s.states.get(&fix.dave).map(|(_, _, empty)| *empty),
+                    s.in_pass.is_empty()
+                ),
+                (true, Some(true), 1, 1, Some(1), true),
+                "Dave first by key: {dave_leads}"
+            );
+        }
     }
 
     /// Phase 5 P5.33 (custody on a nearby encounter): with the lab gates on,
