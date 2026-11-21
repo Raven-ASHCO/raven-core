@@ -1551,6 +1551,15 @@ impl Bubble<'_> {
         }
     }
 
+    /// The row holds an attachment: its body is the attachment's line of
+    /// words ("Photo"), not text. A send of this session is always text.
+    pub(super) fn attachment(&self) -> bool {
+        match self {
+            Bubble::Row(row) => row.view.attachment,
+            Bubble::Pending(_) => false,
+        }
+    }
+
     /// When the sender's computer made it (for a send of this session, this
     /// one's clock at Enter).
     pub(super) fn created_at_ms(&self) -> u64 {
@@ -4025,6 +4034,14 @@ impl App {
             // raven-node knows a message by its id only.
             actions.try_now = false;
             actions.stop = false;
+        }
+        if bubble.attachment() {
+            // Sending again sends the row's text as a new message, and an
+            // attachment's row holds only its line of words ("Photo"): the
+            // friend would get that word, not the photo. raven-node can
+            // still try the message itself now, or stop trying it.
+            actions.send_again = false;
+            actions.send_again_anyway = false;
         }
         Some(TickView {
             since: self
@@ -13731,6 +13748,60 @@ mod tests {
             }),
         );
         assert!(app.toasts_for_tests().contains(&DELIVERED_FIRST_TOAST));
+    }
+
+    /// A row that holds an attachment shows its line of words ("Photo").
+    /// Sending again sends a row's text as a new message, so no key offers
+    /// it for such a row: the friend would get the word, not the photo.
+    #[test]
+    fn an_attachment_row_is_never_sent_again_as_text() {
+        for delivery in ["expired", "cancelled"] {
+            // Typed text that ended may go again, after the warning.
+            let typed = testkit::row(7, true, delivery, 0, "Photo");
+            let mut app = composing(&[(1, typed.clone())]);
+            assert!(matches!(newest(&app), Some(Tick::Ended { .. })));
+            assert_eq!(
+                newest_view(&app).1,
+                Actions {
+                    send_again_anyway: true,
+                    ..Actions::default()
+                },
+                "{delivery}"
+            );
+            testkit::press(&mut app, KeyCode::Tab);
+            testkit::press(&mut app, KeyCode::Enter);
+            assert!(
+                testkit::screen_text(&testkit::render(&app, 100, 30)).contains("Send again anyway")
+            );
+            testkit::press(&mut app, KeyCode::Char('s'));
+            let cmds = testkit::press(&mut app, KeyCode::Char('y'));
+            assert!(
+                matches!(testkit::send_job(&cmds), Some((_, text)) if text == "Photo"),
+                "{delivery}"
+            );
+
+            // The row of a photo that ended: nothing sends its word.
+            let photo = RowView {
+                attachment: true,
+                ..typed
+            };
+            let mut app = composing(&[(1, photo)]);
+            assert!(matches!(newest(&app), Some(Tick::Ended { .. })));
+            assert_eq!(newest_view(&app).1, Actions::default(), "{delivery}");
+            testkit::press(&mut app, KeyCode::Tab);
+            assert!(testkit::press(&mut app, KeyCode::Char('r')).is_empty());
+            testkit::press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.overlays(), [Overlay::Message(_)]));
+            let shown = testkit::screen_text(&testkit::render(&app, 100, 30));
+            assert!(shown.contains("Photo"), "{shown}");
+            assert!(!shown.contains("Send again"), "{shown}");
+            for key in ['r', 's', 'y'] {
+                let cmds = testkit::press(&mut app, KeyCode::Char(key));
+                assert_eq!(testkit::send_job(&cmds), None, "{delivery} {key}");
+            }
+            assert!(matches!(app.overlays(), [Overlay::Message(_)]));
+            assert!(app.sends().is_empty(), "{delivery}");
+        }
     }
 
     #[test]

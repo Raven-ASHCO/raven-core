@@ -285,6 +285,10 @@ pub(super) struct RowView {
     /// body is the first text, which never changes
     /// (`raven_core::ChatHistoryEntry::id_conflict`).
     pub(super) id_conflict: bool,
+    /// The row holds an attachment (a photo, a voice message or a file):
+    /// `body` is its line of words ("Photo"), which nobody typed and which
+    /// is never sent as text (`bridge::load_history`).
+    pub(super) attachment: bool,
 }
 
 /// Every friend's conversation, by key (`pub_hex`, lower case), each in the
@@ -788,9 +792,9 @@ impl Controller {
         self.identity()?;
         let hidden = hidden::load_set(&self.data_dir);
         let mut conversations = Conversations::new();
-        for entry in bridge::load_history(&self.data_dir)?
+        for (entry, attachment) in bridge::load_history(&self.data_dir)?
             .into_iter()
-            .filter(|entry| !hidden::hides(&hidden, &entry.message_id_hex))
+            .filter(|(entry, _)| !hidden::hides(&hidden, &entry.message_id_hex))
         {
             conversations
                 .entry(entry.peer_pub_hex.to_ascii_lowercase())
@@ -807,6 +811,7 @@ impl Controller {
                         entry.body
                     },
                     id_conflict: entry.id_conflict && entry.direction != "out",
+                    attachment,
                 });
         }
         Ok(conversations)
@@ -3750,6 +3755,65 @@ mod tests {
             stored_at_ms: None,
             id_conflict: false,
         }
+    }
+
+    /// A row that holds an attachment says its line of words and is marked
+    /// as one: nobody typed those words. The same word typed is text, and an
+    /// offer this Raven cannot open is a sentence of words, as before.
+    #[test]
+    fn a_row_that_holds_an_attachment_is_marked() {
+        use raven_core::attachment::blob::{Key, Shape};
+        use raven_core::attachment::offer::{BlobRef, Kind, Offer};
+        let (dir, controller) = profile();
+        let (bob, _) = someone(0xB0, "");
+        let photo = |n: u8, caption: &str| {
+            let blob = BlobRef {
+                shape: Shape::of(200_000).expect("a shape"),
+                key: Key::from_bytes([n; 32]),
+                root: [n; 32],
+            };
+            Offer::photo(blob, caption, 800, 600, &[1, 2, 3]).expect("a photo")
+        };
+        let offer = photo(4, "").encode().expect("an offer");
+        for e in [
+            entry(&bob.pub_hex, 1, "out", 1_000, "Photo"),
+            entry(
+                &bob.pub_hex,
+                2,
+                "out",
+                2_000,
+                &photo(2, "the view from here").stored().encode(),
+            ),
+            entry(
+                &bob.pub_hex,
+                3,
+                "in",
+                3_000,
+                &photo(3, "").stored().encode(),
+            ),
+            entry(&bob.pub_hex, 4, "in", 4_000, &offer),
+        ] {
+            ChatHistory::append_persisted(dir.path(), e).expect("a row");
+        }
+        let update = raven_core::attachment::shown::update_words(Kind::Photo, "");
+        let history = controller.load_history().expect("the history");
+        let rows: Vec<(bool, &str, bool)> = history[&bob.pub_hex]
+            .iter()
+            .map(|row| (row.outgoing, row.body.as_str(), row.attachment))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (true, "Photo", false),
+                (true, "Photo", true),
+                (false, "Photo", true),
+                (false, update.as_str(), false),
+            ]
+        );
+        // No text under the reserved prefix reaches a screen.
+        assert!(history[&bob.pub_hex]
+            .iter()
+            .all(|row| !row.body.contains("RVNATT/")));
     }
 
     #[test]

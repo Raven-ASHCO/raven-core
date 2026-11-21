@@ -1433,13 +1433,37 @@ pub(super) fn history_path(data_dir: &Path) -> PathBuf {
     raven_core::chat_history::history_path(data_dir)
 }
 
+/// The chat history's rows as [`load_history`] gives them: each with
+/// whether it holds an attachment this Raven keeps (a photo, a voice message
+/// or a file). The body of such a row is the attachment's line of words
+/// ("Photo"), as every chat view shows it: it is not text anyone typed, and
+/// it must never be sent as text.
+pub(super) type HistoryRows = Vec<(ChatHistoryEntry, bool)>;
+
 /// The profile's chat history, both directions, in the order it was written
 /// (raven-core's `ChatHistory::load`, as `ash messages` reads it). It takes
 /// the history's lock and creates its lock file, so only once the identity
 /// exists. An unreadable history is an error, never an empty one.
-pub(super) fn load_history(data_dir: &Path) -> Result<Vec<ChatHistoryEntry>, String> {
+pub(super) fn load_history(data_dir: &Path) -> Result<HistoryRows, String> {
+    use raven_core::attachment::shown::{shown, Shown};
     ChatHistory::load(data_dir)
-        .map(|history| history.shown().entries)
+        .map(|history| {
+            // A row that holds an attachment comes with its stored form
+            // (`shown_with_attachments`); its words are worked out here as
+            // `ChatHistory::shown` works them out.
+            history
+                .shown_with_attachments()
+                .entries
+                .into_iter()
+                .map(|mut entry| match shown(&entry.body, &entry.peer_petname) {
+                    Shown::Words(words) => {
+                        entry.body = words;
+                        (entry, true)
+                    }
+                    Shown::Text | Shown::Hidden => (entry, false),
+                })
+                .collect()
+        })
         .map_err(|e| sanitize_terminal_line(&e.to_string()))
 }
 
@@ -3474,7 +3498,7 @@ mod tests {
         );
         let left = load_history(dd).expect("the history");
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].peer_pub_hex, carol.pub_hex);
+        assert_eq!(left[0].0.peer_pub_hex, carol.pub_hex);
         assert!(!dd
             .join(raven_core::indexed_session_store::INDEXED_SESSION_METADATA_FILE)
             .exists());

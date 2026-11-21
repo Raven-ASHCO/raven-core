@@ -136,6 +136,7 @@ mod tests {
                 delivery: delivery.into(),
                 body: "hi".into(),
                 id_conflict: false,
+                attachment: false,
             },
             seen_at_start: true,
             touched: None,
