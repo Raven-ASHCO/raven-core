@@ -1,0 +1,594 @@
+//! `profile.move {step, to, group}` (Keep watch's lab, iOS debug builds
+//! only): this engine's profile (`RAVEN_DATA_DIR`, in the app's container)
+//! moved to `to`, the same place below the folder of the app group the app
+//! shares with its tunnel, its keychain items into the access group `group`
+//! (that app group's name), so that the tunnel's node opens it (raven-core
+//! `profile_move`; docs/IOS.md 8.2). `step` is `state`, `move`, `finish`
+//! (removes the old copy: no way back after it) or `undo`.
+//!
+//! The app calls it first thing in a launch of its own, before any other op
+//! has opened the profile. While a step runs, and once the profile is not in
+//! its old place any more (halfway, moved or finished), this engine refuses
+//! every op but this one and `app.info`: the profile is no longer where it
+//! looks. That holds in a later launch too (iOS): the folders say so
+//! (`profile_move::old_place_left`), and what the move leaves in the old
+//! place lets no profile be made there.
+//!
+//! And on iOS every op of an engine whose profile is in an app group's
+//! folder (the tunnel's node's, the app as its client) holds the move's
+//! lock, shared, while it runs, and runs only where the profile's folder is
+//! ([`in_use`]): no step of a move runs under an op, and no op makes the
+//! folder anew once an undo took the profile back.
+//!
+//! The answer: `{stage, files, bytes, keys_copied, keys_already,
+//! keys_removed}`, numbers and the stage only (no path, no key, no group).
+
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::engine::Inner;
+use crate::envelope::{code, ApiError, Args, OpResult};
+
+const OP: &str = "profile.move";
+
+/// What an engine knows of its profile's move (one per engine).
+pub(crate) struct Moved {
+    /// The profile is not in its old place: a step of this engine moved it
+    /// or runs now; on iOS also a move of an earlier launch, read from the
+    /// folders at the first op.
+    away: AtomicBool,
+    #[cfg(unix)]
+    looked: std::sync::Once,
+    /// The app group's folder the profile lies in, asked once (`None` in
+    /// it: in none).
+    #[cfg(unix)]
+    group_root: std::sync::OnceLock<Option<PathBuf>>,
+}
+
+impl Default for Moved {
+    fn default() -> Self {
+        Self {
+            away: AtomicBool::new(false),
+            #[cfg(unix)]
+            looked: std::sync::Once::new(),
+            #[cfg(unix)]
+            group_root: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// A step of a move that may change the folders runs in this process: no
+/// engine of the process opens a profile meanwhile (a second engine on the
+/// profile would not know of the first one's step otherwise).
+static STEP_RUNS: AtomicBool = AtomicBool::new(false);
+
+impl Moved {
+    /// Whether this engine's profile is no longer in its old place: every
+    /// op but [`OP`] and `app.info` is refused ([`moved_away_error`]).
+    pub(crate) fn away(&self) -> bool {
+        self.away.load(Ordering::SeqCst)
+    }
+}
+
+/// A unit test's stand-in for iOS, on its own thread: a folder that counts
+/// as an app group's, and the look at the folders that only iOS takes.
+#[cfg(all(test, unix))]
+mod seam {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static LOOK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn set(root: Option<&Path>, look: bool) {
+        ROOT.with(|r| *r.borrow_mut() = root.map(Path::to_path_buf));
+        LOOK.with(|l| l.set(look));
+    }
+
+    pub(super) fn root_for(dir: &Path) -> Option<PathBuf> {
+        ROOT.with(|r| r.borrow().clone())
+            .filter(|root| dir.starts_with(root))
+    }
+
+    pub(super) fn looks() -> bool {
+        LOOK.with(Cell::get)
+    }
+}
+
+#[cfg(all(not(test), unix))]
+mod seam {
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn root_for(_dir: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    pub(super) fn looks() -> bool {
+        false
+    }
+}
+
+/// Every op but [`OP`] and `app.info` once the profile left its old place.
+/// iOS: the folders are looked at once, at the first such op, for a move of
+/// an earlier launch (`profile_use::old_place_left`). Not elsewhere: there
+/// a folder beside a profile that merely ends in `.kept` closes nothing.
+pub(crate) fn refused_after_the_move(inner: &Inner, op: &str) -> bool {
+    if matches!(op, OP | "app.info") {
+        return false;
+    }
+    #[cfg(unix)]
+    if cfg!(target_os = "ios") || seam::looks() {
+        inner.moved.looked.call_once(|| {
+            if inner
+                .data_dir()
+                .is_ok_and(raven_core::profile_use::old_place_left)
+            {
+                inner.moved.away.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+    refused_when(inner.moved.away() || STEP_RUNS.load(Ordering::SeqCst), op)
+}
+
+fn refused_when(moved: bool, op: &str) -> bool {
+    moved && !matches!(op, OP | "app.info")
+}
+
+pub(crate) fn moved_away_error(op: &str) -> ApiError {
+    ApiError::of(
+        code::PROFILE_UNREADABLE,
+        format!("{op}: this profile moved into the app group's folder"),
+    )
+}
+
+/// The app group's folder that `dir` lies in (iOS only, and a test's
+/// stand-in).
+#[cfg(unix)]
+fn group_root(dir: &Path) -> Option<PathBuf> {
+    seam::root_for(dir).or_else(|| raven_core::paths::ios_app_group_root(dir))
+}
+
+/// An op begins on this engine's profile ([`in_use_as`], with what this
+/// engine is).
+#[cfg(unix)]
+pub(crate) fn in_use(
+    inner: &Inner,
+    op: &str,
+) -> Result<Option<raven_core::profile_use::InUse>, ApiError> {
+    in_use_as(inner, op, crate::node::node_elsewhere())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn in_use(_inner: &Inner, _op: &str) -> Result<Option<()>, ApiError> {
+    Ok(None)
+}
+
+/// An op begins on this engine's profile. In an app group's folder it runs
+/// only where the profile's folder is (it would make the folder anew once
+/// an undo took the profile back), and:
+/// - the engine that hosts the node there (the tunnel's) holds the move's
+///   lock, shared, until what this returns is dropped: no step of a move
+///   runs under its op, and none of its ops under a step
+///   (`profile_use::in_use_under`; a step is waited for a moment);
+/// - the app as that node's client (`client`) holds nothing: no step runs
+///   beside it (a step is a launch of that same app), and iOS ends a
+///   suspended app that holds a lock in the group's folder;
+/// - `node.stop` holds nothing in either: a step must not hold a stop off.
+///
+/// Refused as `PROFILE_UNREADABLE` (the profile is being moved, or is not
+/// there). `Ok(None)`: nothing to hold (not a profile in a group's folder,
+/// or an op that opens none).
+#[cfg(unix)]
+fn in_use_as(
+    inner: &Inner,
+    op: &str,
+    client: bool,
+) -> Result<Option<raven_core::profile_use::InUse>, ApiError> {
+    use raven_core::profile_use::{in_use_under, NotNow, CALL_WAIT};
+    // The move's own op, and what opens no profile.
+    if matches!(op, OP | "app.info") {
+        return Ok(None);
+    }
+    let Ok(dir) = inner.data_dir() else {
+        return Ok(None);
+    };
+    let Some(root) = inner.moved.group_root.get_or_init(|| group_root(dir)) else {
+        return Ok(None);
+    };
+    let not_now = |why: NotNow| {
+        let code = if why == NotNow::Lock {
+            code::INTERNAL
+        } else {
+            code::PROFILE_UNREADABLE
+        };
+        ApiError::of(code, format!("{op}: {}", why.words()))
+    };
+    // The node's stop holds nothing either: a step must not hold it off (a
+    // node that cannot be stopped runs on). As every op, it runs only where
+    // the folder is (its way through the engine could make the folder).
+    if client || op == "node.stop" {
+        return if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            Ok(None)
+        } else {
+            Err(not_now(NotNow::NotThere))
+        };
+    }
+    in_use_under(root, dir, CALL_WAIT)
+        .map(Some)
+        .map_err(not_now)
+}
+
+fn text<'a>(args: &'a Args, key: &str) -> Result<&'a str, ApiError> {
+    args.get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::bad_request(format!("{OP}: \"{key}\" is missing")))
+}
+
+impl Inner {
+    pub(crate) fn profile_move(&self, args: &Args) -> OpResult {
+        let step = text(args, "step")?;
+        let to = std::path::PathBuf::from(text(args, "to")?);
+        let group = text(args, "group")?;
+        if !matches!(step, "state" | "move" | "finish" | "undo") {
+            return Err(ApiError::bad_request(format!(
+                "{OP}: \"step\" is state, move, finish or undo"
+            )));
+        }
+        // A client of the tunnel's node never moves the profile it reads.
+        if crate::node::node_elsewhere() {
+            return Err(ApiError::of(
+                code::NOT_AVAILABLE_YET,
+                format!("{OP}: not as the client of Keep watch's node"),
+            ));
+        }
+        let from = self.data_dir()?.to_path_buf();
+        move_here(&self.moved, &from, &to, step, group)
+    }
+}
+
+/// [`Moved::away`] after a step: `was` before it, `changes` for a step that
+/// may change the folders (not `state`), `untouched` as the folders say now
+/// (`profile_move::untouched`; `None`: they cannot be told). The profile
+/// away: set. In its old place (or none at all): what a changing step had
+/// set for its own length is taken back (an undo opens the profile again),
+/// and `state` changes nothing. Not to be told: as it was.
+#[cfg(any(test, all(target_os = "ios", debug_assertions)))]
+fn flag_after(was: bool, changes: bool, untouched: Option<bool>) -> bool {
+    match untouched {
+        Some(false) => true,
+        Some(true) if changes => false,
+        Some(true) | None => was,
+    }
+}
+
+#[cfg(all(target_os = "ios", debug_assertions))]
+fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
+    use raven_core::profile_move::{self as pm, MoveError};
+    use serde_json::json;
+    // One step at a time in this process, so that the flag is one step's.
+    static STEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
+    let was = moved.away();
+    let changes = step != "state";
+    // No other op while a step runs, of this engine or another of the
+    // process; taken back when the step ends, however it ends.
+    struct Runs;
+    impl Drop for Runs {
+        fn drop(&mut self) {
+            STEP_RUNS.store(false, Ordering::SeqCst);
+        }
+    }
+    let _runs = changes.then(|| {
+        moved.away.store(true, Ordering::SeqCst);
+        STEP_RUNS.store(true, Ordering::SeqCst);
+        Runs
+    });
+    let done = match step {
+        "move" => pm::move_profile(from, to, group),
+        "finish" => pm::finish(from, to, group),
+        "undo" => pm::undo(from, to, group),
+        _ => pm::stage(from, to).map(|stage| pm::Report {
+            stage,
+            files: 0,
+            bytes: 0,
+            copied: 0,
+            already: 0,
+            removed: 0,
+        }),
+    };
+    moved.away.store(
+        flag_after(was, changes, pm::untouched(from, to)),
+        Ordering::SeqCst,
+    );
+    match done {
+        Ok(report) => Ok(json!({
+            "stage": report.stage.as_str(),
+            "files": report.files,
+            "bytes": report.bytes,
+            "keys_copied": report.copied,
+            "keys_already": report.already,
+            "keys_removed": report.removed,
+        })),
+        Err(MoveError::Refused(why)) => Err(ApiError::of(
+            code::BAD_REQUEST,
+            format!("{OP} {step}: refused: {why}"),
+        )),
+        Err(MoveError::Stopped(why)) => Err(ApiError::internal(format!(
+            "{OP} {step}: stopped, run it again: {why}"
+        ))),
+    }
+}
+
+#[cfg(not(all(target_os = "ios", debug_assertions)))]
+fn move_here(_moved: &Moved, _from: &Path, _to: &Path, _step: &str, _group: &str) -> OpResult {
+    Err(ApiError::of(
+        code::NOT_AVAILABLE_YET,
+        format!("{OP}: Keep watch's lab, in debug builds for iOS only"),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Inner;
+    use serde_json::{json, Value};
+
+    /// Once the profile left, only the move itself and what this build is
+    /// still answer; before, everything does.
+    #[test]
+    fn after_the_move_only_the_move_and_app_info_answer() {
+        for op in [
+            "profile.state",
+            "identity.me",
+            "node.start",
+            "messages.send",
+            "no.such",
+        ] {
+            assert!(refused_when(true, op), "{op}");
+            assert!(!refused_when(false, op), "{op}");
+        }
+        for op in [OP, "app.info"] {
+            assert!(!refused_when(true, op), "{op}");
+        }
+        assert_eq!(
+            moved_away_error("identity.me").code,
+            code::PROFILE_UNREADABLE
+        );
+    }
+
+    /// The flag after a step, by what the folders say.
+    #[test]
+    fn the_flag_follows_the_folders_after_a_step() {
+        // The profile away: set, whatever the step and whatever it was.
+        for (was, changes) in [(false, true), (false, false), (true, true), (true, false)] {
+            assert!(flag_after(was, changes, Some(false)));
+        }
+        // In its old place after a changing step (an undo, a move refused
+        // with nothing changed): open again.
+        assert!(!flag_after(false, true, Some(true)));
+        assert!(!flag_after(true, true, Some(true)));
+        // `state` changes nothing; nor does a step whose places cannot be
+        // told (a folder they should lie in is missing).
+        for was in [false, true] {
+            assert_eq!(flag_after(was, false, Some(true)), was);
+            assert_eq!(flag_after(was, false, None), was);
+            assert_eq!(flag_after(was, true, None), was);
+        }
+    }
+
+    /// Off iOS (or in a release build) the op is not there; a request
+    /// without its arguments or with another step is refused first.
+    #[test]
+    fn the_move_is_a_lab_of_ios_debug_builds() {
+        let inner = Inner::new(Err("no profile in this test".into()));
+        let call = |args: Value| -> Value {
+            inner.handle(&json!({"v": 1, "op": OP, "args": args}).to_string())
+        };
+        let code_of = |answer: &Value| answer["error"]["code"].as_str().unwrap_or("").to_owned();
+        let full = json!({"step": "state", "to": "/x/y", "group": "group.app.test"});
+        assert_eq!(
+            code_of(&call(full)),
+            code::PROFILE_UNREADABLE,
+            "no profile here"
+        );
+        for args in [
+            json!({"to": "/x/y", "group": "g"}),
+            json!({"step": "move", "group": "g"}),
+            json!({"step": "move", "to": "/x/y"}),
+            json!({"step": "copy", "to": "/x/y", "group": "g"}),
+        ] {
+            assert_eq!(code_of(&call(args.clone())), code::BAD_REQUEST, "{args}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let answer = inner.handle(
+            &json!({"v": 1, "op": OP, "args": {"step": "move", "to": "/x/y", "group": "g"}})
+                .to_string(),
+        );
+        assert_eq!(code_of(&answer), code::NOT_AVAILABLE_YET);
+        assert!(!inner.moved.away());
+    }
+
+    /// A folder that stands for an app group's on this thread, the look at
+    /// the folders that iOS takes, and both off again when it goes.
+    #[cfg(unix)]
+    struct AsIos {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl AsIos {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join("Containers/Shared/AppGroup/1B2C3D4E-5F60-7182-93A4-B5C6D7E8F9A0");
+            std::fs::create_dir_all(root.join("Library")).unwrap();
+            seam::set(Some(&root), true);
+            Self { _dir: dir, root }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for AsIos {
+        fn drop(&mut self) {
+            seam::set(None, false);
+        }
+    }
+
+    #[cfg(unix)]
+    fn ask(inner: &Inner, op: &str) -> (String, String) {
+        let answer = inner.handle(&json!({"v": 1, "op": op, "args": {}}).to_string());
+        let error = &answer["error"];
+        (
+            error["code"].as_str().unwrap_or("").to_owned(),
+            error["detail"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn alone(lock: &std::fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a file descriptor this test owns.
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// Every op of an engine on a profile in an app group's folder goes
+    /// through the move's lock: none runs where the profile's folder is not
+    /// (and none makes it), none while a step of a move holds the lock, and
+    /// what is said names no folder. `app.info` opens no profile and
+    /// answers all the same.
+    #[cfg(unix)]
+    #[test]
+    fn an_op_on_a_group_profile_goes_through_the_moves_lock() {
+        use raven_core::profile_use::{open_lock, CALL_WAIT, MOVE_LOCK};
+        let ios = AsIos::new();
+        let profile = ios.root.join("Library/Raven");
+        let inner = Inner::new(Ok(profile.clone()));
+        for op in [
+            "identity.me",
+            "profile.state",
+            "contacts.list",
+            "events.poll",
+            "node.stop",
+        ] {
+            let (code, detail) = ask(&inner, op);
+            assert_eq!(code, code::PROFILE_UNREADABLE, "{op}");
+            assert!(
+                detail.contains("not in the app group's folder"),
+                "{op}: {detail}"
+            );
+            assert!(
+                !detail.contains(ios.root.to_str().unwrap()),
+                "{op}: {detail}"
+            );
+        }
+        assert!(!profile.exists(), "no op made the folder");
+        let info = inner.handle(&json!({"v": 1, "op": "app.info", "args": {}}).to_string());
+        assert_eq!(info["ok"], true);
+        // The folder there and a step holding the lock: waited for a
+        // moment, then refused as being moved.
+        std::fs::create_dir(&profile).unwrap();
+        let step = open_lock(&ios.root.join(MOVE_LOCK)).unwrap();
+        assert!(alone(&step));
+        let began = std::time::Instant::now();
+        let (code, detail) = ask(&inner, "contacts.list");
+        assert_eq!(code, code::PROFILE_UNREADABLE);
+        assert!(detail.contains("being moved"), "{detail}");
+        assert!(began.elapsed() >= CALL_WAIT - std::time::Duration::from_millis(100));
+        drop(step);
+        // The lock free: the op runs (whatever it then says is its own).
+        let (_, detail) = ask(&inner, "contacts.list");
+        assert!(
+            !detail.contains("moved") && !detail.contains("folder"),
+            "{detail}"
+        );
+    }
+
+    /// The engine that hosts the node holds the move's lock, shared, for as
+    /// long as its op runs; the app as that node's client holds nothing in
+    /// the group's folder, and runs only where the profile's folder is.
+    #[cfg(unix)]
+    #[test]
+    fn the_nodes_engine_holds_the_lock_and_its_client_holds_none() {
+        use raven_core::profile_use::{open_lock, MOVE_LOCK};
+        let ios = AsIos::new();
+        let profile = ios.root.join("Library/Raven");
+        let inner = Inner::new(Ok(profile.clone()));
+        let step = open_lock(&ios.root.join(MOVE_LOCK)).unwrap();
+        assert!(in_use_as(&inner, "contacts.list", true).is_err());
+        assert!(in_use_as(&inner, "contacts.list", false).is_err());
+        assert!(!profile.exists());
+        std::fs::create_dir(&profile).unwrap();
+        // The client: nothing held, a step's lock is free to take.
+        let client = in_use_as(&inner, "contacts.list", true).unwrap();
+        assert!(client.is_none() && alone(&step));
+        // SAFETY: a file descriptor this test owns.
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&step), libc::LOCK_UN) };
+        // The node's engine: held while the op runs, free after it.
+        let held = in_use_as(&inner, "contacts.list", false).unwrap();
+        assert!(held.is_some() && !alone(&step));
+        drop(held);
+        assert!(alone(&step));
+        // Neither `profile.move` nor `app.info` holds it, nor the node's
+        // stop (a step must not hold that off).
+        for op in [OP, "app.info", "node.stop"] {
+            assert!(in_use_as(&inner, op, false).unwrap().is_none(), "{op}");
+        }
+        // A profile outside the group's folder is not held this way.
+        let outside = tempfile::tempdir().unwrap();
+        let other = Inner::new(Ok(outside.path().join("Raven")));
+        assert!(in_use_as(&other, "contacts.list", false).unwrap().is_none());
+    }
+
+    /// iOS looks at the folders at an engine's first op: a profile whose
+    /// place a move of an earlier launch left (its kept folder beside it)
+    /// answers no op but the move's own and `app.info`, and nothing is made
+    /// in its place. Off iOS no such look is taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_place_a_move_left_is_not_opened_in_a_later_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("Raven");
+        std::fs::create_dir(dir.path().join("Raven.kept")).unwrap();
+        // Off iOS: the folder beside it closes nothing.
+        let desktop = Inner::new(Ok(place.clone()));
+        let (_, detail) = ask(&desktop, "contacts.list");
+        assert!(!detail.contains("moved"), "{detail}");
+        assert!(!desktop.moved.away());
+        // As iOS (this thread): refused, by every op that opens a profile.
+        let _ios = AsIos::new();
+        let before: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let inner = Inner::new(Ok(place.clone()));
+        for op in ["contacts.list", "identity.me", "node.start"] {
+            let (code, detail) = ask(&inner, op);
+            assert_eq!(code, code::PROFILE_UNREADABLE, "{op}");
+            assert!(
+                detail.contains("moved into the app group's folder"),
+                "{op}: {detail}"
+            );
+        }
+        assert!(inner.moved.away());
+        let info = inner.handle(&json!({"v": 1, "op": "app.info", "args": {}}).to_string());
+        assert_eq!(info["ok"], true);
+        let after: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "nothing was made beside the kept folder"
+        );
+    }
+}

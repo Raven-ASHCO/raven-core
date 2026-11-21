@@ -2094,6 +2094,81 @@ fn ensure_private_data_dir(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The instance lock of a profile in an iOS app group's folder (the tunnel's
+/// node, Keep watch), taken before the embedded node's start touches the
+/// profile ([`lock_early`]) and handed to [`run_inproc_server`] here: a
+/// profile move (`raven_core::profile_move`) and the start never meet half
+/// way. The path is the lock's; the number names the start it was taken
+/// for.
+#[cfg(all(unix, feature = "embedded"))]
+static EARLY_LOCK: std::sync::Mutex<Option<(PathBuf, std::fs::File, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// The tests of the early lock, one at a time (it is one per process).
+#[cfg(all(test, unix, feature = "embedded"))]
+pub(crate) static EARLY_LOCK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes `data_dir`'s instance lock now, for its server to take over
+/// ([`acquire_instance_lock`]). The number it gives names this start:
+/// [`drop_early_lock`] with it lets go of a lock no server took (the node's
+/// thread calls it when it ends, so the lock is its thread's for as long as
+/// that lives). Refused while an earlier start's lock still waits for its
+/// thread. Says nothing of the place: in an app group it names the group's
+/// folder.
+#[cfg(all(unix, feature = "embedded"))]
+pub(crate) fn lock_early(data_dir: &Path) -> Result<u64, &'static str> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A node that just stopped may still be letting go of the lock (as long
+    // as the start that follows used to take before it asked for it).
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+    let waits = "an earlier start of a node here has not ended yet: not started";
+    let held = "another raven-node, or a move of this profile, has it open: not started";
+    if EARLY_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+    {
+        return Err(waits);
+    }
+    let path = raven_core::ipc::instance_lock_path(&socket_path(data_dir));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|_| "this profile's instance lock could not be opened: not started")?;
+    let until = std::time::Instant::now() + WAIT;
+    // SAFETY: a file descriptor this function owns.
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if std::time::Instant::now() >= until {
+            return Err(held);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut early = EARLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if early.is_some() {
+        return Err(waits);
+    }
+    let start = STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    *early = Some((path, file, start));
+    Ok(start)
+}
+
+/// Lets go of the lock [`lock_early`] took for the start `start`, if no
+/// server took it over (and no later start's).
+#[cfg(all(unix, feature = "embedded"))]
+pub(crate) fn drop_early_lock(start: u64) {
+    let mut early = EARLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if early.as_ref().is_some_and(|(_, _, of)| *of == start) {
+        early.take();
+    }
+}
+
 /// Single-instance lock next to the socket, held for the server's lifetime
 /// (the kernel drops it on exit, so a crash never leaves it stuck).
 #[cfg(unix)]
@@ -2101,6 +2176,15 @@ fn acquire_instance_lock(sock: &Path) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let path = raven_core::ipc::instance_lock_path(sock);
+    #[cfg(feature = "embedded")]
+    {
+        let mut early = EARLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if early.as_ref().is_some_and(|(held, _, _)| *held == path) {
+            if let Some((_, file, _)) = early.take() {
+                return Ok(file);
+            }
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2460,6 +2544,70 @@ pub async fn client_ping(sock: &Path) -> Result<IpcResponse, String> {
 mod tests {
     use super::*;
     use raven_core::ipc::{IpcRequest, IpcResponse, IPC_VERSION};
+
+    /// Keep watch: the instance lock of a profile in an app group's folder
+    /// is taken before the embedded node's start touches the profile
+    /// (`lock_early`): refused while another holds it (a move of the
+    /// profile, another node), handed to the node's server once, and let go
+    /// of when no server took it.
+    #[cfg(all(unix, feature = "embedded"))]
+    #[test]
+    fn the_early_instance_lock_is_handed_to_the_server_once() {
+        use std::os::fd::AsRawFd;
+        let _one = EARLY_LOCK_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = socket_path(dir.path());
+        let lock = raven_core::ipc::instance_lock_path(&sock);
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock)
+                .unwrap()
+        };
+        // SAFETY: file descriptors this test owns.
+        let take = |f: &std::fs::File| unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+        };
+        let free = || take(&open());
+        let early = || EARLY_LOCK.lock().unwrap().is_some();
+
+        // Another holds it: no early lock, and what is said names no folder.
+        {
+            let other = open();
+            assert!(take(&other));
+            let said = lock_early(dir.path()).unwrap_err();
+            assert!(!said.contains(dir.path().to_str().unwrap()) && !said.contains('/'));
+            assert!(!early());
+        }
+        assert!(free());
+        let first = lock_early(dir.path()).unwrap();
+        assert!(early() && !free(), "held from now on");
+        // A second start meanwhile is refused, and another start's end does
+        // not let go of this one's lock.
+        assert!(lock_early(dir.path()).is_err());
+        drop_early_lock(first + 1);
+        assert!(early() && !free());
+        // The server takes that very lock over; a second server is refused
+        // as before, and the start's own end has nothing left to let go of.
+        let held = acquire_instance_lock(&sock).unwrap();
+        assert!(!early() && !free());
+        assert!(acquire_instance_lock(&sock).is_err());
+        drop_early_lock(first);
+        assert!(!free());
+        drop(held);
+        assert!(free());
+        // One no server took is let go of by its own start's end.
+        let second = lock_early(dir.path()).unwrap();
+        assert!(second != first && !free());
+        drop_early_lock(first);
+        assert!(early() && !free());
+        drop_early_lock(second);
+        assert!(!early() && free());
+        let _ = std::fs::remove_file(&lock);
+    }
 
     /// Keep watch: an error of the socket file the embedded node serves
     /// keeps its reason and loses the folder's path (an iOS app group's).

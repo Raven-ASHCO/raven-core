@@ -2272,24 +2272,13 @@ fn short_socket_path(base: &std::path::Path) -> Option<std::path::PathBuf> {
         .or_else(|| private_short_socket_dir().and_then(fits))
 }
 
-/// The folder of the iOS app group that `base` lies in:
-/// `…/Containers/Shared/AppGroup/<UUID>`, the folder an app shares with its
-/// extensions (`FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`).
-/// `None` for any other path. `base` is [`normalized_data_dir`]'s.
+// The folder of the iOS app group that a profile (`normalized_data_dir`'s
+// spelling) lies in, and a container's name (`crate::paths`, where the
+// profile's binding uses them too).
 #[cfg(all(unix, any(test, target_os = "ios")))]
-fn app_group_root(base: &std::path::Path) -> Option<std::path::PathBuf> {
-    use std::path::Component;
-    let parts: Vec<Component<'_>> = base.components().collect();
-    let names = |at: usize| parts.get(at).and_then(|c| c.as_os_str().to_str());
-    (0..parts.len()).find_map(|i| {
-        let group = names(i + 3)?;
-        let is_group = names(i) == Some("Containers")
-            && names(i + 1) == Some("Shared")
-            && names(i + 2) == Some("AppGroup")
-            && is_container_uuid(group);
-        is_group.then(|| parts[..=i + 3].iter().collect())
-    })
-}
+use crate::paths::app_group_root;
+#[cfg(all(unix, test))]
+use crate::paths::is_container_uuid;
 
 /// The socket's name in an app group's folder: `rn-` and the first 5 bytes of
 /// the profile's digest in hex, 18 characters (`/private/var/mobile/Containers
@@ -2298,17 +2287,6 @@ fn app_group_root(base: &std::path::Path) -> Option<std::path::PathBuf> {
 #[cfg(all(unix, any(test, target_os = "ios")))]
 fn app_group_socket_name(digest: &[u8]) -> String {
     format!("rn-{}.sock", hex::encode(&digest[..5]))
-}
-
-/// A container's name as iOS writes it: a UUID, `8-4-4-4-12` hex digits.
-#[cfg(all(unix, any(test, target_os = "ios")))]
-fn is_container_uuid(name: &str) -> bool {
-    let groups: Vec<&str> = name.split('-').collect();
-    groups.len() == 5
-        && groups
-            .iter()
-            .zip([8, 4, 4, 4, 12])
-            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The folder this OS keeps for one user alone, when it is owner only

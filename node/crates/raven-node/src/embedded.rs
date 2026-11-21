@@ -295,6 +295,25 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
     // A small node gives way to the one asked for.
     stop_locked(STOP_WAIT);
     forget_last_life();
+    // A profile in an app group's folder (the tunnel's, Keep watch): its
+    // instance lock before anything touches it, so that a move of the
+    // profile and this start never meet half way; and the profile there,
+    // since none is ever made in that folder (`paths::in_ios_app_group`).
+    // The lock is the node's thread's from here on: its server takes it
+    // over, or the thread lets go of it when it ends.
+    let early = if in_group_folder(&dir) {
+        // Held by this guard from here, then by the node's thread: let go
+        // of wherever the start ends, unless the node's server took it.
+        let early = EarlyLock(Some(crate::ipc_server::lock_early(&dir)?));
+        if !dir.is_dir() {
+            return Err(
+                "this profile is not in the app group's folder (it comes only from a move)".into(),
+            );
+        }
+        early
+    } else {
+        EarlyLock(None)
+    };
     open_profile(&dir)?;
     open_log(&dir);
     // From here the node writes to sockets whose other end may be closed:
@@ -310,6 +329,9 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
     let thread = std::thread::Builder::new()
         .name("raven-node".into())
         .spawn(move || {
+            // An early instance lock its server never took over goes with
+            // the thread, however that ends.
+            let _early = early;
             let end = run_on_own_runtime(opts, workers, stop_rx, kind, socket_file);
             let _ = done_tx.send(end);
         })
@@ -322,6 +344,34 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
         thread: Some(thread),
     });
     wait_ready(&dir)
+}
+
+/// The early instance lock of the start numbered so (`ipc_server::lock_early`),
+/// let go of when this goes unless the node's server took it over.
+struct EarlyLock(Option<u64>);
+
+impl Drop for EarlyLock {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            crate::ipc_server::drop_early_lock(start);
+        }
+    }
+}
+
+/// Whether `dir` is a profile in an iOS app group's folder
+/// (`raven_core::paths::in_ios_app_group`; a unit test stands in for iOS on
+/// its own thread).
+fn in_group_folder(dir: &Path) -> bool {
+    #[cfg(test)]
+    if AS_GROUP_FOLDER.with(std::cell::Cell::get) {
+        return true;
+    }
+    raven_core::paths::in_ios_app_group(dir)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AS_GROUP_FOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A node starts in this process, maybe not the first: what an earlier one
@@ -739,6 +789,61 @@ fn block_on_small<F: std::future::Future>(f: F) -> Result<F::Output, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep watch: a node's start never makes a profile in an app group's
+    /// folder, and is refused while a move of the profile (or another node)
+    /// holds its instance lock; nothing of the early lock is left behind,
+    /// and what is said names no folder.
+    #[test]
+    fn a_start_on_a_group_profile_takes_its_lock_first_and_makes_no_folder() {
+        use std::os::fd::AsRawFd;
+        // One test at a time on the process's one early lock.
+        let _one = crate::ipc_server::EARLY_LOCK_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        AS_GROUP_FOLDER.with(|g| g.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        // A name too long for a socket's path: this computer then keeps the
+        // socket and its lock outside the profile, as an app group's
+        // profile has them (in the group's folder), so the lock is there
+        // while the profile is not.
+        let missing = dir.path().join("Raven".repeat(24));
+        let lock = raven_core::ipc::instance_lock_path(&crate::ipc_server::socket_path(&missing));
+        assert!(!lock.starts_with(&missing));
+        let config = NodeConfig::new(&missing, "127.0.0.1:0");
+        let said = start(&config).unwrap_err();
+        assert!(said.contains("not in the app group's folder"), "{said}");
+        assert!(!said.contains(dir.path().to_str().unwrap()));
+        assert!(!missing.exists());
+        // A move holds the profile's instance lock: refused, after the
+        // moment a node that just stopped is given.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .unwrap();
+        // SAFETY: a file descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        std::fs::create_dir(&missing).unwrap();
+        let said = start(&config).unwrap_err();
+        assert!(said.contains("a move of this profile"), "{said}");
+        assert!(!said.contains(dir.path().to_str().unwrap()));
+        assert!(
+            std::fs::read_dir(&missing).unwrap().next().is_none(),
+            "the refused start touched nothing in the profile"
+        );
+        drop(held);
+        // Neither refusal left an early lock behind.
+        let start_number = crate::ipc_server::lock_early(&missing).unwrap();
+        crate::ipc_server::drop_early_lock(start_number);
+        AS_GROUP_FOLDER.with(|g| g.set(false));
+        let _ = std::fs::remove_file(&lock);
+    }
 
     /// D1 (b): a send note in the node's log names the friend by its tag,
     /// never by its key.

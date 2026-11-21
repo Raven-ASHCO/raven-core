@@ -34,6 +34,7 @@ mod profile;
 mod safety;
 mod settings;
 mod warm;
+mod watch_move;
 mod watch_probe;
 
 use std::panic::AssertUnwindSafe;

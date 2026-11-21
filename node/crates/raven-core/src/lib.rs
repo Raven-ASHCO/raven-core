@@ -150,7 +150,13 @@ pub mod portmap_gate;
 pub mod prekey_bundle;
 pub mod prekey_lifecycle;
 pub mod privacy;
+/// Keep watch (iOS): a profile moved into the app group's folder (lab).
+#[cfg(any(target_os = "ios", all(test, unix)))]
+pub mod profile_move;
 pub mod profile_record;
+/// Keep watch (iOS): what an engine and a node need of a profile's move.
+#[cfg(unix)]
+pub mod profile_use;
 pub mod punch;
 pub mod queue;
 pub mod raven_passphrase;

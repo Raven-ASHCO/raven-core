@@ -241,19 +241,128 @@ fn nonempty(p: Option<PathBuf>) -> Option<PathBuf> {
 /// prefix. iOS moves an app's container to a new path when the app is
 /// reinstalled or updated, and a binding to the absolute path would then
 /// make the profile unreadable; inside the container the profile keeps its
-/// place. Outside the container (no app does that): the canonical path.
+/// place. A profile in an app group's folder (Keep watch: the folder the
+/// app shares with its tunnel, [`app_group_root`]) is bound the same way to
+/// its path below that folder: the app and its tunnel, two programs with
+/// two containers, bind it alike, and a profile moved from the app's
+/// container to the same place below the group's folder keeps its binding,
+/// so the move changes no key and no sealed file (`crate::profile_move`).
+/// Anywhere else (no app does that): the canonical path.
 pub fn profile_binding_path(data_dir: &Path) -> PathBuf {
     let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     #[cfg(target_os = "ios")]
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| std::fs::canonicalize(home).ok())
     {
-        if let Ok(inside) = canonical.strip_prefix(&home) {
-            return Path::new("ios-app-container").join(inside);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| std::fs::canonicalize(home).ok());
+        if let Some(bound) = container_binding(&canonical, home.as_deref()) {
+            return bound;
+        }
+    }
+    #[cfg(all(test, unix, not(target_os = "ios")))]
+    if let Some(home) = IOS_LIKE_HOME.with(|home| home.borrow().clone()) {
+        if let Some(bound) = container_binding(&canonical, Some(&home)) {
+            return bound;
         }
     }
     canonical
+}
+
+/// The prefix of an iOS binding ([`profile_binding_path`]).
+#[cfg(any(test, target_os = "ios"))]
+const IOS_CONTAINER_BINDING: &str = "ios-app-container";
+
+/// iOS's binding of the canonical path `canonical` ([`profile_binding_path`]):
+/// its path below `home` (the program's container), else below the app
+/// group's folder it lies in, under [`IOS_CONTAINER_BINDING`]. `None`: in
+/// neither.
+#[cfg(any(test, target_os = "ios"))]
+fn container_binding(canonical: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(inside) = home.and_then(|home| canonical.strip_prefix(home).ok()) {
+        return Some(Path::new(IOS_CONTAINER_BINDING).join(inside));
+    }
+    let root = app_group_root(canonical)?;
+    let inside = canonical.strip_prefix(&root).ok()?;
+    Some(Path::new(IOS_CONTAINER_BINDING).join(inside))
+}
+
+// Desktop tests of what iOS does (`crate::profile_move`): while set, on this
+// thread only, [`profile_binding_path`] binds as iOS would with this folder
+// as the program's container. Never set outside a test.
+#[cfg(all(test, unix, not(target_os = "ios")))]
+thread_local! {
+    static IOS_LIKE_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets (or, with `None`, clears) [`IOS_LIKE_HOME`] for this thread.
+#[cfg(all(test, unix, not(target_os = "ios")))]
+pub(crate) fn bind_as_ios_for_test(home: Option<&Path>) {
+    IOS_LIKE_HOME.with(|h| *h.borrow_mut() = home.map(Path::to_path_buf));
+}
+
+/// Whether the profile folder `data_dir` lies in an iOS app group's folder
+/// (the one the app shares with its tunnel): such a profile binds as the
+/// app's own one at the same place below its container
+/// ([`profile_binding_path`]), so it is only ever put there by a move
+/// (`crate::profile_move`), never made there. Desktop tests of this crate:
+/// while [`bind_as_ios_for_test`] is set.
+pub fn in_ios_app_group(data_dir: &Path) -> bool {
+    ios_app_group_root(data_dir).is_some()
+}
+
+/// The app group's folder that the profile folder `data_dir` lies in, on
+/// iOS ([`in_ios_app_group`]); `None` for any other profile, and always off
+/// iOS.
+pub fn ios_app_group_root(data_dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "ios")]
+    {
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        app_group_root(&canonical)
+    }
+    #[cfg(all(test, unix, not(target_os = "ios")))]
+    {
+        if IOS_LIKE_HOME.with(|home| home.borrow().is_none()) {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        app_group_root(&canonical)
+    }
+    #[cfg(not(any(target_os = "ios", all(test, unix))))]
+    {
+        let _ = data_dir;
+        None
+    }
+}
+
+/// The folder of the iOS app group that `base` lies in:
+/// `…/Containers/Shared/AppGroup/<UUID>`, the folder an app shares with its
+/// extensions (`FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`).
+/// `None` for any other path. `base` is a canonical path.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn app_group_root(base: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let parts: Vec<Component<'_>> = base.components().collect();
+    let names = |at: usize| parts.get(at).and_then(|c| c.as_os_str().to_str());
+    (0..parts.len()).find_map(|i| {
+        let group = names(i + 3)?;
+        let is_group = names(i) == Some("Containers")
+            && names(i + 1) == Some("Shared")
+            && names(i + 2) == Some("AppGroup")
+            && is_container_uuid(group);
+        is_group.then(|| parts[..=i + 3].iter().collect())
+    })
+}
+
+/// A container's name as iOS writes it: a UUID, `8-4-4-4-12` hex digits.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn is_container_uuid(name: &str) -> bool {
+    let groups: Vec<&str> = name.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Refuse the unresolved-profile placeholder before anything is created.
@@ -1358,6 +1467,93 @@ mod tests {
         );
         let missing = dir.path().join("not-yet");
         assert_eq!(profile_binding_path(&missing), missing);
+    }
+
+    /// iOS's rule: a profile in the program's container and one in an app
+    /// group's folder at the same place below are bound alike (so the
+    /// profile move changes no key); the container wins where both could
+    /// apply; any other path is no iOS binding.
+    #[test]
+    fn a_profile_in_an_app_group_is_bound_to_its_place_in_the_group() {
+        let uuid = "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9";
+        let home = PathBuf::from(format!(
+            "/private/var/mobile/Containers/Data/Application/{uuid}"
+        ));
+        let group = format!("/private/var/mobile/Containers/Shared/AppGroup/{uuid}");
+        let place = "Library/Application Support/Raven";
+        let in_home = container_binding(&home.join(place), Some(&home)).unwrap();
+        let in_group = container_binding(&Path::new(&group).join(place), Some(&home)).unwrap();
+        assert_eq!(in_home, Path::new("ios-app-container").join(place));
+        assert_eq!(in_group, in_home);
+        // The tunnel's own container is another HOME: the group's profile is
+        // bound alike there too.
+        let tunnel = PathBuf::from(format!(
+            "/private/var/mobile/Containers/Data/PluginKitPlugin/{uuid}"
+        ));
+        assert_eq!(
+            container_binding(&Path::new(&group).join(place), Some(&tunnel)),
+            Some(in_home.clone())
+        );
+        // Another place below the group: another binding.
+        assert_ne!(
+            container_binding(&Path::new(&group).join("Library/watch-node/s"), Some(&home)),
+            Some(in_home.clone())
+        );
+        // The group's folder itself, and the container itself.
+        assert_eq!(
+            container_binding(Path::new(&group), None),
+            Some(PathBuf::from("ios-app-container"))
+        );
+        assert_eq!(
+            container_binding(&home, Some(&home)),
+            Some(PathBuf::from("ios-app-container"))
+        );
+        // Neither: no iOS binding (the canonical path is the binding).
+        for other in [
+            "/private/var/mobile/Containers/Shared/AppGroup/not-a-uuid/Library".to_owned(),
+            format!("/private/var/mobile/Containers/Data/Application/{uuid}x/Library"),
+            "/Users/x/raven".to_owned(),
+        ] {
+            assert_eq!(
+                container_binding(Path::new(&other), Some(&home)),
+                None,
+                "{other}"
+            );
+        }
+        assert_eq!(container_binding(Path::new("/Users/x/raven"), None), None);
+    }
+
+    /// The desktop tests' stand-in for iOS binds a test's own folders as iOS
+    /// would, on that thread only, and only while it is set.
+    #[cfg(all(unix, not(target_os = "ios")))]
+    #[test]
+    fn the_desktop_stand_in_for_ios_binds_as_ios_only_while_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("Containers/Data/Application/0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9");
+        let group = root.join("Containers/Shared/AppGroup/1A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9");
+        std::fs::create_dir_all(home.join("Library/p")).unwrap();
+        std::fs::create_dir_all(group.join("Library/p")).unwrap();
+        assert_eq!(
+            profile_binding_path(&group.join("Library/p")),
+            group.join("Library/p")
+        );
+        bind_as_ios_for_test(Some(&home));
+        let bound = Path::new("ios-app-container/Library/p");
+        assert_eq!(profile_binding_path(&home.join("Library/p")), bound);
+        assert_eq!(profile_binding_path(&group.join("Library/p")), bound);
+        let elsewhere = std::thread::spawn({
+            let group = group.clone();
+            move || profile_binding_path(&group.join("Library/p"))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(elsewhere, group.join("Library/p"));
+        bind_as_ios_for_test(None);
+        assert_eq!(
+            profile_binding_path(&home.join("Library/p")),
+            home.join("Library/p")
+        );
     }
 
     /// iOS: a profile inside the app's container is bound to its place in

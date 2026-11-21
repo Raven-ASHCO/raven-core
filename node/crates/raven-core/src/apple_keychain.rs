@@ -44,6 +44,10 @@ pub(crate) use ios::{
     accounts, add_generic_password, delete_generic_password, get_generic_password,
     set_generic_password,
 };
+// Keep watch's profile move (`crate::profile_move`): each call names the
+// access group it reads or changes, whatever ACCESS_GROUP_ENV says.
+#[cfg(target_os = "ios")]
+pub(crate) use ios::{accounts_in_any_group, add_in, delete_in, get_in, groups_of};
 
 /// `RAVEN_KEYCHAIN_ACCESS_GROUP` (iOS): the keychain access group of every
 /// item, for a profile that more than one program of the app opens (the
@@ -57,7 +61,7 @@ pub const ACCESS_GROUP_ENV: &str = "RAVEN_KEYCHAIN_ACCESS_GROUP";
 /// `_`), at most 128 of them. Anything else is no group, so that a mistyped
 /// value never reaches the keychain as a part of a query.
 #[cfg(any(test, target_os = "ios"))]
-fn access_group_from(value: Option<&str>) -> Option<String> {
+pub(crate) fn access_group_from(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
     let fits = !value.is_empty()
         && value.len() <= 128
@@ -65,6 +69,13 @@ fn access_group_from(value: Option<&str>) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
     fits.then(|| value.to_owned())
+}
+
+/// [`ACCESS_GROUP_ENV`]'s group, if it names one (iOS): where every item is
+/// added and looked for.
+#[cfg(target_os = "ios")]
+pub(crate) fn shared_access_group() -> Option<&'static str> {
+    access_group()
 }
 
 #[cfg(target_os = "ios")]
@@ -277,7 +288,13 @@ mod ios {
         service: &str,
         account: Option<&str>,
     ) -> Result<Vec<CFDictionary<CFString, CFType>>> {
-        let mut q = query(service, account);
+        attributes_of(query(service, account))
+    }
+
+    /// The attributes of every item `q` finds. No value is read.
+    fn attributes_of(
+        mut q: Vec<(CFString, CFType)>,
+    ) -> Result<Vec<CFDictionary<CFString, CFType>>> {
         q.push((
             key(unsafe { kSecReturnAttributes }),
             CFBoolean::true_value().into_CFType(),
@@ -309,15 +326,105 @@ mod ios {
     /// The account of every item of `service` (for erase). Attributes
     /// only: no secret is read.
     pub(crate) fn accounts(service: &str) -> Result<Vec<String>> {
-        Ok(attributes(service, None)?
+        Ok(strings(&attributes(service, None)?, unsafe {
+            kSecAttrAccount
+        }))
+    }
+
+    /// The string value of attribute `name` of each item that has one.
+    fn strings(found: &[CFDictionary<CFString, CFType>], name: CFStringRef) -> Vec<String> {
+        found
             .iter()
             .filter_map(|attrs| {
                 attrs
-                    .find(key(unsafe { kSecAttrAccount }))
+                    .find(key(name))
                     .and_then(|v| v.downcast::<CFString>())
                     .map(|s| s.to_string())
             })
-            .collect())
+            .collect()
+    }
+
+    // ── Keep watch's profile move: calls that name their access group ──
+    //
+    // The move copies each item of a profile from the access group it was
+    // made in (the app's own) into the group the app and its tunnel share,
+    // and later deletes the first copy: every call below names the group it
+    // reads or changes (or, to find them, searches all of them), whatever
+    // ACCESS_GROUP_ENV says. A group's name may hold the developer team's
+    // id: callers never show one.
+
+    /// The query of the item of `service` and `account` in `group` only.
+    fn query_group(group: &str, service: &str, account: &str) -> Vec<(CFString, CFType)> {
+        let mut q = query_in(service, Some(account));
+        q.push((
+            key(unsafe { kSecAttrAccessGroup }),
+            CFString::new(group).into_CFType(),
+        ));
+        q
+    }
+
+    /// The access group of every item of `service` and `account` that this
+    /// program may read, in all of its groups. No value is read.
+    pub(crate) fn groups_of(service: &str, account: &str) -> Result<Vec<String>> {
+        Ok(strings(
+            &attributes_of(query_in(service, Some(account)))?,
+            unsafe { kSecAttrAccessGroup },
+        ))
+    }
+
+    /// The account of every item of `service` in all of this program's
+    /// groups. No value is read.
+    pub(crate) fn accounts_in_any_group(service: &str) -> Result<Vec<String>> {
+        Ok(strings(&attributes_of(query_in(service, None))?, unsafe {
+            kSecAttrAccount
+        }))
+    }
+
+    /// The value of the item in `group`; `errSecItemNotFound` when that
+    /// group has none.
+    pub(crate) fn get_in(group: &str, service: &str, account: &str) -> Result<Vec<u8>> {
+        let mut q = query_group(group, service, account);
+        q.push((
+            key(unsafe { kSecReturnData }),
+            CFBoolean::true_value().into_CFType(),
+        ));
+        let found = copy_matching(&q)?.ok_or_else(|| Error::from_code(errSecItemNotFound))?;
+        // SAFETY: `found` is a live CF object we own (create rule).
+        if unsafe { CFGetTypeID(found) } != CFData::type_id() {
+            unsafe { CFRelease(found) };
+            return Err(Error::from_code(errSecParam));
+        }
+        let data = unsafe { CFData::wrap_under_create_rule(found as CFDataRef) };
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(data.bytes().to_vec())
+    }
+
+    /// Add-only, in `group`, with the protection of every Raven item (after
+    /// the first unlock, this device only, never synchronized);
+    /// `errSecDuplicateItem` when that group has the item already.
+    pub(crate) fn add_in(group: &str, service: &str, account: &str, value: &[u8]) -> Result<()> {
+        let mut attrs = query_group(group, service, account);
+        attrs.push((
+            key(unsafe { kSecAttrAccessible }),
+            key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).into_CFType(),
+        ));
+        attrs.push((
+            key(unsafe { kSecValueData }),
+            CFData::from_buffer(value).into_CFType(),
+        ));
+        let attrs = CFDictionary::from_CFType_pairs(&attrs);
+        // SAFETY: a valid dictionary; no result is asked for.
+        check(unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), std::ptr::null_mut()) })
+    }
+
+    /// Removes the item from `group` only; `errSecItemNotFound` when that
+    /// group has none.
+    pub(crate) fn delete_in(group: &str, service: &str, account: &str) -> Result<()> {
+        let q = CFDictionary::from_CFType_pairs(&query_group(group, service, account));
+        // SAFETY: a valid dictionary.
+        check(unsafe { SecItemDelete(q.as_concrete_TypeRef()) })
     }
 
     /// One item's protection class (`kSecAttrAccessible`'s value, such as

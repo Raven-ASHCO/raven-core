@@ -143,6 +143,8 @@ pub(crate) struct Inner {
     /// own (messages.rs `enqueue_send`).
     pub(crate) send_queues: Mutex<SendQueues>,
     pub(crate) watcher: Mutex<WatcherState>,
+    /// Keep watch's profile move, as this engine knows it (watch_move.rs).
+    pub(crate) moved: crate::watch_move::Moved,
     /// Held for each beat of the watcher (node.rs `watch`): Keep watch's
     /// `node.pause` waits on it for a beat to end, so that no beat is left
     /// halfway through the profile's files when iOS suspends the app.
@@ -200,6 +202,7 @@ impl Inner {
             send_intake: Mutex::new(()),
             send_queues: Mutex::new(SendQueues::default()),
             watcher: Mutex::new(WatcherState::default()),
+            moved: crate::watch_move::Moved::default(),
             beat: Mutex::new(()),
             workers: crate::node::Workers::default(),
             mismatches: Mutex::new(HashMap::new()),
@@ -230,9 +233,19 @@ impl Inner {
     }
 
     fn dispatch(&self, op: &str, args: &Args) -> OpResult {
+        // Keep watch's profile move (watch_move.rs): once the profile left
+        // its old place, nothing opens that place again; and an op on a
+        // profile in an app group's folder runs under the move's lock, only
+        // where the profile's folder is.
+        if crate::watch_move::refused_after_the_move(self, op) {
+            return Err(crate::watch_move::moved_away_error(op));
+        }
         // Keep watch's pause waits for a call under way on the profile to
         // end (node.rs `Workers`): from here on, before any of it runs.
         let _at_work = counts_as_work(op).then(|| self.workers.call());
+        // Declared after the count, so let go of before it: a call the
+        // pause waited for holds nothing in the group's folder any more.
+        let _in_use = crate::watch_move::in_use(self, op)?;
         /// An operation that touches the profile.
         type ProfileOp = fn(&Inner, &Args) -> OpResult;
         let run: ProfileOp = match op {
@@ -248,6 +261,10 @@ impl Inner {
             "privacy.state" => return self.privacy_state(),
             "privacy.unlock" => return self.privacy_unlock(),
             "verify.word_hint" => return crate::contacts::word_hint(args),
+            // Keep watch's lab: the profile moved into the app group's
+            // folder (watch_move.rs; iOS debug builds only). It opens the
+            // profile's files itself, never as an op does.
+            "profile.move" => return self.profile_move(args),
             // The privacy pack's other actions are the CLI's (and the
             // terminal app's) for now: say so, change nothing.
             "privacy.lock" => return Err(not_in_the_app(op, "raven lock")),
