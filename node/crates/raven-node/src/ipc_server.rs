@@ -2286,6 +2286,11 @@ pub async fn run_inproc_server(
     let forward = open_forward_queue(forward_path)?;
     let (tx, mut incoming) =
         tokio::sync::mpsc::channel::<std::os::unix::net::UnixStream>(INPROC_BACKLOG);
+    // Registered after the queue is made, so it is dropped before the queue
+    // when this future ends (locals drop in reverse order). A connect never
+    // finds the queue closed while the node is registered. A connection
+    // given back always means a full queue: the node is busy
+    // (`raven_core::ipc::inproc::connect`).
     let _endpoint = raven_core::ipc::inproc::register(
         &data_dir,
         Box::new(move |stream| {

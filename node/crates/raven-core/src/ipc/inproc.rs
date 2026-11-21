@@ -34,7 +34,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Hands the server end of a new connection to the node; gives it back
-/// when the node takes no more (it is stopping, or its queue is full).
+/// when the node takes no more now (its queue is full). A node unregisters
+/// ([`Registration`]) before it stops taking connections, so a connection
+/// given back always means a busy node ([`connect`]).
 pub type Acceptor = Box<dyn Fn(UnixStream) -> Result<(), UnixStream> + Send + Sync>;
 
 struct Entry {
@@ -107,9 +109,10 @@ pub fn embedded_only() -> bool {
 /// A connection to the node registered for `data_dir`. `None`: none is
 /// registered and this process may still use the socket file (the caller
 /// connects as before). With [`embedded_only`] an unregistered profile is
-/// `NotFound` (no node runs), and a node that takes no more connections
-/// is `ConnectionRefused` (it is stopping) or `WouldBlock` (busy): the same
-/// kinds a socket connect gives, so callers read them the same way.
+/// `NotFound` (no node runs). A registered node that takes no more
+/// connections now is `WouldBlock`: it is busy. A node that stops
+/// unregisters first, so it is never taken for busy. Callers read these
+/// kinds as they read a socket connect's.
 pub fn connect(data_dir: &Path) -> Option<io::Result<UnixStream>> {
     let dir = key(data_dir);
     let all = endpoints();
@@ -250,7 +253,7 @@ mod tests {
         }
     }
 
-    /// An acceptor that gives the stream back (the node is stopping) is a
+    /// An acceptor that gives the stream back (the node is busy) is a
     /// transient refusal, never a hang.
     #[test]
     fn a_node_that_takes_no_more_is_a_transient_refusal() {

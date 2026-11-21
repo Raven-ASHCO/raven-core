@@ -1208,7 +1208,8 @@ pub fn node_reach_here(
     }
 }
 
-/// One IPC request to the profile's raven-node, waiting at most `timeout`.
+/// One IPC request to the profile's raven-node, waiting at most `timeout`
+/// (a busy raven-node in this process is waited for within that time).
 pub fn ipc_request_timeout(
     data_dir: &Path,
     req: &IpcRequest,
