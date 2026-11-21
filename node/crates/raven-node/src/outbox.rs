@@ -148,7 +148,10 @@ const P2P_CLOSE_RECHECK: Duration = Duration::from_secs(2);
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// When the lock was busy: try again soon, without counting a failure.
 const LOCK_BUSY_RETRY: Duration = Duration::from_secs(5);
-/// Hard bound on one dial (the carriers have their own 40 s deadline).
+/// Hard bound on one dial (the carriers have their own 40 s deadline, which
+/// a nearby dial starts only once its pipe is up and a p2p dial once it read
+/// the book and resolved its names, so this bound may end one first:
+/// [`dial_exceeded`]).
 const DIAL_DEADLINE: Duration = Duration::from_secs(45);
 /// An exploration probe's carrier gives up at the probe's deadline; the
 /// worker's bound on it is this much later (a p2p dial reads the book
@@ -416,9 +419,9 @@ pub(crate) struct Entry {
     /// It never left this computer: the store held it as staged with no
     /// route record saying a contact read it ([`ObjectRoutes::written`]), or
     /// its route record as unsent (handed to the queue while the peer could
-    /// not be reached), and no attempt since wrote it or gave a friend a
-    /// copy. A finished (expired) row keeps it: "time ran out" (cutoff pack
-    /// CP.6).
+    /// not be reached), and no attempt since wrote it, gave a friend a copy,
+    /// or may have ([`PeerReport::maybe_written`]). A finished (expired) row
+    /// keeps it: "time ran out" (cutoff pack CP.6).
     pub(crate) never_sent: bool,
     /// The carriers its last attempt dialled, in order (E2 r40: the
     /// waiting reason names them all). In memory only.
@@ -2271,6 +2274,12 @@ impl Inner {
             if let Some(tried) = report.tried.get(digest) {
                 entry.tried.clone_from(tried);
             }
+            // A dial of this attempt may have carried it (one that rode
+            // along too): it may have left this computer, whatever its
+            // outcome.
+            if report.maybe_written.contains(digest) {
+                entry.never_sent = false;
+            }
             let outcome = report
                 .outcomes
                 .get(digest)
@@ -2691,6 +2700,15 @@ pub(crate) struct PeerReport {
     /// (never called unsent again), and the schedule counts nothing against
     /// it ([`Inner::apply`]).
     pub(crate) stopped: bool,
+    /// Messages a dial of this attempt may have carried although no write
+    /// and no friend's answer is known for them: a friend's dial that took
+    /// them and gave no answer for them, or failed once its frames began to
+    /// go out; a dial the node's stop ended. They may have left this
+    /// computer: [`Inner::apply`] clears their [`Entry::never_sent`] (not
+    /// for a report the node's stop ended, which it does not apply: the
+    /// worker ends with the node, and the next start reads their route
+    /// records).
+    pub(crate) maybe_written: HashSet<[u8; 32]>,
 }
 
 impl PeerReport {
@@ -2914,6 +2932,25 @@ fn default_deadline(route: &OutboxRoute) -> Duration {
     }
 }
 
+/// What a dial that the worker's bound ended says ([`DIAL_DEADLINE`]). The
+/// carrier's own deadline, which keeps what came back and says whether the
+/// frames went out, did not end it first: a nearby dial that waited for its
+/// pipe, or a p2p dial that read the book and resolved its names, may have
+/// written them and had no time for their answers. So with frames it says
+/// they may have gone ([`crate::netutil::with_frames_may_have_gone`]): a
+/// friend may hold what it carried ([`deposit_with_custodians`]). It errs on
+/// the safe side: the bound may also have come before any frame (a slow
+/// pipe, then a handshake that stalled), and what the dial was to carry is
+/// then taken for what may have left too.
+fn dial_exceeded(deadline: Duration, frames: &[Vec<u8>]) -> String {
+    let exceeded = format!("outbox dial exceeded {}s", deadline.as_secs());
+    if frames.is_empty() {
+        exceeded
+    } else {
+        crate::netutil::with_frames_may_have_gone(exceeded)
+    }
+}
+
 /// The real carriers. Runs on a blocking-pool thread, so it may block on the
 /// runtime; the service's stop ends its dial (service_life.rs).
 struct NetDialer {
@@ -3004,7 +3041,7 @@ impl NetDialer {
             };
             tokio::time::timeout(deadline, raced)
                 .await
-                .unwrap_or_else(|_| Err(format!("outbox dial exceeded {}s", deadline.as_secs())))
+                .unwrap_or_else(|_| Err(dial_exceeded(deadline, frames)))
         })
     }
 }
@@ -5030,8 +5067,11 @@ fn attempt_peer_inner(
     // (below, at the onion route).
     let mut out_of_range: Vec<OutboxRoute> = Vec::new();
     let mut redialled: Vec<OutboxRoute> = Vec::new();
-    // Candidates a dial the node's stop ended on the way carried
-    // (service_life.rs): they may have reached the contact.
+    // Candidates a dial may have carried although nothing says it wrote
+    // them: one the node's stop ended on the way (service_life.rs), or a
+    // friend's dial that took them and gave no answer for them, or failed
+    // once its frames began to go out ([`deposit_with_custodians`]). They
+    // may have reached the contact.
     let mut maybe_written: HashSet<usize> = HashSet::new();
     let mut queue: VecDeque<(OutboxRoute, OutboxRoute)> = order.iter().cloned().collect();
     while let Some((planned, dial)) = queue.pop_front() {
@@ -5382,7 +5422,7 @@ fn attempt_peer_inner(
             &acks_sent,
             wall,
             &mut owed_held,
-            // What a friend's dial the stop ended carried.
+            // What a friend's dial carried that she gave no answer for.
             &mut maybe_written,
         );
     }
@@ -5436,6 +5476,30 @@ fn attempt_peer_inner(
             c.expires_at_ms,
             now_ms(),
         );
+    }
+    // A message a dial may have carried with no write or friend's answer
+    // known for it (`maybe_written`) may have left this computer: never
+    // again said to have never left it, in memory ([`Entry::never_sent`])
+    // nor, for a prepared one (its route record), on disk. A queued one
+    // keeps its unsent flag cleared below. Once the node's stop has come, a
+    // dial that failed is taken for one the stop ended on the way
+    // (service_life.rs), also when it failed before its frames went out: the
+    // safe side, at the price of a "never left" lost now and then.
+    for c in maybe_written
+        .iter()
+        .map(|&i| &candidates[i])
+        .filter(|c| c.kind == EndpointOutboundKind::Message)
+    {
+        report.maybe_written.insert(c.digest);
+        if c.pending && c.sent.is_none() && c.custody_new.is_empty() {
+            let _ = raven_core::outbox::set_object_written(
+                data_dir,
+                &c.message_id,
+                peer,
+                c.expires_at_ms,
+                now_ms(),
+            );
+        }
     }
 
     // ── Under the lock again: record handoffs, verify the ACKs ──
@@ -5520,8 +5584,8 @@ fn attempt_peer_inner(
                 .get(&c.message_id)
                 .is_some_and(|(_, held)| *held)
     };
-    // Not one a dial the node's stop ended may have carried either: it may
-    // have reached the contact.
+    // Not one a dial may have carried either (`maybe_written`): it may have
+    // reached the contact, or a friend who holds it for them.
     for &i in &was_unsent {
         if !written(&candidates[i]) && !maybe_written.contains(&i) {
             let _ = raven_core::outbox::set_object_unsent(
@@ -6062,11 +6126,23 @@ fn custody_steps(
 /// candidates gets no further copy, and the log lines end with its token
 /// (`carry=cold|ranked`).
 ///
-/// The node's stop (service_life.rs): a dial it ended may have left what it
-/// carried with the friend, so those candidates go into `maybe_written`
-/// (never called unsent again), and so does a message moved into a letter
-/// session that no friend is known to hold, once the stop came by the end
-/// of the letter step. A candidate no cut dial carried is left out.
+/// A message whose frame a dial to a friend wrote, or may have written, and
+/// that no answer of hers settled goes into `maybe_written` (never called
+/// unsent again): she may hold it. Her dial ended with what came (the link
+/// closed between her answers, or an answer of hers came too late), it
+/// failed once its frames began to go out (the link broke or ran out of
+/// time while they went out, she closed it or answered what cannot be read
+/// after them, the worker's bound ended it: [`dial_exceeded`]), or the
+/// node's stop ended it on the way (service_life.rs). The next attempt
+/// leaves it with her again: if she kept it, she answers DUPLICATE, which
+/// counts as held; if she refuses it then, it stays one that may have left
+/// (no longer unsent, it is not made unsent again). Once the stop came by the
+/// end of the letter step, a message moved into a letter session that no
+/// friend is known to hold goes into `maybe_written` too; without the stop,
+/// it is unsent again as before, also when a letter dial got no answer
+/// (letters are a lab feature). A candidate no dial carried is left out. An
+/// owed ACK whose deposit got no answer stays owed and is left with her
+/// again.
 #[allow(clippy::too_many_arguments)]
 fn deposit_with_custodians(
     ctx: &AttemptCtx,
@@ -6284,7 +6360,14 @@ fn deposit_with_custodians(
                 .collect();
             let forwards_only = chunk.iter().all(|(_, hop)| hop.is_some());
             let mut linked: Option<(OutboxCarrier, Option<DeliveryPath>)> = None;
-            let mut cut = false;
+            // A dial of this chunk failed once its frames began to go out, so
+            // the friend may have read some: its error says so (the link
+            // broke or ran out of time while they went out, she closed it or
+            // answered what cannot be read after them, or the worker's bound
+            // ended it: `netutil::frames_may_have_gone`, `*_DIAL_PEER_CLOSED`,
+            // [`dial_exceeded`]), or the node's stop ended it on the way
+            // (service_life.rs).
+            let mut failed_after_write = false;
             let mut dial = |frames: &[Vec<u8>]| {
                 let mut last = Err("no custodian route".to_string());
                 for (planned, route) in &routes {
@@ -6302,15 +6385,18 @@ fn deposit_with_custodians(
                         // carried may be with the friend now. The other
                         // routes would run nothing.
                         Err(e) if crate::service_life::is_stopped(e) => {
-                            cut |= !crate::service_life::ran_nothing(e);
+                            failed_after_write |= !crate::service_life::ran_nothing(e);
                             break;
                         }
-                        // A find that does not lead to the custodian is
-                        // one no longer (§7, review A-5).
-                        Err(e) if custody_find_failed(&finds, planned, e) => {
-                            (ctx.lan_beacon_failed)(&custodian, &planned.dial);
+                        Err(e) => {
+                            failed_after_write |= dial_error_code(e) == code::PEER_REFUSED
+                                || crate::netutil::frames_may_have_gone(e);
+                            // A find that does not lead to the custodian is
+                            // one no longer (§7, review A-5).
+                            if custody_find_failed(&finds, planned, e) {
+                                (ctx.lan_beacon_failed)(&custodian, &planned.dial);
+                            }
                         }
-                        Err(_) => {}
                     }
                 }
                 last
@@ -6321,20 +6407,29 @@ fn deposit_with_custodians(
             if let Some((_, Some(path))) = linked {
                 crate::custody::note_path(&custodian, path);
             }
-            // Not called unsent again: a message of this chunk may have
-            // reached the friend (or, by a FORWARD, the next hop). So may
-            // one the friend gave no answer for once the stop had come: the
-            // stop's shutdown may have closed the link between her answers,
-            // which ends a dial as a link that closes ends it, with what
-            // came.
-            if cut {
-                maybe_written.extend(chunk.iter().filter_map(|&(j, _)| objects[j].cand));
-            } else if let (Ok(answers), true) = (&answered, ctx.dialer.stopping()) {
+            // Not called unsent again: a message of this chunk that a dial
+            // wrote, or may have written, and that no answer of the friend's
+            // settled. She may hold it (or, by a FORWARD, the next hop): a
+            // dial ends with what came when the link closes between her
+            // answers or her next answer is late (`ReplyCollector::next`),
+            // when her first answer is late, and at its deadline, and one that
+            // failed once its frames began to go out (`failed_after_write`)
+            // ends with none. An answer of hers in this dial settles its
+            // item: held, or refused (unsent as before). A FORWARD the
+            // handoff gate kept back meanwhile (`custody_batch`) is taken for
+            // written too: the safe side. A chunk no link took (nothing
+            // dialled, or every dial failed with no word that its frames went
+            // out) is left out.
+            if linked.is_some() || failed_after_write {
+                let unanswered = |k: usize| match &answered {
+                    Ok(answers) => answers.get(k).is_none_or(Option::is_none),
+                    Err(_) => true,
+                };
                 maybe_written.extend(
-                    answers
+                    chunk
                         .iter()
-                        .zip(chunk)
-                        .filter(|(answer, _)| answer.is_none())
+                        .enumerate()
+                        .filter(|&(k, _)| unanswered(k))
                         .filter_map(|(_, &(j, _))| objects[j].cand),
                 );
             }
@@ -12938,6 +13033,40 @@ mod tests {
         assert_eq!(after.failures, 1);
     }
 
+    /// A prepared message (its own send's dial failed: no unsent flag) whose
+    /// dial to Bob the node's stop ended once he took it (service_life.rs):
+    /// it may have left, so its route record says it was written, and
+    /// neither the outbox nor a cancel says it never left (CP.6, review
+    /// C-time-deadlines-1). It stays prepared.
+    #[test]
+    fn a_prepared_message_the_stop_cut_on_its_way_may_have_left() {
+        if !lab_backends() {
+            return;
+        }
+        let here = |port: u16| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)).to_string()
+        };
+        let (l, i) = (lan(&here(9)), inet(&here(10)));
+        let rig = Rig::new(0x07);
+        contacts(rig.a.path(), &rig.bob_pub, &l.dial, &i.dial, true);
+        let mid = rig.stage_with("cut", now_ms(), DAY, false);
+        rig.record(&mid, CarrierChoice::Auto, &[]);
+        rig.set(DOWN);
+        rig.set_route(l, STOP);
+        let report = rig.attempt_with(&rig.ctx_with(on, on));
+        assert!(report.stopped);
+        assert_eq!(rig.bob_inbox(), ["cut"]);
+        let record = &object_route_records(rig.a.path(), now_ms()).unwrap()[&mid];
+        assert!(record.written && !record.unsent, "{record:?}");
+        let rows = scan_store(rig.a.path()).unwrap();
+        let row = rows.iter().find(|r| r.message_id == mid).unwrap();
+        assert_eq!(row.state, EntryState::Queued, "still prepared");
+        assert!(
+            !row.never_sent,
+            "said to have never left though Bob took it"
+        );
+    }
+
     /// Two messages that never left this computer, each on its own route
     /// (a carrier choice each: LAN, then Internet), and the node's stop ends
     /// one of the attempt's two dials (service_life.rs). Stopped in the
@@ -14105,20 +14234,42 @@ mod tests {
         raven_core::custody_gate::set_custody_gates_for_this_thread(None);
     }
 
-    /// [`ThreeNet`] whose dial to the custodian the node's stop ends once she
-    /// took what it carried (service_life.rs): before her answers come back
-    /// (`answers: None`), or once that many came back and the stop's
-    /// shutdown closed the link (`Some(n)`: the dial ends as a link that
-    /// closes ends, with what came). From then on every dial runs nothing,
-    /// as the real dialer's do.
-    struct StopAtCustodian {
+    /// How [`CutAtCustodian`] ends the dial to the custodian, Carol.
+    #[derive(Debug, Clone, Copy)]
+    enum CutAt {
+        /// The node's stop ends it once she took what it carried, before
+        /// her answers come back (service_life.rs).
+        Stop,
+        /// The stop's shutdown closes the link once she took it all and that
+        /// many of her answers came back: the dial ends as a link that closes
+        /// ends, with what came.
+        StopAfter(usize),
+        /// The link closes once she took it all and that many of her answers
+        /// came back, or the next one comes too late (`ReplyCollector::next`;
+        /// with none, her first one): the dial ends with what came. No stop.
+        After(usize),
+        /// She closes the link once she took it all, before her first answer
+        /// (`*_DIAL_PEER_CLOSED`). No stop.
+        Closed,
+        /// The dial fails once she took it all, with this error, one that
+        /// says its frames went out or may have
+        /// (`netutil::frames_may_have_gone`). No stop.
+        Fails(&'static str),
+        /// Her computer does not answer: nothing goes out. No stop.
+        Unreachable,
+    }
+
+    /// [`ThreeNet`] whose dial to the custodian, Carol, ends as `cut` says
+    /// ([`CutAt`]). Once the stop has come every dial runs nothing, as the
+    /// real dialer's do.
+    struct CutAtCustodian {
         net: ThreeNet,
         carol_hex: String,
-        answers: Option<usize>,
+        cut: CutAt,
         stopped: AtomicBool,
     }
 
-    impl Dialer for StopAtCustodian {
+    impl Dialer for CutAtCustodian {
         fn stopping(&self) -> bool {
             self.stopped.load(Ordering::SeqCst)
         }
@@ -14133,36 +14284,165 @@ mod tests {
             if self.stopping() {
                 return Err(crate::service_life::STOPPED_FIRST.into());
             }
+            let carol = expected == self.carol_hex;
+            if carol && matches!(self.cut, CutAt::Unreachable) {
+                return Err("lan connect: cannot connect (Connection refused)".into());
+            }
             let got = self.net.dial(data_dir, route, expected, frames);
-            if expected != self.carol_hex {
+            if !carol {
                 return got;
             }
             let mut got = got.expect("Carol did not take the deposit");
-            self.stopped.store(true, Ordering::SeqCst);
-            match self.answers {
+            if matches!(self.cut, CutAt::Stop | CutAt::StopAfter(_)) {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+            match self.cut {
                 // Her offer comes first.
-                Some(n) => {
+                CutAt::StopAfter(n) | CutAt::After(n) => {
                     got.truncate(1 + n);
                     Ok(got)
                 }
-                None => Err(crate::service_life::STOPPED.into()),
+                CutAt::Stop => Err(crate::service_life::STOPPED.into()),
+                CutAt::Closed => Err("LAN_DIAL_PEER_CLOSED: the peer closed the connection \
+                                      without replying; the frames were sent, delivery is \
+                                      unconfirmed and a retry is safe"
+                    .into()),
+                CutAt::Fails(why) => Err(why.into()),
+                CutAt::Unreachable => unreachable!("Carol was not dialled"),
             }
         }
     }
 
-    /// Alice's messages to Bob, who is down, each queued `ago` ms ago and
-    /// not yet sent, and Carol, Bob's custodian, whose dial the stop ends
-    /// as `answers` says ([`StopAtCustodian`]). Whether the attempt ended
-    /// stopped, how many objects Carol holds, and per message whether Alice
-    /// knows Carol holds it and whether it is unsent.
-    fn deposit_the_stop_ends(
+    /// What Alice's route record says of one message
+    /// ([`CustodyWorld::each`]): whether she knows Carol holds it, whether
+    /// it is unsent, and whether it was written (or may have been).
+    #[derive(Debug, Clone, Copy)]
+    struct Seen {
+        known: bool,
+        unsent: bool,
+        written: bool,
+    }
+
+    /// Alice, her contact Bob, who is down, and Carol, Bob's custodian, with
+    /// Alice's messages to Bob ([`custody_world`]).
+    struct CustodyWorld {
+        rig: Rig,
+        seed: u8,
+        c_dir: tempfile::TempDir,
+        carol_seed: u8,
+        carol_pub: [u8; 32],
+        mids: Vec<[u8; 16]>,
+        _lan: crate::lan_direct::LanSwitchUntouched,
+    }
+
+    impl Drop for CustodyWorld {
+        fn drop(&mut self) {
+            raven_core::custody_gate::set_custody_gates_for_this_thread(None);
+        }
+    }
+
+    impl CustodyWorld {
+        /// Alice's network: Bob down, Carol as herself.
+        fn net(&self) -> ThreeNet {
+            let hexk = |k: &[u8; 32]| hex::encode(k);
+            ThreeNet {
+                alice_bundle: local_bundle(self.rig.a.path(), &self.rig.alice).unwrap(),
+                alice_pub: self.rig.alice.public_key_bytes(),
+                nodes: vec![
+                    (
+                        hexk(&self.rig.bob_pub),
+                        self.rig.b.path().to_path_buf(),
+                        Identity::from_seed(&[self.seed.wrapping_add(1); 32]),
+                    ),
+                    (
+                        hexk(&self.carol_pub),
+                        self.c_dir.path().to_path_buf(),
+                        carol_identity(self.carol_seed),
+                    ),
+                ],
+                bob_hex: hexk(&self.rig.bob_pub),
+                bob_down: AtomicBool::new(true),
+            }
+        }
+
+        /// Alice's network, whose dial to Carol ends as `cut` says.
+        fn cut(&self, cut: CutAt) -> Arc<CutAtCustodian> {
+            Arc::new(CutAtCustodian {
+                net: self.net(),
+                carol_hex: hex::encode(self.carol_pub),
+                cut,
+                stopped: AtomicBool::new(false),
+            })
+        }
+
+        /// Alice's attempt context over `dialer`, LAN only.
+        fn ctx(&self, dialer: Arc<dyn Dialer>) -> AttemptCtx {
+            AttemptCtx {
+                data_dir: self.rig.a.path().to_path_buf(),
+                identity: Arc::clone(&self.rig.alice),
+                dialer,
+                lan_live: on,
+                internet_live: off,
+                p2p_live: off,
+                nearby_live: off,
+                nearby_available: no_nearby,
+                onion_live: || false,
+                onion_available: || false,
+                onion_head_start: crate::onion::head_start,
+                net_tag: no_net,
+                on_link: unknown_link,
+                connected: never_connected,
+                lan_beacon_routes: no_finds,
+                lan_want: no_want,
+                lan_beacon_failed: no_find_failed,
+                reset_backoff: Mutex::default(),
+                kept_receipts: Mutex::default(),
+            }
+        }
+
+        /// How many objects Carol holds.
+        fn at_carol(&self) -> i64 {
+            raven_core::friend_custody::CustodyStore::open_existing(self.c_dir.path())
+                .unwrap()
+                .map_or(0, |store| store.usage().unwrap().0)
+        }
+
+        /// Per message, what Alice's route record says ([`Seen`]).
+        fn each(&self) -> Vec<Seen> {
+            let records = object_route_records(self.rig.a.path(), now_ms()).unwrap();
+            self.mids
+                .iter()
+                .map(|mid| Seen {
+                    known: !records[mid].custodians_held.is_empty(),
+                    unsent: records[mid].unsent,
+                    written: records[mid].written,
+                })
+                .collect()
+        }
+    }
+
+    /// Carol, the custodian of a [`custody_world`]: `carol_seed`, with its
+    /// first byte turned over, a seed that no fixture's one-byte `[seed; 32]`
+    /// gives. A custodian's parks, strikes and paths are the whole test
+    /// program's, so each test's Carol is her own (a distinct `carol_seed`).
+    fn carol_identity(carol_seed: u8) -> Identity {
+        let mut seed = [carol_seed; 32];
+        seed[0] = !carol_seed;
+        Identity::from_seed(&seed)
+    }
+
+    /// [`CustodyWorld`] with Alice's messages to Bob as `staged` says, each
+    /// `(ago, queued)`: queued `ago` ms ago, and handed to the queue while
+    /// Bob could not be reached (queued, and unsent) or left prepared (its
+    /// own dial failed). Carol takes custody when `custody`.
+    fn custody_world(
         seed: u8,
         carol_seed: u8,
-        ago: &[u64],
-        answers: Option<usize>,
-    ) -> (bool, i64, Vec<(bool, bool)>) {
+        staged: &[(u64, bool)],
+        custody: bool,
+    ) -> CustodyWorld {
         // Custody routes and the custodian's links read `raven lan off`.
-        let _lan = crate::lan_direct::lan_switch_untouched();
+        let lan_guard = crate::lan_direct::lan_switch_untouched();
         raven_core::custody_gate::set_custody_gates_for_this_thread(Some(
             raven_core::custody_gate::CustodyGates {
                 live: true,
@@ -14170,7 +14450,7 @@ mod tests {
             },
         ));
         let rig = Rig::new(seed);
-        let carol = Identity::from_seed(&[carol_seed; 32]);
+        let carol = carol_identity(carol_seed);
         let c_dir = tempfile::tempdir().unwrap();
         ensure_local_device_certificate(c_dir.path(), &carol, PRIMARY_DEVICE_ID).unwrap();
         raven_core::ensure_local_prekey(c_dir.path(), &carol).unwrap();
@@ -14188,7 +14468,7 @@ mod tests {
             ),
         )
         .unwrap();
-        // Carol: both pinned, custody on.
+        // Carol: both pinned.
         std::fs::write(
             c_dir.path().join("contacts.json"),
             format!(
@@ -14201,77 +14481,68 @@ mod tests {
         raven_core::save_policy(
             c_dir.path(),
             &raven_core::NodePolicy {
-                custody: true,
+                custody,
                 ..Default::default()
             },
         )
         .unwrap();
-        let mids: Vec<[u8; 16]> = ago
+        let mids = staged
             .iter()
             .enumerate()
-            .map(|(i, ago)| {
-                let mid = rig.stage_with(&format!("message {i}"), now_ms() - ago, DAY, true);
+            .map(|(i, &(ago, queued))| {
+                let mid = rig.stage_with(&format!("message {i}"), now_ms() - ago, DAY, queued);
                 rig.record(&mid, CarrierChoice::Auto, &[lan("127.0.0.1:9")]);
                 raven_core::outbox::set_object_custody(rig.a.path(), &mid, now_ms()).unwrap();
-                raven_core::outbox::set_object_unsent(rig.a.path(), &mid, true, now_ms()).unwrap();
+                if queued {
+                    // Nothing of it went on the wire yet.
+                    raven_core::outbox::set_object_unsent(rig.a.path(), &mid, true, now_ms())
+                        .unwrap();
+                }
                 mid
             })
             .collect();
-        let bob = Identity::from_seed(&[seed.wrapping_add(1); 32]);
-        let net = Arc::new(StopAtCustodian {
-            net: ThreeNet {
-                alice_bundle: local_bundle(rig.a.path(), &rig.alice).unwrap(),
-                alice_pub,
-                nodes: vec![
-                    (hexk(&rig.bob_pub), rig.b.path().to_path_buf(), bob),
-                    (hexk(&carol_pub), c_dir.path().to_path_buf(), carol),
-                ],
-                bob_hex: hexk(&rig.bob_pub),
-                bob_down: AtomicBool::new(true),
-            },
-            carol_hex: hexk(&carol_pub),
-            answers,
-            stopped: AtomicBool::new(false),
-        });
-        let ctx = AttemptCtx {
-            data_dir: rig.a.path().to_path_buf(),
-            identity: Arc::clone(&rig.alice),
-            dialer: net.clone(),
-            lan_live: on,
-            internet_live: off,
-            p2p_live: off,
-            nearby_live: off,
-            nearby_available: no_nearby,
-            onion_live: || false,
-            onion_available: || false,
-            onion_head_start: crate::onion::head_start,
-            net_tag: no_net,
-            on_link: unknown_link,
-            connected: never_connected,
-            lan_beacon_routes: no_finds,
-            lan_want: no_want,
-            lan_beacon_failed: no_find_failed,
-            reset_backoff: Mutex::default(),
-            kept_receipts: Mutex::default(),
-        };
-        let report = rig.attempt_with(&ctx);
-        let held = raven_core::friend_custody::CustodyStore::open_existing(c_dir.path())
-            .unwrap()
-            .unwrap()
-            .usage()
-            .unwrap();
-        let records = object_route_records(rig.a.path(), now_ms()).unwrap();
-        let each = mids
-            .iter()
-            .map(|mid| {
-                (
-                    !records[mid].custodians_held.is_empty(),
-                    records[mid].unsent,
-                )
-            })
-            .collect();
-        raven_core::custody_gate::set_custody_gates_for_this_thread(None);
-        (report.stopped, held.0, each)
+        CustodyWorld {
+            rig,
+            seed,
+            c_dir,
+            carol_seed,
+            carol_pub,
+            mids,
+            _lan: lan_guard,
+        }
+    }
+
+    /// One attempt of Alice's in [`custody_world`] (Carol takes custody),
+    /// whose dial to Carol ends as `cut` says: the attempt's report and the
+    /// world after it.
+    fn deposit_cut_short(
+        seed: u8,
+        carol_seed: u8,
+        staged: &[(u64, bool)],
+        cut: CutAt,
+    ) -> (PeerReport, CustodyWorld) {
+        let world = custody_world(seed, carol_seed, staged, true);
+        let report = world.rig.attempt_with(&world.ctx(world.cut(cut)));
+        (report, world)
+    }
+
+    /// Alice's messages to Bob, who is down, each queued `ago` ms ago and
+    /// not yet sent, and Carol, Bob's custodian, whose dial the stop ends
+    /// before her answers come back (`answers: None`), or once that many
+    /// came back ([`deposit_cut_short`]). Whether the attempt ended
+    /// stopped, how many objects Carol holds, and per message whether Alice
+    /// knows Carol holds it and whether it is unsent.
+    fn deposit_the_stop_ends(
+        seed: u8,
+        carol_seed: u8,
+        ago: &[u64],
+        answers: Option<usize>,
+    ) -> (bool, i64, Vec<(bool, bool)>) {
+        let staged: Vec<(u64, bool)> = ago.iter().map(|&ago| (ago, true)).collect();
+        let cut = answers.map_or(CutAt::Stop, CutAt::StopAfter);
+        let (report, world) = deposit_cut_short(seed, carol_seed, &staged, cut);
+        let each = world.each().iter().map(|s| (s.known, s.unsent)).collect();
+        (report.stopped, world.at_carol(), each)
     }
 
     /// The node's stop ends the dial that left a message with a friend
@@ -14317,6 +14588,207 @@ mod tests {
         assert!(
             each.iter().all(|(_, unsent)| !unsent),
             "called unsent though Carol holds it: {each:?}"
+        );
+    }
+
+    /// No stop: the link to the friend closes after her first answer, or
+    /// her second one comes too late, and the dial ends with what came, as
+    /// any dial does (`ReplyCollector::next`). What she answered for is hers
+    /// as usual; the message she gave no answer for may be with her too, so
+    /// it is not called unsent again.
+    #[test]
+    fn a_deposit_whose_answer_never_came_is_not_called_unsent() {
+        if !lab_backends() {
+            return;
+        }
+        let (report, world) = deposit_cut_short(
+            0x14,
+            0x1c,
+            &[(120_000, true), (120_000, true)],
+            CutAt::After(1),
+        );
+        assert!(!report.stopped);
+        assert_eq!(world.at_carol(), 2, "Carol took both");
+        let each = world.each();
+        assert_eq!(
+            each.iter().filter(|s| s.known).count(),
+            1,
+            "one answer came back: {each:?}"
+        );
+        assert!(
+            each.iter().all(|s| !s.unsent),
+            "called unsent though Carol holds it: {each:?}"
+        );
+    }
+
+    /// The friend closes the link before her first answer, once she took
+    /// both messages: the dial fails, but only after its frames went out
+    /// (`*_DIAL_PEER_CLOSED`), so neither is called unsent again.
+    #[test]
+    fn a_deposit_the_friend_closed_before_her_answers_is_not_called_unsent() {
+        if !lab_backends() {
+            return;
+        }
+        let (report, world) = deposit_cut_short(
+            0x16,
+            0x1d,
+            &[(120_000, true), (120_000, true)],
+            CutAt::Closed,
+        );
+        assert!(!report.stopped);
+        assert_eq!(world.at_carol(), 2, "Carol took both");
+        let each = world.each();
+        assert!(
+            each.iter().all(|s| !s.known && !s.unsent),
+            "called unsent though Carol holds it: {each:?}"
+        );
+    }
+
+    /// The dial to the friend fails once she took both messages, with an
+    /// error that says its frames went out or may have: a write that failed
+    /// or ran out of time while they went out, a reply of hers that could
+    /// not be read, replies that overflowed after them, the worker's bound
+    /// on the dial ([`dial_exceeded`]). She may hold them, so neither is
+    /// called unsent again.
+    #[test]
+    fn a_deposit_whose_dial_failed_once_its_frames_went_out_is_not_called_unsent() {
+        if !lab_backends() {
+            return;
+        }
+        // What the LAN link's write says (`lan_direct::exchange_frames`).
+        const WRITE: &str = "lan write timeout; the frames may have been delivered";
+        assert_eq!(
+            crate::netutil::with_frames_may_have_gone("lan write timeout".into()),
+            WRITE
+        );
+        // What the worker's bound says (a nearby dial that waited for its
+        // pipe, say).
+        const EXCEEDED: &str = "outbox dial exceeded 45s; the frames may have been delivered";
+        assert_eq!(dial_exceeded(DIAL_DEADLINE, &[vec![0x5a]]), EXCEEDED);
+        for (seed, carol_seed, why) in [
+            (0xa9, 0xbd, WRITE),
+            (0xfd, 0xef, EXCEEDED),
+            (
+                0xab,
+                0xbf,
+                "lan dial to the contact timed out after 40s while sending frames; \
+                 the frames may have been delivered",
+            ),
+            (
+                0xcb,
+                0xcd,
+                "LAN_DIAL_BAD_REPLY: the peer's reply could not be read (link tag failed); \
+                 the frames were sent, delivery is unconfirmed and a retry is safe",
+            ),
+            (
+                0xdb,
+                0xdf,
+                "LAN_DIAL_REPLY_OVERFLOW: peer replies exceed one IPC response \
+                 (frames were sent)",
+            ),
+        ] {
+            let (report, world) = deposit_cut_short(
+                seed,
+                carol_seed,
+                &[(120_000, true), (120_000, true)],
+                CutAt::Fails(why),
+            );
+            assert!(!report.stopped);
+            assert_eq!(world.at_carol(), 2, "Carol took both: {why}");
+            let each = world.each();
+            assert!(
+                each.iter().all(|s| !s.known && !s.unsent),
+                "called unsent though Carol holds it: {why}: {each:?}"
+            );
+        }
+    }
+
+    /// A prepared message (its own dial failed: no unsent flag) that the
+    /// friend took and gave no answer for may have left this computer: its
+    /// route record says it was written, so neither the outbox nor a cancel
+    /// says it never left (CP.6, review C-time-deadlines-1), and it stays
+    /// prepared. So for one a friend's dial the node's stop ended.
+    #[test]
+    fn a_prepared_message_a_friend_may_hold_may_have_left() {
+        if !lab_backends() {
+            return;
+        }
+        for (seed, carol_seed, cut) in [(0x18, 0x1e, CutAt::After(0)), (0x23, 0x1f, CutAt::Stop)] {
+            // The prepared one last: a session holds one prepared message.
+            let (report, world) =
+                deposit_cut_short(seed, carol_seed, &[(120_000, true), (120_000, false)], cut);
+            assert_eq!(report.stopped, matches!(cut, CutAt::Stop), "{cut:?}");
+            assert_eq!(world.at_carol(), 2, "Carol took both: {cut:?}");
+            let [queued, prepared] = world.each()[..] else {
+                panic!("two messages");
+            };
+            assert!(!prepared.known && prepared.written, "{cut:?}: {prepared:?}");
+            assert!(!queued.known && !queued.unsent, "{cut:?}: {queued:?}");
+            let rows = scan_store(world.rig.a.path()).unwrap();
+            let row = rows.iter().find(|r| r.message_id == world.mids[1]).unwrap();
+            assert_eq!(row.state, EntryState::Queued, "still prepared: {cut:?}");
+            assert!(!row.never_sent, "said to have never left: {cut:?}");
+        }
+    }
+
+    /// Through the worker: once the friend gave no answer for a queued
+    /// message she took, its entry no longer says it never left this
+    /// computer (what its expiry would say, and what a park would write).
+    /// The next attempt leaves it with her again: she kept it and answers
+    /// DUPLICATE, which counts as held, and she holds no second copy.
+    #[test]
+    fn a_deposit_with_no_answer_goes_to_the_friend_again_and_she_settles_it() {
+        if !lab_backends() {
+            return;
+        }
+        let world = custody_world(0x25, 0x2b, &[(120_000, true)], true);
+        let mut inner = schedule(&world.rig, Instant::now());
+        let digest = *inner.entries.keys().next().unwrap();
+        assert!(
+            inner.entries[&digest].never_sent,
+            "queued while Bob was down"
+        );
+        worker_round(&world.ctx(world.cut(CutAt::After(0))), &mut inner);
+        assert_eq!(world.at_carol(), 1, "Carol took it");
+        let [seen] = world.each()[..] else {
+            panic!("one message");
+        };
+        assert!(!seen.known && !seen.unsent, "{seen:?}");
+        assert!(
+            !inner.entries[&digest].never_sent,
+            "said to have never left though Carol may hold it"
+        );
+        // Carol answers in full now.
+        let (outcomes, _) = worker_round(&world.ctx(Arc::new(world.net())), &mut inner);
+        assert_eq!(outcomes[&digest], Outcome::Deposited { held: 1 });
+        assert!(world.each()[0].known, "Carol's DUPLICATE counts as held");
+        assert_eq!(world.at_carol(), 1, "no second copy at Carol");
+    }
+
+    /// Only a frame that went out and got no answer: a friend who refused
+    /// the message answered for it (her custody is off), and one whose
+    /// computer does not answer took nothing, so it is unsent again as
+    /// before.
+    #[test]
+    fn a_refused_or_unreachable_deposit_is_unsent_as_before() {
+        if !lab_backends() {
+            return;
+        }
+        // Her one answer comes: POLICY_DENIED.
+        let world = custody_world(0x27, 0x2c, &[(120_000, true)], false);
+        let report = world
+            .rig
+            .attempt_with(&world.ctx(world.cut(CutAt::After(1))));
+        assert!(!report.stopped);
+        assert_eq!(world.at_carol(), 0, "Carol keeps nothing");
+        assert!(world.each()[0].unsent, "she refused it: unsent as before");
+        drop(world);
+        let (report, world) = deposit_cut_short(0x29, 0x2d, &[(120_000, true)], CutAt::Unreachable);
+        assert!(!report.stopped);
+        assert_eq!(world.at_carol(), 0, "nothing went out");
+        assert!(
+            world.each()[0].unsent,
+            "no dial carried it: unsent as before"
         );
     }
 
@@ -17227,6 +17699,60 @@ mod tests {
             .copied()
             .expect("the LAN arm");
         assert_eq!(arm.tries(), (0, 1), "one failure");
+        drop(silent);
+    }
+
+    /// The worker's bound ends a dial before its carrier's own deadline (as
+    /// it ends a nearby dial that waited for its pipe): with frames, the
+    /// error says they may have gone, so a friend's deposit it ended is not
+    /// called unsent ([`dial_exceeded`]); without frames it does not. The
+    /// code stays the one for a contact that could not be reached.
+    #[test]
+    fn a_dial_the_worker_ends_says_its_frames_may_have_gone() {
+        if !test_rig::lab_backends() {
+            return;
+        }
+        let _lan = crate::lan_direct::lan_switch_untouched();
+        let dir = tempfile::tempdir().unwrap();
+        let (me, _) = raven_core::load_or_create_identity(dir.path()).unwrap();
+        // Made now, not in the first dial's setup within its bound: the cut
+        // falls in the handshake, and the second dial does not meet the
+        // first one's setup in this folder.
+        ensure_local_device_certificate(dir.path(), &me, PRIMARY_DEVICE_ID).unwrap();
+        raven_core::ensure_local_prekey(dir.path(), &me).unwrap();
+        // The kernel accepts, and no handshake answer ever comes: the LAN
+        // link's own times are 30 s and 40 s.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let route = OutboxRoute {
+            carrier: OutboxCarrier::Lan,
+            dial: silent.local_addr().unwrap().to_string(),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dialer = NetDialer {
+            rt: rt.block_on(async { ServiceRuntime::current(&Life::new()) }),
+        };
+        let bob = hex::encode([0xBCu8; 32]);
+        let bound = Duration::from_secs(1);
+        let ended = |frames: &[Vec<u8>]| {
+            let started = std::time::Instant::now();
+            let err = dialer
+                .dial_path_within(dir.path(), &route, &bob, frames, bound, DialMeta::default())
+                .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(6), "{err}");
+            err
+        };
+        let with = ended(&[vec![0x5a; 64]]);
+        assert_eq!(with, dial_exceeded(bound, &[vec![0x5a]]));
+        assert!(with.starts_with("outbox dial exceeded 1s"), "{with}");
+        assert!(crate::netutil::frames_may_have_gone(&with), "{with}");
+        assert_eq!(dial_error_code(&with), code::NOT_REACHABLE, "{with}");
+        let without = ended(&[]);
+        assert_eq!(without, "outbox dial exceeded 1s");
+        assert_eq!(dial_error_code(&without), code::NOT_REACHABLE);
         drop(silent);
     }
 }

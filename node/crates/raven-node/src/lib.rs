@@ -1099,6 +1099,38 @@ pub(crate) mod netutil {
         }
     }
 
+    /// What a dial's error says when it failed, or ran out of time, once the
+    /// caller's frames began to go out and before their replies came: the
+    /// peer may have read them ([`with_frames_may_have_gone`],
+    /// [`DialProgress::on_deadline`]). It errs on the safe side: the
+    /// deadline says so from the start of the "sending frames" stage, which
+    /// begins with the route hints and the update exchange.
+    pub(crate) const FRAMES_MAY_HAVE_GONE: &str = "; the frames may have been delivered";
+
+    /// Whether a dial's error says its frames went out, or may have: the peer
+    /// closed the link, or answered what cannot be read, after them
+    /// (`*_DIAL_PEER_CLOSED`, `*_DIAL_BAD_REPLY`), its replies overflowed
+    /// after them (`*_DIAL_REPLY_OVERFLOW`), or it failed or ran out of time
+    /// while they went out ([`FRAMES_MAY_HAVE_GONE`]). The peer may hold
+    /// what they carried.
+    pub(crate) fn frames_may_have_gone(error: &str) -> bool {
+        error.contains("; the frames were sent")
+            || error.contains("(frames were sent)")
+            || error.contains(FRAMES_MAY_HAVE_GONE)
+    }
+
+    /// `error`, of a dial whose frames began to go out (a write that broke
+    /// between two of them, an answer to the peer's route hints that could
+    /// not be written after them), saying so ([`FRAMES_MAY_HAVE_GONE`]),
+    /// unless it does already ([`frames_may_have_gone`]).
+    pub(crate) fn with_frames_may_have_gone(error: String) -> String {
+        if frames_may_have_gone(&error) {
+            error
+        } else {
+            format!("{error}{FRAMES_MAY_HAVE_GONE}")
+        }
+    }
+
     /// What a dial has done so far, kept outside the dial future so the
     /// overall deadline can still report precisely.
     #[derive(Debug)]
@@ -1205,7 +1237,7 @@ pub(crate) mod netutil {
                 return Ok(self.collector.into_replies());
             }
             let sent = if self.stage == "sending frames" {
-                "; the frames may have been delivered"
+                FRAMES_MAY_HAVE_GONE
             } else {
                 ""
             };
@@ -2933,6 +2965,56 @@ pub(crate) mod netutil {
                 err.starts_with("INTERNET_DIAL_REPLY_OVERFLOW"),
                 "reply count is capped: {err}"
             );
+        }
+
+        /// Each error that says a dial's frames went out, or may have, is
+        /// known as one ([`frames_may_have_gone`]), and is said so once; an
+        /// error from before the frames is not (the outbox: a friend may
+        /// hold what such a dial carried).
+        #[test]
+        fn errors_that_say_the_frames_may_have_gone_are_known() {
+            let overflow = |sent: bool| {
+                let mut budget = DialReplyBudget::new("LAN");
+                if sent {
+                    budget.mark_frames_sent();
+                }
+                for _ in 0..MAX_DIAL_REPLIES {
+                    budget.admit(b"ack").unwrap();
+                }
+                budget.admit(b"ack").unwrap_err()
+            };
+            let closed = |why: &str| {
+                let mut collector = ReplyCollector::new("LAN", WAITS);
+                collector
+                    .begin(b"offer".to_vec(), &[envelope(EnvType::Message)])
+                    .unwrap();
+                collector.mark_frames_sent();
+                collector.first(ReplyWait::Closed(why.into())).unwrap_err()
+            };
+            let deadline = |stage: &'static str| {
+                let mut progress = DialProgress::new("LAN", WAITS);
+                progress.stage = stage;
+                progress
+                    .on_deadline("lan", "the contact", Duration::from_secs(40))
+                    .unwrap_err()
+            };
+            for went in [
+                closed(PEER_CLOSED),
+                closed("link tag failed"),
+                overflow(true),
+                deadline("sending frames"),
+                with_frames_may_have_gone("lan write timeout".into()),
+            ] {
+                assert!(frames_may_have_gone(&went), "{went}");
+                assert_eq!(with_frames_may_have_gone(went.clone()), went);
+            }
+            for before in [
+                overflow(false),
+                deadline("connecting and in the Noise handshake"),
+                "lan connect: cannot connect (Connection refused)".to_string(),
+            ] {
+                assert!(!frames_may_have_gone(&before), "{before}");
+            }
         }
 
         fn envelope(kind: EnvType) -> Vec<u8> {

@@ -1327,8 +1327,12 @@ async fn exchange_frames_on<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // RAX1 (attachments): only to a listener whose hello offered them.
     crate::attachments::check_frames(frames, hints.att())?;
+    // From the first frame on, a failure says the peer may have read some
+    // (also a refusal of the first one before it went out: the safe side).
     for frame in frames {
-        io.send(transport, frame).await?;
+        io.send(transport, frame)
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
     }
     if frames.is_empty() {
         // The listener's hello said it sends an RRH1 (or a HAVE, RUP1):
@@ -1347,22 +1351,28 @@ async fn exchange_frames_on<S: AsyncRead + AsyncWrite + Unpin>(
         // end; an RRH1 it may still send unasked is read to the end of its
         // side, as unread data at close would reset the link.
         progress.stage = "reading the listener's route hints";
-        read_peer_frames(io, transport, hints, progress.collector.idle_wait()).await?;
+        read_peer_frames(io, transport, hints, progress.collector.idle_wait())
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
         if hints.may_tell_unasked() {
-            read_to_the_end(io, transport, hints, progress).await?;
+            read_to_the_end(io, transport, hints, progress)
+                .await
+                .map_err(netutil::with_frames_may_have_gone)?;
         }
         return Ok(());
     }
     progress.stage = "waiting for a reply";
     let wait = progress.collector.first_wait();
-    let mut more = progress
-        .collector
-        .first(read_reply_hints(io, transport, wait, hints).await?)?;
+    let got = read_reply_hints(io, transport, wait, hints)
+        .await
+        .map_err(netutil::with_frames_may_have_gone)?;
+    let mut more = progress.collector.first(got)?;
     while more {
         let wait = progress.collector.idle_wait();
-        more = progress
-            .collector
-            .next(read_reply_hints(io, transport, wait, hints).await?)?;
+        let got = read_reply_hints(io, transport, wait, hints)
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
+        more = progress.collector.next(got)?;
     }
     push_on_link(io, transport, frames, hints, progress).await;
     Ok(())
@@ -2774,6 +2784,29 @@ mod tests {
         assert!(err.ends_with("(frames were sent)"), "{err}");
         drop(dialer);
         server.abort();
+    }
+
+    /// A peer that stops reading while the frames go out (Tor, p2p and
+    /// nearby links send them here too): the write that waits on it runs
+    /// out of time, and the error says the frames may have been delivered.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_fails_while_the_frames_go_out_says_they_may_have_gone() {
+        let (mut dialer, mut t, conn, peer_t) = session_pair().await;
+        // More than the link's buffer (`session_pair`), and the peer reads
+        // none.
+        let frames = vec![vec![0x5a; 60_000]; 6];
+        let mut progress = DialProgress::new("INTERNET", FAST);
+        progress
+            .collector
+            .begin(b"offer".to_vec(), &frames)
+            .unwrap();
+        let err = exchange_frames(&mut dialer, &mut t, &frames, &mut no_hints(), &mut progress)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("internet frame write timeout"), "{err}");
+        assert!(err.ends_with(netutil::FRAMES_MAY_HAVE_GONE), "{err}");
+        assert!(!progress.frames_sent);
+        drop((conn, peer_t));
     }
 
     /// The oversized RLB1 offer itself is also bounded (no frames sent yet).

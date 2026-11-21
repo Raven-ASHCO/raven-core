@@ -121,6 +121,14 @@ independent review.
   a build that ends the program on a panic would have closed the app). The stop is not taken for
   the friend's failure: the next start asks again at once, and a send, photo, update notice or
   session renewal that the stop cut short is tried again without an extra wait.
+- A message left with a mail friend is no longer taken for one that never left this computer when
+  the friend took it but no answer came back (the connection closed or broke first, or the answer
+  came too late): the friend may hold it. The next try leaves it with the friend again, and if she
+  kept it, her answer says so. Before, cancelling it did not say the contact may have it anyway,
+  and when its time ran out Raven said it never left this computer.
+- A message whose first try failed is no longer said to have never left this computer when Raven's
+  stop cut a later try while it went to the contact (the iPhone app pausing the engine, for one):
+  the contact may have it.
 - The iPhone's background refresh asks every mail friend, also one that had nothing just before the
   app went to the background.
 - A message to a friend whose Tor connection died without notice gets a new connection after 6
