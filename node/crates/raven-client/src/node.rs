@@ -398,6 +398,20 @@ pub(crate) fn node_elsewhere() -> bool {
         && !embedded_mode()
 }
 
+/// Whether this engine's node answers other programs too: the engine in
+/// the app's tunnel, whose node serves the profile's socket file
+/// (`RAVEN_NODE_SERVES_SOCKET=1`, embedded.rs) and whose client the app is.
+pub(crate) fn serves_others() -> bool {
+    #[cfg(feature = "embedded-node")]
+    {
+        crate::embedded::serves_socket()
+    }
+    #[cfg(not(feature = "embedded-node"))]
+    {
+        false
+    }
+}
+
 /// `RAVEN_LAB_NODE_ELSEWHERE=1` (debug builds with `RAVEN_LAB_TEST_A=1`
 /// only; a release build reads neither): this desktop engine acts as the
 /// iPhone app's does with Keep watch on ([`node_elsewhere`]).

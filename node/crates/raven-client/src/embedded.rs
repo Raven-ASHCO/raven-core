@@ -62,7 +62,7 @@ fn mode_from(ios: bool, value: Option<&str>) -> bool {
 }
 
 /// [`SERVES_SOCKET_ENV`] is `1`. Read once per process.
-fn serves_socket() -> bool {
+pub(crate) fn serves_socket() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var(SERVES_SOCKET_ENV).is_ok_and(|v| v.trim() == "1"))
 }

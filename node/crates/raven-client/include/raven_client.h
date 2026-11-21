@@ -48,6 +48,21 @@ void raven_free(char *response);
  * raven_free. */
 char *raven_watch_probe(const char *request_json);
 
+/* Keep watch (docs/IOS.md, section 8.2): one step of a profile's move into
+ * the app group's folder, at the app's launch and before its first
+ * raven_call (afterwards it is refused). One JSON object in:
+ *
+ *   {"step": "state" | "move" | "finish" | "undo",
+ *    "from": "<the profile in the app's container>",
+ *    "to": "<the same place below the app group's folder>",
+ *    "group": "<the app group's name>"}
+ *
+ * and the envelope of the op profile.move out (the stage and counts; an
+ * error names no folder, group or key). iOS debug builds only; every other
+ * build answers NOT_AVAILABLE_YET. Never NULL. Free the result with
+ * raven_free. */
+char *raven_profile_move(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

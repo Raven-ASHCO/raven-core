@@ -73,7 +73,8 @@ impl Moved {
 }
 
 /// A unit test's stand-in for iOS, on its own thread: a folder that counts
-/// as an app group's, and the look at the folders that only iOS takes.
+/// as an app group's, the look at the folders that only iOS takes, and
+/// whether this engine is the tunnel's (its node answers other programs).
 #[cfg(all(test, unix))]
 mod seam {
     use std::cell::{Cell, RefCell};
@@ -82,11 +83,21 @@ mod seam {
     thread_local! {
         static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static LOOK: Cell<bool> = const { Cell::new(false) };
+        static TUNNEL: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn set(root: Option<&Path>, look: bool) {
         ROOT.with(|r| *r.borrow_mut() = root.map(Path::to_path_buf));
         LOOK.with(|l| l.set(look));
+        TUNNEL.with(|t| t.set(look));
+    }
+
+    pub(super) fn as_the_tunnel(on: bool) {
+        TUNNEL.with(|t| t.set(on));
+    }
+
+    pub(super) fn tunnel() -> bool {
+        TUNNEL.with(Cell::get)
     }
 
     pub(super) fn root_for(dir: &Path) -> Option<PathBuf> {
@@ -108,6 +119,10 @@ mod seam {
     }
 
     pub(super) fn looks() -> bool {
+        false
+    }
+
+    pub(super) fn tunnel() -> bool {
         false
     }
 }
@@ -153,13 +168,16 @@ fn group_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// An op begins on this engine's profile ([`in_use_as`], with what this
-/// engine is).
+/// engine is). Only the engine whose node answers other programs (the
+/// tunnel's) holds the move's lock; the app's own engine holds none, as the
+/// tunnel's client and as the host of its own node alike: a step of a move
+/// runs in the app itself, before its engine opens the profile.
 #[cfg(unix)]
 pub(crate) fn in_use(
     inner: &Inner,
     op: &str,
 ) -> Result<Option<raven_core::profile_use::InUse>, ApiError> {
-    in_use_as(inner, op, crate::node::node_elsewhere())
+    in_use_as(inner, op, !(crate::node::serves_others() || seam::tunnel()))
 }
 
 #[cfg(not(unix))]
@@ -170,13 +188,15 @@ pub(crate) fn in_use(_inner: &Inner, _op: &str) -> Result<Option<()>, ApiError> 
 /// An op begins on this engine's profile. In an app group's folder it runs
 /// only where the profile's folder is (it would make the folder anew once
 /// an undo took the profile back), and:
-/// - the engine that hosts the node there (the tunnel's) holds the move's
-///   lock, shared, until what this returns is dropped: no step of a move
-///   runs under its op, and none of its ops under a step
+/// - the engine whose node answers other programs (the tunnel's) holds the
+///   move's lock, shared, until what this returns is dropped: no step of a
+///   move runs under its op, and none of its ops under a step
 ///   (`profile_use::in_use_under`; a step is waited for a moment);
-/// - the app as that node's client (`client`) holds nothing: no step runs
-///   beside it (a step is a launch of that same app), and iOS ends a
-///   suspended app that holds a lock in the group's folder;
+/// - the app's own engine (`client`: the tunnel's client, or the host of
+///   its own node while Keep watch is off) holds nothing: no step runs
+///   beside it (a step runs in that same app, before its engine opens the
+///   profile), and iOS ends a suspended app that holds a lock in the
+///   group's folder;
 /// - `node.stop` holds nothing in either: a step must not hold a stop off.
 ///
 /// Refused as `PROFILE_UNREADABLE` (the profile is being moved, or is not
@@ -265,12 +285,13 @@ fn flag_after(was: bool, changes: bool, untouched: Option<bool>) -> bool {
     }
 }
 
+/// One step at a time in this process (an engine's, or the launch's).
+#[cfg(all(target_os = "ios", debug_assertions))]
+static STEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(all(target_os = "ios", debug_assertions))]
 fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
-    use raven_core::profile_move::{self as pm, MoveError};
-    use serde_json::json;
-    // One step at a time in this process, so that the flag is one step's.
-    static STEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use raven_core::profile_move as pm;
     let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
     let was = moved.away();
     let changes = step != "state";
@@ -287,6 +308,19 @@ fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> 
         STEP_RUNS.store(true, Ordering::SeqCst);
         Runs
     });
+    let done = run_step(from, to, step, group);
+    moved.away.store(
+        flag_after(was, changes, pm::untouched(from, to)),
+        Ordering::SeqCst,
+    );
+    done
+}
+
+/// One step of the move, and its answer.
+#[cfg(all(target_os = "ios", debug_assertions))]
+fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
+    use raven_core::profile_move::{self as pm, MoveError};
+    use serde_json::json;
     let done = match step {
         "move" => pm::move_profile(from, to, group),
         "finish" => pm::finish(from, to, group),
@@ -300,10 +334,6 @@ fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> 
             removed: 0,
         }),
     };
-    moved.away.store(
-        flag_after(was, changes, pm::untouched(from, to)),
-        Ordering::SeqCst,
-    );
     match done {
         Ok(report) => Ok(json!({
             "stage": report.stage.as_str(),
@@ -325,10 +355,67 @@ fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> 
 
 #[cfg(not(all(target_os = "ios", debug_assertions)))]
 fn move_here(_moved: &Moved, _from: &Path, _to: &Path, _step: &str, _group: &str) -> OpResult {
-    Err(ApiError::of(
+    Err(not_in_this_build())
+}
+
+#[cfg(not(all(target_os = "ios", debug_assertions)))]
+fn not_in_this_build() -> ApiError {
+    ApiError::of(
         code::NOT_AVAILABLE_YET,
         format!("{OP}: Keep watch's lab, in debug builds for iOS only"),
-    ))
+    )
+}
+
+/// `raven_profile_move` (ffi.rs): one step of a profile's move at the app's
+/// launch, before any engine of this process exists, so that none is bound
+/// to the place the profile leaves and the launch goes on in the new one.
+/// `{"step", "from", "to", "group"}` in (the profile's old place, in the
+/// app's container, is named here: no engine says it), the op's envelope
+/// out. Refused once this process has an engine (`engine_made`): its ops
+/// may be under way on the profile. iOS debug builds only, as the op.
+pub(crate) fn call_at_launch(request_json: &str, engine_made: bool) -> String {
+    let answer = (|| -> OpResult {
+        let request: serde_json::Value = serde_json::from_str(request_json)
+            .map_err(|_| ApiError::bad_request(format!("{OP}: the request is not JSON")))?;
+        let args = request
+            .as_object()
+            .map(Args)
+            .ok_or_else(|| ApiError::bad_request(format!("{OP}: the request is not an object")))?;
+        let step = text(&args, "step")?;
+        let (from, to) = (
+            std::path::PathBuf::from(text(&args, "from")?),
+            std::path::PathBuf::from(text(&args, "to")?),
+        );
+        let group = text(&args, "group")?;
+        if !matches!(step, "state" | "move" | "finish" | "undo") {
+            return Err(ApiError::bad_request(format!(
+                "{OP}: \"step\" is state, move, finish or undo"
+            )));
+        }
+        if engine_made {
+            return Err(ApiError::of(
+                code::NOT_AVAILABLE_YET,
+                format!("{OP}: only before this launch's first call of the engine"),
+            ));
+        }
+        step_at_launch(&from, &to, step, group)
+    })();
+    let envelope = match answer {
+        Ok(result) => crate::envelope::success(result),
+        Err(e) => crate::envelope::failure(&e),
+    };
+    serde_json::to_string(&envelope).unwrap_or_else(|_| crate::LAST_RESORT.to_owned())
+}
+
+#[cfg(all(target_os = "ios", debug_assertions))]
+fn step_at_launch(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
+    let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
+    run_step(from, to, step, group)
+}
+
+#[cfg(not(all(target_os = "ios", debug_assertions)))]
+fn step_at_launch(_from: &Path, _to: &Path, _step: &str, _group: &str) -> OpResult {
+    Err(not_in_this_build())
 }
 
 #[cfg(test)]
@@ -378,6 +465,46 @@ mod tests {
             assert_eq!(flag_after(was, false, None), was);
             assert_eq!(flag_after(was, true, None), was);
         }
+    }
+
+    /// The launch's own entry (`raven_profile_move`): a request that lacks a
+    /// field or names another step is refused first, then one that comes
+    /// after the process's engine was made; off iOS (or in a release build)
+    /// the move is not there at all.
+    #[test]
+    fn the_move_at_launch_comes_before_the_engine_and_names_its_places() {
+        let ask = |request: Value, engine_made: bool| -> (bool, String, String) {
+            let answer: Value =
+                serde_json::from_str(&call_at_launch(&request.to_string(), engine_made)).unwrap();
+            (
+                answer["ok"] == true,
+                answer["error"]["code"].as_str().unwrap_or("").to_owned(),
+                answer["error"]["detail"].as_str().unwrap_or("").to_owned(),
+            )
+        };
+        let full =
+            json!({"step": "state", "from": "/c/x", "to": "/g/x", "group": "group.app.test"});
+        for lacking in ["step", "from", "to", "group"] {
+            let mut request = full.clone();
+            request.as_object_mut().unwrap().remove(lacking);
+            assert_eq!(ask(request, false).1, code::BAD_REQUEST, "{lacking}");
+        }
+        let mut other = full.clone();
+        other["step"] = json!("copy");
+        assert_eq!(ask(other, false).1, code::BAD_REQUEST);
+        for not_json in ["", "[]", "\"move\""] {
+            let answer: Value = serde_json::from_str(&call_at_launch(not_json, false)).unwrap();
+            assert_eq!(answer["error"]["code"], code::BAD_REQUEST, "{not_json}");
+        }
+        let (ok, code_said, detail) = ask(full.clone(), true);
+        assert!(!ok && code_said == code::NOT_AVAILABLE_YET);
+        assert!(
+            detail.contains("before this launch's first call"),
+            "{detail}"
+        );
+        let (ok, code_said, detail) = ask(full, false);
+        assert!(!ok && code_said == code::NOT_AVAILABLE_YET);
+        assert!(detail.contains("iOS only"), "{detail}");
     }
 
     /// Off iOS (or in a release build) the op is not there; a request
@@ -508,6 +635,24 @@ mod tests {
             !detail.contains("moved") && !detail.contains("folder"),
             "{detail}"
         );
+        // The app's own engine (not the tunnel's) holds no lock and waits
+        // for none: its op runs under a step's lock too, but still only
+        // where the profile's folder is.
+        seam::as_the_tunnel(false);
+        let step = open_lock(&ios.root.join(MOVE_LOCK)).unwrap();
+        assert!(alone(&step));
+        let began = std::time::Instant::now();
+        let (_, detail) = ask(&inner, "contacts.list");
+        assert!(
+            !detail.contains("moved") && !detail.contains("folder"),
+            "{detail}"
+        );
+        assert!(began.elapsed() < CALL_WAIT);
+        let elsewhere = Inner::new(Ok(ios.root.join("Library/Other")));
+        let (code, detail) = ask(&elsewhere, "contacts.list");
+        assert_eq!(code, code::PROFILE_UNREADABLE);
+        assert!(detail.contains("not in the app group's folder"), "{detail}");
+        assert!(!ios.root.join("Library/Other").exists());
     }
 
     /// The engine that hosts the node holds the move's lock, shared, for as
