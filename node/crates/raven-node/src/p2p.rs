@@ -274,11 +274,24 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::internet_direct::{self, blocking, P2P_LINK};
 use crate::learning::DialMeta;
-use crate::netutil::{self, Admission, ConnectWait, DialProgress};
+use crate::netutil::{self, Admission, ConnectWait, DialClock, DialProgress};
 use crate::proxy::ProxySource;
 
-/// The whole dial, below the 45 s IPC cap (as Internet direct).
-const DIAL_DEADLINE: Duration = Duration::from_secs(40);
+/// The whole dial, counted from its start ([`netutil::DialClock`]): the
+/// check's contact book read and name lookups ([`RESOLVE_TIMEOUT`] a name)
+/// come out of it, so the dial ends on its own deadline, with what came
+/// back, below the 45 s bounds of the outbox worker and the IPC. Begun after
+/// the check, it let a dial whose names were slow to resolve run past those
+/// bounds, and they ended it first.
+pub(crate) const DIAL_DEADLINE: Duration = Duration::from_secs(40);
+/// How long the reason for a dial's failure may take at most
+/// ([`explain_unreachable`], [`explain_stale_link`]: a contact book read on
+/// the blocking pool): less than the bounds around a dial leave after its
+/// deadline (the outbox worker's and the IPC's 45 s, a probe's slack), so a
+/// busy pool lets them end no dial, and holds back no error for long. Past
+/// it, the error goes back without its reason: `raven status` keeps none
+/// for that dial, and learning gets no relay answers from it.
+pub(crate) const REASON_GRACE: Duration = Duration::from_secs(2);
 /// Connecting to the contact (direct, then circuits), within the dial.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
 /// How often the host re-reads the relay allow-list and re-publishes status.
@@ -2275,6 +2288,18 @@ fn unreachable_line(why: Why) -> String {
     format!("a contact is unreachable ({})", why.token())
 }
 
+/// The dial's error `e` with its reason (`explain`, given `e`), or `e`
+/// alone once the reason took [`REASON_GRACE`].
+async fn explained<F>(e: String, explain: impl FnOnce(String) -> F) -> String
+where
+    F: std::future::Future<Output = String>,
+{
+    let plain = e.clone();
+    tokio::time::timeout(REASON_GRACE, explain(e))
+        .await
+        .unwrap_or(plain)
+}
+
 /// The error `e` of a connect to `peer` (the contact `contact`) that failed,
 /// plus the reason block ([`raven_core::reach_diag`]) after whatever it
 /// already says (Phase 1's refusal hint stays in front, for older clients).
@@ -3060,10 +3085,33 @@ pub(crate) async fn dial_with_path_meta(
     frames: &[Vec<u8>],
     meta: DialMeta,
 ) -> Result<(Vec<Vec<u8>>, Option<DeliveryPath>), String> {
+    // The whole dial counts from here ([`DIAL_DEADLINE`]), its check too, and
+    // so does a probe's own bound (learning's exploration, `meta.within`).
+    let clock = DialClock::start(meta.deadline(DIAL_DEADLINE));
     P2P_LINK.require_live()?;
     let expected = internet_direct::parse_pub_hex(expected_pub_hex)?;
     let target = p2p_route::parse_p2p_dial(multiaddr).map_err(|e| format!("p2p dial: {e}"))?;
-    let mut check = check_dial(data_dir, expected, &target).await?;
+    let mut check = clock
+        .before_link(
+            "p2p",
+            "checking the contact and resolving its addresses",
+            check_dial(data_dir, expected, &target),
+        )
+        .await?;
+    // A probe measures the connect (its bound is the connect wait and a
+    // slack): one whose check left it less than its connect wait ends here,
+    // nothing dialled and nothing observed, as when the worker's bound ended
+    // it before its own counted the check. Learning takes no sample of the
+    // name lookups for one of the connect.
+    let waits = crate::learning::waits(&expected, OutboxCarrier::P2p);
+    if meta.within.is_some() && clock.left() < waits.connect {
+        return Err(format!(
+            "p2p dial to the contact, a probe, timed out while checking the contact and \
+             resolving its addresses: less of its {}s was left than its connect wait; nothing \
+             was dialled",
+            clock.deadline().as_secs()
+        ));
+    }
     let mut peer: PeerId = match check.peer {
         Some(peer) => peer,
         None => target
@@ -3082,10 +3130,10 @@ pub(crate) async fn dial_with_path_meta(
     let host = current_host().ok_or_else(|| P2P_NOT_RUNNING.to_string())?;
     let started = Instant::now();
     let net = crate::learning::net();
-    let waits = crate::learning::waits(&expected, OutboxCarrier::P2p);
     let mut progress = DialProgress::waiting(P2P_LINK.wire, &waits);
     progress.collector.set_race(meta.race);
     progress.send_check = meta.send_check;
+    progress.counted_from(clock);
     let connect_wait = progress.connect.clone();
     let mut path = None;
     let mut relay = None;
@@ -3098,9 +3146,7 @@ pub(crate) async fn dial_with_path_meta(
     // goes through (review 5a-3, [`stale_relayed_link`]).
     let mut reused = false;
     let mut riding: Option<(Arc<HostHandle>, Vec<PeerId>)> = None;
-    // A probe's own bound (learning's exploration): it ends here, observed.
-    let deadline = meta.deadline(DIAL_DEADLINE);
-    let outcome = tokio::time::timeout(deadline, async {
+    let outcome = tokio::time::timeout_at(clock.ends_at(), async {
         progress.stage = "connecting (direct, then through a relay)";
         let dialled_on = Arc::clone(&host);
         reused = host.connected(&peer);
@@ -3211,19 +3257,30 @@ pub(crate) async fn dial_with_path_meta(
             let e = with_refusal_hint(e, &peer, &relays, started);
             // Why nobody answered, after the hint.
             Err(if connect_failed {
-                explain_unreachable(data_dir, &expected, peer, e, started).await
+                explained(e, |e| {
+                    explain_unreachable(data_dir, &expected, peer, e, started)
+                })
+                .await
             } else if let Some(via) = stale(&e) {
-                explain_stale_link(data_dir, &expected, peer, via, e, started).await
+                explained(e, |e| {
+                    explain_stale_link(data_dir, &expected, peer, via, e, started)
+                })
+                .await
             } else {
                 e
             })
         }
         Err(_) => match progress
-            .on_deadline("p2p", "the contact", deadline)
+            .on_deadline("p2p", "the contact", clock.deadline())
             .map_err(|e| with_refusal_hint(e, &peer, &relays, started))
         {
             Err(e) => Err(match stale(&e) {
-                Some(via) => explain_stale_link(data_dir, &expected, peer, via, e, started).await,
+                Some(via) => {
+                    explained(e, |e| {
+                        explain_stale_link(data_dir, &expected, peer, via, e, started)
+                    })
+                    .await
+                }
                 None => e,
             }),
             replies => replies,
@@ -9359,6 +9416,122 @@ mod tests {
         // Not a contact (or not verified): refused, nothing dialled.
         assert!(err.starts_with(raven_core::CONTACT_NOT_VERIFIED), "{err}");
         assert!(err.contains("nothing was dialled"), "{err}");
+    }
+
+    /// A p2p dial's own deadline counts from the start of the dial, its
+    /// check too ([`DIAL_DEADLINE`]; here a probe's bound of 1 s): a check
+    /// that outlasts the whole deadline (its contact book read waits behind
+    /// a blocking pool held until the dial has ended, as names slow to
+    /// resolve also keep it) ends the dial at that deadline, saying nothing
+    /// was dialled. Its clock began after the check, so the dial waited for
+    /// the check and only then had its deadline, and the outbox worker's
+    /// and the IPC's 45 s bounds could end it first: here it never ends,
+    /// and the guard of 20 s fails the test.
+    #[test]
+    fn a_slow_check_comes_out_of_the_dials_own_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = hex::encode(Identity::from_seed(&[0x6C; 32]).public_key_bytes());
+        let target = p2p_route::peer_route(&peer(0x6C));
+        let meta = DialMeta {
+            within: Some(Duration::from_secs(1)),
+            ..DialMeta::default()
+        };
+        // Made after `dir`, so it ends (and its blocking thread with it) first.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async {
+            // The only blocking thread is held until the dial has ended.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || {
+                let _ = held.recv();
+            });
+            let frames = [vec![0x5a; 64]];
+            let dial = dial_with_path_meta(dir.path(), &target, &expected, &frames, meta);
+            let err = tokio::time::timeout(Duration::from_secs(20), dial)
+                .await
+                .expect("the dial ends on its own deadline, not after its check")
+                .unwrap_err();
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            err
+        });
+        drop(rt);
+        if !raven_core::p2p_live_enabled() {
+            assert_eq!(err, raven_core::P2P_HOLD);
+            return;
+        }
+        assert_eq!(
+            err,
+            "p2p dial to the contact timed out after 1s while checking the contact and \
+             resolving its addresses; nothing was dialled"
+        );
+        assert!(!netutil::frames_may_have_gone(&err), "{err}");
+        assert_eq!(
+            crate::outbox::dial_error_code(&err),
+            crate::outbox::code::NOT_REACHABLE
+        );
+    }
+
+    /// A probe (learning's exploration: its bound is the connect wait and a
+    /// slack) whose check left it less than its connect wait ends after the
+    /// check, nothing dialled and nothing observed: it would measure the
+    /// name lookups, not the connect. Here its bound is half the connect
+    /// wait, as after a check that took more than the slack. It went on to
+    /// dial (here: no p2p host runs, so P2P_NOT_RUNNING).
+    #[tokio::test]
+    async fn a_probe_whose_check_left_less_than_its_connect_wait_dials_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bob = Identity::from_seed(&[0x6D; 32]).public_key_bytes();
+        let route = crate::outbox::test_rig::contacts_p2p(dir.path(), &bob, "");
+        let connect = crate::learning::waits(&bob, OutboxCarrier::P2p).connect;
+        assert!(connect >= Duration::from_secs(2), "{connect:?}");
+        let meta = DialMeta {
+            within: Some(connect / 2),
+            ..DialMeta::default()
+        };
+        let none: [Vec<u8>; 0] = [];
+        let err = dial_with_path_meta(dir.path(), &route.dial, &hex::encode(bob), &none, meta)
+            .await
+            .unwrap_err();
+        if !raven_core::p2p_live_enabled() {
+            assert_eq!(err, raven_core::P2P_HOLD);
+            return;
+        }
+        assert!(
+            err.starts_with(
+                "p2p dial to the contact, a probe, timed out while checking the contact"
+            ),
+            "{err}"
+        );
+        assert!(err.ends_with("nothing was dialled"), "{err}");
+        assert!(!netutil::frames_may_have_gone(&err), "{err}");
+        assert_eq!(
+            crate::outbox::dial_error_code(&err),
+            crate::outbox::code::NOT_REACHABLE
+        );
+    }
+
+    /// A failed dial's reason may take [`REASON_GRACE`], no more
+    /// ([`explained`]): one that takes longer (its contact book read waits
+    /// behind a busy blocking pool) is left out, and the error goes back
+    /// alone. So a dial that failed at its own deadline still ends before
+    /// the bounds around it (the outbox worker's and the IPC's 45 s), and
+    /// one that failed early is not held back for long.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_dials_reason_takes_its_grace_at_most() {
+        let reason = |e: String| async move { format!("{e}; the reason") };
+        assert_eq!(
+            explained("no answer".into(), reason).await,
+            "no answer; the reason"
+        );
+        let stuck = |_: String| std::future::pending::<String>();
+        let began = tokio::time::Instant::now();
+        assert_eq!(explained("no answer".into(), stuck).await, "no answer");
+        assert_eq!(began.elapsed(), REASON_GRACE);
     }
 
     /// A p2p dial goes to a current, unblocked, verified contact only: the

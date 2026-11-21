@@ -37,11 +37,25 @@ pub(crate) const MAX_IPC_CONNECTIONS: usize = 64;
 /// How often the UDS server checks that its socket path still points at it.
 #[cfg(unix)]
 const SOCKET_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// The IPC's bound on a program's LAN dial, a backstop: the carrier's own
+/// deadline (40 s) ends the dial first and keeps what came back; this cut
+/// ends only a dial whose carrier did not end in time, and loses that.
 const LAN_DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 /// The refusal of a LAN dial while `raven lan off` is in effect
 /// (protocol/RAVEN_ERROR_CODES_V1.md).
 const LAN_OFF: &str = "LAN_OFF";
+/// The same backstop for a program's Internet direct, p2p and nearby dials:
+/// a nearby and a p2p dial count their own 40 s from the start of the dial,
+/// a nearby dial's wait for its pipe and a p2p dial's name lookups included
+/// ([`crate::netutil::DialClock`]).
 const INTERNET_DIAL_TIMEOUT: Duration = Duration::from_secs(45);
+// Those two deadlines end a program's dial before this cut does, a p2p
+// dial's reason for a failure included.
+const _: () = assert!(
+    crate::nearby::DIAL_DEADLINE.as_millis() < INTERNET_DIAL_TIMEOUT.as_millis()
+        && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
+            < INTERNET_DIAL_TIMEOUT.as_millis()
+);
 use raven_core::node_policy::{load_policy, update_settings};
 use raven_core::queue::{DeliveryState, OutgoingQueue, QueueItem};
 use raven_core::transport::TransportKind;

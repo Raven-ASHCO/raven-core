@@ -366,9 +366,11 @@ const ON_LINK_MARGIN: Duration = Duration::from_secs(8);
 const ON_LINK_MIN: Duration = Duration::from_secs(3);
 
 /// How long the chunks of an offer may ride this dial's link, `elapsed`
-/// into the dial: what the dial's own deadline leaves (a program's dial
-/// has 45 s, over Tor 75 s), [`ON_LINK_MAX`] at most. None: not enough is
-/// left; the task sends them in a dial of its own.
+/// into the dial (as [`crate::netutil::DialProgress::elapsed`] counts it:
+/// from the start of a nearby or p2p dial, its wait for a pipe or its check
+/// included): what the dial's own deadline leaves (a program's dial has
+/// 45 s, over Tor 75 s), [`ON_LINK_MAX`] at most. None: not enough is left;
+/// the task sends them in a dial of its own.
 pub(crate) fn on_link_budget(carrier: OutboxCarrier, elapsed: Duration) -> Option<Duration> {
     let limit = if carrier == OutboxCarrier::Onion {
         raven_core::onion::ONION_DIAL_DEADLINE

@@ -126,6 +126,12 @@ independent review.
   came too late): the friend may hold it. The next try leaves it with the friend again, and if she
   kept it, her answer says so. Before, cancelling it did not say the contact may have it anyway,
   and when its time ran out Raven said it never left this computer.
+- A try over Bluetooth nearby or peer-to-peer now counts what comes before the connection against
+  its own 40 seconds: a Bluetooth try's wait for its link, a peer-to-peer try's address lookups,
+  and either one's look in the contact book. Before, its 40 seconds began only after them, so
+  Raven's outer limit of 45 seconds could end the try first and lose what it knew: a message the
+  contact or a mail friend had already taken waited for the next try, and one a friend had not got
+  was taken for one she may hold.
 - A message whose first try failed is no longer said to have never left this computer when Raven's
   stop cut a later try while it went to the contact (the iPhone app pausing the engine, for one):
   the contact may have it.

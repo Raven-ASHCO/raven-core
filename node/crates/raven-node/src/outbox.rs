@@ -148,15 +148,30 @@ const P2P_CLOSE_RECHECK: Duration = Duration::from_secs(2);
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// When the lock was busy: try again soon, without counting a failure.
 const LOCK_BUSY_RETRY: Duration = Duration::from_secs(5);
-/// Hard bound on one dial (the carriers have their own 40 s deadline, which
-/// a nearby dial starts only once its pipe is up and a p2p dial once it read
-/// the book and resolved its names, so this bound may end one first:
-/// [`dial_exceeded`]).
+/// Hard bound on one dial. The carriers' own deadlines (40 s; an onion
+/// dial's is Tor's, [`default_deadline`]) end a dial first, keeping what
+/// came back and saying whether its frames went out: a nearby and a p2p
+/// dial count theirs from the start of the dial, so their contact check, a
+/// nearby dial's wait for its pipe and a p2p dial's name lookups come out of
+/// it ([`crate::netutil::DialClock`]), and a LAN or Internet direct dial
+/// makes at most its contact checks (book reads) before its own. This bound
+/// ends a dial only when its carrier did not end in time ([`dial_exceeded`]).
 const DIAL_DEADLINE: Duration = Duration::from_secs(45);
-/// An exploration probe's carrier gives up at the probe's deadline; the
-/// worker's bound on it is this much later (a p2p dial reads the book
-/// before its clock starts).
+/// An exploration probe's carrier gives up at the probe's deadline
+/// ([`DialMeta::within`]); the worker's bound on it is this much later, for
+/// what the carrier does after that (its error, learning's hook, a p2p
+/// dial's reason for a failure: [`crate::p2p::REASON_GRACE`] at most) and
+/// for the contact checks an Internet direct dial makes before its clock
+/// starts.
 const PROBE_OUTER_SLACK: Duration = Duration::from_secs(5);
+// The nearby and p2p carriers' own deadlines end a dial before the
+// worker's bounds do, a p2p dial's reason for a failure included.
+const _: () = assert!(
+    crate::nearby::DIAL_DEADLINE.as_millis() < DIAL_DEADLINE.as_millis()
+        && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
+            < DIAL_DEADLINE.as_millis()
+        && crate::p2p::REASON_GRACE.as_millis() < PROBE_OUTER_SLACK.as_millis()
+);
 /// Objects (and owed ACKs) sent in one dial at most; the rest go next round.
 const MAX_FRAMES_PER_DIAL: usize = 16;
 /// Live objects tracked at most (the store's one-prepared-message-per-session
@@ -2892,9 +2907,11 @@ pub(crate) trait Dialer: Send + Sync {
     /// (learning connectivity's exploration, Phase 6a): an authenticated
     /// link and nothing else. It takes no frames, so a probe can never carry
     /// a user message. The deadline is the carrier's own
-    /// ([`DialMeta::within`]), so a probe that runs out of time still
-    /// reaches learning through the carrier's hook. Test dialers need not
-    /// override it.
+    /// ([`DialMeta::within`], counted from the start of the dial), so a
+    /// probe that runs out of time still reaches learning through the
+    /// carrier's hook; a p2p probe whose check left it less than its connect
+    /// wait ends before dialling, unobserved. Test dialers need not override
+    /// it.
     fn probe_within(
         &self,
         data_dir: &Path,
@@ -2934,14 +2951,14 @@ fn default_deadline(route: &OutboxRoute) -> Duration {
 
 /// What a dial that the worker's bound ended says ([`DIAL_DEADLINE`]). The
 /// carrier's own deadline, which keeps what came back and says whether the
-/// frames went out, did not end it first: a nearby dial that waited for its
-/// pipe, or a p2p dial that read the book and resolved its names, may have
-/// written them and had no time for their answers. So with frames it says
-/// they may have gone ([`crate::netutil::with_frames_may_have_gone`]): a
-/// friend may hold what it carried ([`deposit_with_custodians`]). It errs on
-/// the safe side: the bound may also have come before any frame (a slow
-/// pipe, then a handshake that stalled), and what the dial was to carry is
-/// then taken for what may have left too.
+/// frames went out, ends a dial first ([`crate::netutil::DialClock`]),
+/// unless its caller asked for less ([`Dialer::dial_within`]) or the
+/// carrier did not end in time. Then nothing tells how far the dial got, so
+/// with frames it says they may have gone
+/// ([`crate::netutil::with_frames_may_have_gone`]): a friend may hold what
+/// it carried ([`deposit_with_custodians`]). It errs on the safe side: the
+/// bound may also have come before any frame (a handshake that stalled),
+/// and what the dial was to carry is then taken for what may have left too.
 fn dial_exceeded(deadline: Duration, frames: &[Vec<u8>]) -> String {
     let exceeded = format!("outbox dial exceeded {}s", deadline.as_secs());
     if frames.is_empty() {
@@ -3118,9 +3135,10 @@ impl Dialer for NetDialer {
 
     /// The carrier itself gives up at `deadline` ([`DialMeta::within`]), so
     /// its hook still tells learning how the probe ended; the worker's own
-    /// bound is [`PROBE_OUTER_SLACK`] later, for what the carrier does before
-    /// its clock starts (review learning-8: cut from outside, a probe that
-    /// ran out of time taught nothing).
+    /// bound is [`PROBE_OUTER_SLACK`] later, for what the carrier does after
+    /// that and an Internet direct dial's checks before its clock starts
+    /// (review learning-8: cut from outside, a probe that ran out of time
+    /// taught nothing).
     fn probe_within(
         &self,
         data_dir: &Path,
@@ -14661,8 +14679,8 @@ mod tests {
             crate::netutil::with_frames_may_have_gone("lan write timeout".into()),
             WRITE
         );
-        // What the worker's bound says (a nearby dial that waited for its
-        // pipe, say).
+        // What the worker's bound says (a dial its caller gave less time
+        // than its carrier's own deadline, say: `Dialer::dial_within`).
         const EXCEEDED: &str = "outbox dial exceeded 45s; the frames may have been delivered";
         assert_eq!(dial_exceeded(DIAL_DEADLINE, &[vec![0x5a]]), EXCEEDED);
         for (seed, carol_seed, why) in [
@@ -17702,11 +17720,12 @@ mod tests {
         drop(silent);
     }
 
-    /// The worker's bound ends a dial before its carrier's own deadline (as
-    /// it ends a nearby dial that waited for its pipe): with frames, the
-    /// error says they may have gone, so a friend's deposit it ended is not
-    /// called unsent ([`dial_exceeded`]); without frames it does not. The
-    /// code stays the one for a contact that could not be reached.
+    /// The worker's bound ends a dial before its carrier's own deadline when
+    /// the caller asked for less (as here: a bound of 1 s,
+    /// [`NetDialer::dial_path_within`]): with frames, the error says they
+    /// may have gone, so a friend's deposit it ended is not called unsent
+    /// ([`dial_exceeded`]); without frames it does not. The code stays the
+    /// one for a contact that could not be reached.
     #[test]
     fn a_dial_the_worker_ends_says_its_frames_may_have_gone() {
         if !test_rig::lab_backends() {

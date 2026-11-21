@@ -88,6 +88,13 @@ const INBOX_FRESH: Duration = Duration::from_secs(86_400);
 const TAG_UNKNOWN_FIRST: Duration = Duration::from_secs(60);
 const TAG_UNKNOWN_MAX: Duration = Duration::from_secs(600);
 const PER_DIAL_DEADLINE: Duration = Duration::from_secs(45);
+// The nearby and p2p carriers' own deadlines end a custody dial before this
+// bound does, a p2p dial's reason for a failure included.
+const _: () = assert!(
+    crate::nearby::DIAL_DEADLINE.as_millis() < PER_DIAL_DEADLINE.as_millis()
+        && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
+            < PER_DIAL_DEADLINE.as_millis()
+);
 /// A custody dial over Tor has Tor's waits (design 2026-10-tor-fallback
 /// §3.5): the onion dial's own deadline, and a little more.
 const ONION_DIAL_DEADLINE: Duration =

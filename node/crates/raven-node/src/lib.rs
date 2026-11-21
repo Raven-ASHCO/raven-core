@@ -1146,12 +1146,29 @@ pub(crate) mod netutil {
         pub(crate) send_check: bool,
         /// When the dial began ([`Self::timing`]).
         started: tokio::time::Instant,
+        /// The dial's own clock, begun before this progress was
+        /// ([`Self::counted_from`]).
+        clock: Option<DialClock>,
     }
 
     impl DialProgress {
-        /// How long ago the dial began.
+        /// How long ago the dial began: by its own clock when it has one
+        /// ([`Self::counted_from`]), so the attachments' chunks that ride its
+        /// link are budgeted within its deadline
+        /// ([`crate::attachments::on_link_budget`]).
         pub(crate) fn elapsed(&self) -> Duration {
-            self.started.elapsed()
+            self.clock
+                .map_or_else(|| self.started.elapsed(), |clock| clock.elapsed())
+        }
+
+        /// The dial counts from its own `clock` ([`DialClock`]: begun before
+        /// this progress, at the start of a nearby or p2p dial, so the time
+        /// its checks, its wait for a pipe and its name lookups took counts
+        /// in [`Self::elapsed`] too). Its timing still counts from this
+        /// progress ([`Self::timing`]: learning connectivity's samples of
+        /// the link itself).
+        pub(crate) fn counted_from(&mut self, clock: DialClock) {
+            self.clock = Some(clock);
         }
 
         /// A dial with today's connect wait per address
@@ -1186,6 +1203,7 @@ pub(crate) mod netutil {
                 connect: ConnectWait::new(connect),
                 send_check: false,
                 started: tokio::time::Instant::now(),
+                clock: None,
             }
         }
 
@@ -1246,6 +1264,76 @@ pub(crate) mod netutil {
                 deadline.as_secs(),
                 self.stage
             ))
+        }
+    }
+
+    /// A carrier dial's own deadline, counted from the start of the dial:
+    /// what the dial does before its link (a contact book read, a nearby
+    /// dial's wait for its pipe, a p2p dial's name lookups) comes out of it
+    /// too. So the dial ends on its own deadline, which keeps what came back
+    /// and says whether the frames went out ([`DialProgress::on_deadline`]),
+    /// before a longer bound around it ends it from outside and loses all
+    /// of that (the outbox worker's and the IPC's 45 s, a custody dial's).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct DialClock {
+        began: tokio::time::Instant,
+        deadline: Duration,
+    }
+
+    impl DialClock {
+        /// The clock of a dial that begins now and may take `deadline` in
+        /// all.
+        pub(crate) fn start(deadline: Duration) -> Self {
+            Self {
+                began: tokio::time::Instant::now(),
+                deadline,
+            }
+        }
+
+        /// The whole dial's deadline: what its time-out names.
+        pub(crate) fn deadline(&self) -> Duration {
+            self.deadline
+        }
+
+        /// When the dial's time is up.
+        pub(crate) fn ends_at(&self) -> tokio::time::Instant {
+            self.began + self.deadline
+        }
+
+        /// How long ago the dial began.
+        pub(crate) fn elapsed(&self) -> Duration {
+            self.began.elapsed()
+        }
+
+        /// What is left of the dial's time now (zero once it is up).
+        pub(crate) fn left(&self) -> Duration {
+            self.ends_at()
+                .saturating_duration_since(tokio::time::Instant::now())
+        }
+
+        /// The error of the `carrier`'s dial whose time was up while it was
+        /// `doing` a step before its link: it says nothing was dialled (no
+        /// frame went out, [`frames_may_have_gone`]).
+        pub(crate) fn ran_out(&self, carrier: &str, doing: &str) -> String {
+            format!(
+                "{carrier} dial to the contact timed out after {}s while {doing}; nothing was \
+                 dialled",
+                self.deadline.as_secs()
+            )
+        }
+
+        /// `step`, a part of the `carrier`'s dial before its link (`doing`:
+        /// what the time-out says it was doing), within what is left: its
+        /// result, or once the time is up [`Self::ran_out`].
+        pub(crate) async fn before_link<T>(
+            &self,
+            carrier: &str,
+            doing: &str,
+            step: impl Future<Output = Result<T, String>>,
+        ) -> Result<T, String> {
+            tokio::time::timeout_at(self.ends_at(), step)
+                .await
+                .unwrap_or_else(|_| Err(self.ran_out(carrier, doing)))
         }
     }
 
@@ -3015,6 +3103,85 @@ pub(crate) mod netutil {
             ] {
                 assert!(!frames_may_have_gone(&before), "{before}");
             }
+        }
+
+        /// A dial's clock counts from its start ([`DialClock`]): what is
+        /// left shrinks as the dial goes, a step before the link keeps its
+        /// own answer while the clock runs, and one still going when it runs
+        /// out ends then, saying nothing was dialled (no frame left, so no
+        /// friend holds what the dial was to carry).
+        #[tokio::test(start_paused = true)]
+        async fn a_dials_clock_counts_from_its_start() {
+            let began = tokio::time::Instant::now();
+            let clock = DialClock::start(Duration::from_secs(40));
+            assert_eq!(clock.deadline(), Duration::from_secs(40));
+            assert_eq!(clock.ends_at(), began + Duration::from_secs(40));
+            assert_eq!(clock.left(), Duration::from_secs(40));
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert_eq!(clock.left(), Duration::from_secs(25));
+
+            let doing = "checking the contact";
+            assert_eq!(
+                clock.before_link("nearby", doing, async { Ok(7) }).await,
+                Ok(7)
+            );
+            assert_eq!(
+                clock
+                    .before_link("nearby", doing, async {
+                        Err::<(), _>("refused".to_string())
+                    })
+                    .await,
+                Err("refused".to_string())
+            );
+
+            let err = clock
+                .before_link(
+                    "nearby",
+                    doing,
+                    std::future::pending::<Result<(), String>>(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(tokio::time::Instant::now(), clock.ends_at());
+            assert_eq!(clock.left(), Duration::ZERO);
+            assert_eq!(
+                err,
+                "nearby dial to the contact timed out after 40s while checking the contact; \
+                 nothing was dialled"
+            );
+            assert!(!frames_may_have_gone(&err), "{err}");
+            assert_eq!(
+                crate::outbox::dial_error_code(&err),
+                crate::outbox::code::NOT_REACHABLE
+            );
+        }
+
+        /// A dial's progress counts how long ago the dial began by the
+        /// dial's own clock once its carrier gives it that clock
+        /// ([`DialProgress::counted_from`]), so the chunks that ride its
+        /// link are budgeted within the dial's deadline; its timing
+        /// (learning's samples of the link) still counts from the progress.
+        #[tokio::test(start_paused = true)]
+        async fn a_dials_progress_counts_from_its_clock() {
+            let clock = DialClock::start(Duration::from_secs(40));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut progress = DialProgress::new("p2p", WAITS);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(progress.elapsed(), Duration::from_secs(2));
+            progress.counted_from(clock);
+            assert_eq!(progress.elapsed(), Duration::from_secs(32));
+            assert_eq!(progress.timing().total_ms, 2_000);
+            // 32 s into the dial: 5 s of chunks, ending 3 s before its
+            // deadline. Counted from the progress it was 20 s, to 52 s: 12 s
+            // past the deadline.
+            let budget = |elapsed| {
+                crate::attachments::on_link_budget(raven_core::OutboxCarrier::P2p, elapsed)
+            };
+            assert_eq!(budget(progress.elapsed()), Some(Duration::from_secs(5)));
+            assert_eq!(
+                budget(Duration::from_secs(2)),
+                Some(Duration::from_secs(20))
+            );
         }
 
         fn envelope(kind: EnvType) -> Vec<u8> {
