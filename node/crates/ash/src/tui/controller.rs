@@ -1808,9 +1808,18 @@ pub(super) fn name_warning(
 }
 
 /// A name as names are compared: sanitized as cli.rs saves a petname, and in
-/// lower case.
-fn name_key(name: &str) -> String {
-    sanitize_terminal_line(name.trim()).to_lowercase()
+/// lower case. The joiner and the non-joiner may stand in a name (the
+/// Persian half-space, a joined emoji), and where they change nothing on
+/// screen two names that differ only by one look the same: they are left
+/// out here, so such a pair is the same name (as the app engine compares
+/// names, raven-client's contacts.rs). Also what cli.rs compares a new
+/// petname by, and `group_cli::author_of` a group label.
+pub(crate) fn name_key(name: &str) -> String {
+    sanitize_terminal_line(name.trim())
+        .chars()
+        .filter(|c| !matches!(c, '\u{200C}' | '\u{200D}'))
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// `name` (lower case) with each look-alike letter of [`CONFUSABLES`] as the
@@ -2496,6 +2505,70 @@ mod tests {
         assert_eq!(name_warning(&contacts, "  ", &new), None);
     }
 
+    /// A joiner or a non-joiner, which a name may keep (the Persian
+    /// half-space, a joined emoji), changes nothing on screen after a letter
+    /// that never joins: such a name looks exactly like the one without it,
+    /// and is that name here.
+    #[test]
+    fn names_that_differ_only_by_a_joiner_are_one_name() {
+        // A Persian name whose first letter never joins the next one,
+        // verified; and Carol, not verified.
+        let reza = named(0xB0, "\u{0631}\u{0636}\u{0627}", true);
+        let carol = named(0xC0, "Carol", false);
+        let contacts = vec![reza.clone(), carol.clone()];
+        let new = named(0xE0, "", false).pub_hex;
+        for hidden in ['\u{200C}', '\u{200D}'] {
+            let twin: String = ['\u{0631}', hidden, '\u{0636}', '\u{0627}']
+                .iter()
+                .collect();
+            assert_eq!(
+                check_name(&contacts, &twin, &new),
+                NameCheck::VerifiedClash(reza.pub_hex.clone()),
+                "U+{:04X}",
+                hidden as u32
+            );
+            // The friend keeps their own name, with or without it.
+            assert_eq!(check_name(&contacts, &twin, &reza.pub_hex), NameCheck::Free);
+            assert_eq!(
+                check_name(&contacts, &format!("Ca{hidden}rol"), &new),
+                NameCheck::Taken(carol.pub_hex.clone()),
+                "U+{:04X}",
+                hidden as u32
+            );
+            // With a look-alike letter as well, it still looks like the
+            // verified friend's name.
+            let bob = named(0xB1, "Bob", true);
+            assert_eq!(
+                check_name(
+                    std::slice::from_ref(&bob),
+                    &format!("B{hidden}\u{043E}b"),
+                    &new
+                ),
+                NameCheck::VerifiedClash(bob.pub_hex.clone())
+            );
+            // Not verified: the look-alike is pointed out, as without it.
+            let cop = named(0xD0, "cop", false);
+            assert_eq!(
+                name_warning(
+                    std::slice::from_ref(&cop),
+                    &format!("\u{0441}{hidden}\u{043E}\u{0440}"),
+                    &new
+                ),
+                Some(NameWarning::LooksLike(cop.pub_hex.clone()))
+            );
+        }
+        // Another name is still another name.
+        assert_eq!(
+            check_name(&contacts, "\u{0631}\u{0636}\u{0648}\u{06CC}", &new),
+            NameCheck::Free
+        );
+        // A name of nothing but these is no name.
+        assert_eq!(
+            check_name(&contacts, "\u{200C}\u{200D}", &new),
+            NameCheck::Empty
+        );
+    }
+
     #[test]
     fn remove_runs_with_stdin_closed() {
         if testkit::run_in_child(&format!(
@@ -2578,6 +2651,25 @@ mod tests {
         assert!(why.contains(HIDDEN_CODE), "{why}");
         assert_no_code(&why, &carol.fingerprint);
         assert_eq!(controller.load_contacts().expect("contacts"), contacts);
+
+        // A name that differs from a friend's only by a joiner or a
+        // non-joiner, which no screen shows, is that friend's name: the
+        // core refuses the save of it too.
+        for twin in [
+            "Bo\u{200C}b",
+            "B\u{200D}ob",
+            "Car\u{200C}ol",
+            "Ca\u{200D}rol",
+        ] {
+            assert_ne!(
+                check_name(&contacts, twin, &pasted.pub_hex),
+                NameCheck::Free,
+                "{twin:?}"
+            );
+            let refused = controller.save_friend(&pasted, twin, &Verify::Unpinned);
+            assert!(refused.result.is_err(), "{twin:?}");
+            assert_eq!(controller.load_contacts().expect("contacts"), contacts);
+        }
     }
 
     /// Runs every store job among `cmds` as the store worker runs them, and

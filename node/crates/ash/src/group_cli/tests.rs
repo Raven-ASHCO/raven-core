@@ -238,12 +238,15 @@ fn an_author_who_is_not_your_friend_is_marked_and_never_named_as_a_friend() {
     let (dir, me) = profile(&[("Ana", &admin), ("Bo", &bo)]);
     let d = dir.path();
     // Strangers the admin named: plainly, as your friend Bo, as Bo with a
-    // Cyrillic o, and as you.
+    // Cyrillic o, as you, and as Bo with a non-joiner or a joiner in it,
+    // which a label may keep and no screen shows.
     let strangers = [
         (Identity::from_seed(&[0x51; 32]), "Ola"),
         (Identity::from_seed(&[0x52; 32]), "Bo"),
         (Identity::from_seed(&[0x53; 32]), "B\u{043E}"),
         (Identity::from_seed(&[0x54; 32]), "You"),
+        (Identity::from_seed(&[0x55; 32]), "B\u{200C}o"),
+        (Identity::from_seed(&[0x56; 32]), "B\u{200D}o"),
     ];
     let salt = [0x66; 16];
     let id = group::group_id_for(&admin.public_key_bytes(), &salt);
@@ -346,6 +349,8 @@ fn a_delivery_list_never_names_a_stranger_as_a_friend() {
         (Identity::from_seed(&[0x52; 32]), "Bo"),
         (Identity::from_seed(&[0x53; 32]), "B\u{043E}"),
         (Identity::from_seed(&[0x54; 32]), "You"),
+        (Identity::from_seed(&[0x55; 32]), "B\u{200C}o"),
+        (Identity::from_seed(&[0x56; 32]), "B\u{200D}o"),
     ];
     let salt = [0x67; 16];
     let id = group::group_id_for(&admin.public_key_bytes(), &salt);

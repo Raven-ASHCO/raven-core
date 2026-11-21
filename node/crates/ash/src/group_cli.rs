@@ -497,12 +497,10 @@ pub(super) fn author_of(view: &GroupView, key: &Key, names: &HashMap<Key, String
 
 /// Whether `label` is, or only looks like, a name this profile shows for
 /// someone other than `key`: one of its friends' names, or "you" (compared
-/// as the terminal app compares names: sanitized, ignoring case and
-/// look-alike letters).
+/// as the terminal app compares names: sanitized, ignoring case, a joiner
+/// or a non-joiner, and look-alike letters).
 fn passes_for_yours(label: &str, key: &Key, names: &HashMap<Key, String>) -> bool {
-    let fold = |name: &str| {
-        super::tui::fold_confusables(&sanitize_terminal_line(name.trim()).to_lowercase())
-    };
+    let fold = |name: &str| super::tui::fold_confusables(&super::tui::name_key(name));
     let want = fold(label);
     !want.is_empty()
         && (want == "you"

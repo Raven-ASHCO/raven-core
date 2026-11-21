@@ -7199,12 +7199,17 @@ fn save_contact_from(
 
     // Petnames are the primary local label and the Send picker key: unique
     // on this device (case-insensitive), so a later add can never shadow one.
+    // Compared as the terminal app compares names (`tui::name_key`): two
+    // that differ only by a joiner or a non-joiner, which a name may keep
+    // and no screen shows, are one name. (A petname of nothing else has no
+    // such name to compare: it is no contact's that has none.)
     if !pet.is_empty() {
-        let want = pet.to_lowercase();
-        if let Some(other) = contacts
-            .iter()
-            .find(|c| !c.pub_hex.eq_ignore_ascii_case(&ed_hex) && c.petname.to_lowercase() == want)
-        {
+        let want = tui::name_key(&pet);
+        if let Some(other) = contacts.iter().find(|c| {
+            !want.is_empty()
+                && !c.pub_hex.eq_ignore_ascii_case(&ed_hex)
+                && tui::name_key(&c.petname) == want
+        }) {
             // Another key under a verified contact's name is a key change
             // attempt ("I reinstalled, here is my new card"), as the terminal
             // app's NAME-CLASH says: the verified key stays, nothing is saved.
@@ -21412,6 +21417,14 @@ pub_hex     d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
         let err =
             add_contact(dir.path(), &carol.address(), &c_hex, "bob", "", None, "").unwrap_err();
         assert!(err.contains("already used"), "{err}");
+        // A name that differs from Bob's only by a joiner or a non-joiner,
+        // which a name may keep and no screen shows, is Bob's name.
+        for hidden in ['\u{200C}', '\u{200D}'] {
+            let twin = format!("Bo{hidden}b");
+            let err =
+                add_contact(dir.path(), &carol.address(), &c_hex, &twin, "", None, "").unwrap_err();
+            assert!(err.contains("already used"), "{err}");
+        }
         let err = add_contact(
             dir.path(),
             &carol.address(),
@@ -21440,6 +21453,16 @@ pub_hex     d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
         // Re-adding the same key under its own petname is an update, not a clash.
         add_contact(dir.path(), &carol.address(), &c_hex, "carol", "", None, "").unwrap();
         assert_eq!(load_contacts(dir.path()).unwrap().len(), 3);
+        // A contact saved with no petname and no tag has no name to clash
+        // with: a petname of nothing but a non-joiner is saved as before.
+        let dan = ident(0x0d);
+        let d_hex = hex::encode(dan.public_key_bytes());
+        add_contact(dir.path(), &dan.address(), &d_hex, "", "", None, "").unwrap();
+        assert_eq!(load_contacts(dir.path()).unwrap()[3].petname, "");
+        let eve = ident(0x0e);
+        let e_hex = hex::encode(eve.public_key_bytes());
+        add_contact(dir.path(), &eve.address(), &e_hex, "\u{200C}", "", None, "").unwrap();
+        assert_eq!(load_contacts(dir.path()).unwrap().len(), 5);
     }
 
     #[test]
