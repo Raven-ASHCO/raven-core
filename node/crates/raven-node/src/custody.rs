@@ -191,6 +191,8 @@ struct PassTimes {
     again_after: Duration,
     /// [`NEW_TURNS_FOR`].
     new_turns_for: Duration,
+    /// The longest sleep between two looks of a pass: [`LOOK_AT_LEAST`].
+    look: Duration,
 }
 
 impl PassTimes {
@@ -211,6 +213,7 @@ impl PassTimes {
             base,
             again_after: (base / 10).min(AGAIN_AFTER),
             new_turns_for: NEW_TURNS_FOR,
+            look: LOOK_AT_LEAST,
         }
     }
 }
@@ -234,7 +237,8 @@ thread_local! {
     static ROUTES_FOUND_FOR_TESTS: std::cell::RefCell<Option<RoutesFound>> =
         const { std::cell::RefCell::new(None) };
     /// The looks of this test thread's passes that ask several custodians
-    /// at the same time ([`Pass::ask_at_once`]).
+    /// at the same time ([`Pass::ask_at_once`]), or that wait for an
+    /// earlier pass's turn ([`Pass::wait_for_earlier`]).
     static LOOKS_FOR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// A mail check's deadline as this test thread sees it
     /// ([`pass_deadline`]), in place of the process's own (it belongs to
@@ -369,8 +373,9 @@ enum Wake {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Meanwhile {
     /// The pass whose turn it is ([`Pass::number`]). While it is out no
-    /// other pass starts one ([`Pass::plan`]), and a pass that ends takes
-    /// back what it leaves out ([`TurnsOut`]).
+    /// other pass starts one ([`Pass::plan`]), a later pass that has not
+    /// asked that custodian waits for it ([`Pass::may_wait`]), and a pass
+    /// that ends takes back what it leaves out ([`TurnsOut`]).
     pass: u64,
     /// A wake: [`peer_seen`] named it, or its new routes, an encounter, a
     /// kick, a network change or Tor coming up ([`Shared::wake`],
@@ -490,10 +495,15 @@ struct Shared {
     linked: HashMap<[u8; 32], Instant>,
     /// Per custodian: when a fetch last dialled it over Tor.
     onion_fetch_at: HashMap<[u8; 32], Instant>,
-    /// While a fetch pass asks several custodians at the same time: where
+    /// While a fetch pass asks several custodians at the same time, or
+    /// waits for an earlier pass's turn ([`Pass::wait_for_earlier`]): where
     /// it hears that one may have come due ([`Self::ring`]), with the
     /// number of the [`Bell`] that hung it.
     bell: Option<(u64, std::sync::mpsc::Sender<Note>)>,
+    /// When a pass first found an earlier pass's turn of a custodian out
+    /// ([`NoTurn::Earlier`]).
+    #[cfg(test)]
+    earlier_for_tests: OnceLock<std::time::Instant>,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -560,7 +570,8 @@ impl Shared {
     }
 
     /// A custodian may have come due: a fetch pass that is asking several
-    /// at the same time looks now ([`Pass::ask_at_once`]), not at its next
+    /// at the same time, or waits for an earlier pass's turn, looks now
+    /// ([`Pass::ask_at_once`], [`Pass::wait_for_earlier`]), not at its next
     /// look.
     fn ring(&self) {
         if let Some((_, bell)) = &self.bell {
@@ -572,14 +583,18 @@ impl Shared {
     /// its mark was taken back ([`TurnsOut`]). If a later pass began on this
     /// schedule (a node restarted in this process while the old node's pass
     /// still worked), it may have left that custodian for this turn
-    /// ([`Pass::plan`]): it looks again now if it is still asking
-    /// ([`Self::ring`]), and `true`: the fetcher, whose sleep was worked out
-    /// without that custodian, is to wake too ([`wake_the_fetcher`]): at
-    /// once if that pass has ended, or as it ends (then for one more pass,
-    /// which takes only what is due or has a new tag to register: rg3). It
-    /// slept on before, up to an interval, with that custodian due (review
-    /// custody-lost-wakes 2, finding 1). Nothing when no later pass began,
-    /// which is how the fetcher runs its passes: one at a time.
+    /// ([`Pass::plan`]) and wait for it ([`Pass::may_wait`]): it looks again
+    /// now ([`Self::ring`]), and `true`: the fetcher, whose sleep was worked
+    /// out without that custodian, is to wake too ([`wake_the_fetcher`]),
+    /// whatever that pass does then: at once if it has ended, or as it ends,
+    /// for one more pass, which takes only what is due or has a new tag to
+    /// register (rg3). A later pass that no longer waits (it grew old, or a
+    /// mail check's budget was spent) leaves that custodian to that pass;
+    /// one that asked it leaves that pass nothing to do there (review
+    /// custody-lost-wakes 3, nit 3). It slept on before, up to an interval,
+    /// with that custodian due (review custody-lost-wakes 2, finding 1).
+    /// Nothing when no later pass began, which is how the fetcher runs its
+    /// passes: one at a time.
     fn earlier_turn_ended(&self, pass: u64) -> bool {
         let later = self.last_pass > pass;
         if later {
@@ -1772,6 +1787,16 @@ fn node_pass(shared: &Mutex<Shared>, data_dir: &Path, identity: &Identity, net: 
 ///   ([`in_asking_order`]), each worked out when its place frees. With one
 ///   custodian in all, or one at a time, each turn runs on the pass's own
 ///   thread, one after the other, once.
+/// - **A turn of an earlier pass is waited for** (a node restarted in this
+///   process while the old node's pass still works): a custodian whose
+///   turn it is, not asked yet in this pass, is asked once that turn has
+///   ended, if it is due then or has a new tag to register (rg3), as long
+///   as the pass may wait ([`Pass::may_wait`]: while it is young and a mail
+///   check's budget lasts; the pass, and the forward pass after it, end
+///   that much later, up to [`NEW_TURNS_FOR`] with no check). A pass with
+///   no turn of its own out used to end at once, and a mail check that
+///   waited for it reported done without that friend, whom the fetcher
+///   asked only after (review custody-lost-wakes 3, nit 4).
 /// - **Nothing else changes:** who is asked, what each one is asked and
 ///   told, the dials' deadlines, each custodian's schedule, parks and
 ///   failures; a custodian that comes due during a long pass sees its
@@ -1795,7 +1820,20 @@ fn fetch_pass_with(
     // Custody handoff (P5.21): each round registers this node's inbound
     // tags at the custodian (TAGS REGISTER ahead of RELEASE and FETCH).
     let handoff = handoff_live();
-    let register_due = handoff && std::mem::take(&mut lock_of(shared).register_due);
+    // The custodians whose turn is out as the pass begins, each an earlier
+    // pass's: this pass takes its number only after this hold, so every
+    // mark here was put by a pass with a lower one (and `Pass::plan`
+    // decides anyway). One that ends during the pass's setup, or after its
+    // first look's clock was read, makes its custodian due after that time:
+    // the pass works that custodian out once more, at its clock (review
+    // custody-lost-wakes 5, finding 1, one after the other; 6, finding 1,
+    // at the same time).
+    let (register_due, out_as_it_began) = {
+        let mut s = lock_of(shared);
+        let register_due = handoff && std::mem::take(&mut s.register_due);
+        let out: HashSet<[u8; 32]> = s.in_pass.keys().copied().collect();
+        (register_due, out)
+    };
     // Home custodians (Phase 3): chosen again after an offer changed and at
     // least every minute; a change is announced (counts only in the log).
     if hints_live && lock_of(shared).take_home_refresh(now) {
@@ -1853,29 +1891,56 @@ fn fetch_pass_with(
         base: times.base,
         again_after: times.again_after,
         new_turns_for: times.new_turns_for,
+        look: times.look,
         offers,
         cache,
         reg_cache,
         inbox_changed: false,
     };
-    if io.at_once <= 1 || targets.len() <= 1 {
-        // One after the other, each worked out when its turn comes.
+    // Whether the pass left a custodian it had not looked at to an earlier
+    // pass's turn of it that outlasted its wait.
+    let left = if io.at_once <= 1 || targets.len() <= 1 {
+        // One after the other, each worked out when its turn comes; one
+        // whose turn an earlier pass has out, once that has ended.
+        let began = std::time::Instant::now();
+        let mut earlier = Vec::new();
         for (custodian, peers) in &targets {
             if io.budget_spent() {
                 break;
             }
-            if let Some(turn) = pass.plan(io, custodian, peers, (now, wall), true) {
-                let asked = ask(turn, &asking);
-                pass.settle(io, asked);
+            let mut planned = pass.plan(io, custodian, peers, (now, wall), true);
+            if matches!(planned, Err(NoTurn::NotNow)) && out_as_it_began.contains(custodian) {
+                // Not due at the pass's time, but an earlier pass's turn of
+                // it was out as the pass began, and may have ended since.
+                planned = pass.plan(io, custodian, peers, pass_clock((now, wall), began), false);
+            }
+            match planned {
+                Ok(turn) => {
+                    let asked = ask(turn, &asking);
+                    pass.settle(io, asked);
+                }
+                Err(NoTurn::Earlier) => earlier.push((*custodian, peers.clone())),
+                Err(NoTurn::NotNow) => {}
             }
         }
+        pass.wait_for_earlier(io, earlier, (now, wall), began)
     } else {
-        pass.ask_at_once(io, targets, (now, wall));
-    }
+        pass.ask_at_once(io, targets, (now, wall), &out_as_it_began)
+    };
     let mut s = lock_of(shared);
     s.tags = pass.cache;
     s.register_tags = pass.reg_cache;
     s.keep_targets(&target_keys);
+    // A contact linked (a tag of a new session may wait to be registered:
+    // rg3), and the pass left a custodian it never looked at to an earlier
+    // pass's turn: the next pass, which the fetcher runs as that turn ends
+    // (`Shared::earlier_turn_ended`), may take it before its time, if the
+    // tag still waits there (`registration_wanted`; with none, that pass
+    // only works the tags out). It used to wait for its own next time
+    // (review custody-lost-wakes 5, finding 3).
+    if left && pass.register_due {
+        s.register_due = true;
+    }
     pass.inbox_changed
 }
 
@@ -2234,7 +2299,13 @@ struct FromPassThread {
 /// override of its thread (the handoff gate, base ops only, a policy, a
 /// session lifetime...) pushes it there too, or its turns run without it;
 /// the tests that set those run their passes one turn at a time, on their
-/// own thread (`at_once: 1`).
+/// own thread (`at_once: 1`). But for the tests of a new tag's early turn
+/// (rg3) beside an earlier pass's turn: they open the handoff gate on the
+/// later pass's thread alone, where rg3 is worked out, and check when a
+/// custodian is asked, not what its turn sends (no TAGS: review
+/// custody-lost-wakes 8, finding 3); the earlier pass, in some of them,
+/// shuts it on its own thread alone, and its turns send no registration
+/// either way (review custody-lost-wakes 9, finding 3).
 #[cfg(test)]
 type TurnGate = Arc<dyn Fn() + Send + Sync>;
 
@@ -2371,8 +2442,17 @@ struct Keeper {
     /// The contacts whose mail it may hold (`fetch_targets`).
     peers: Vec<[u8; 32]>,
     /// Looked at in this pass: only its first look may take it before its
-    /// time, for a new tag to register (rg3).
+    /// time, for a new tag to register (rg3). A look that found its turn
+    /// out, an earlier pass's ([`NoTurn::Earlier`]), was none: it used to
+    /// spend that first look, and a new tag then waited for its own next
+    /// time after that turn (review custody-lost-wakes 3, nit 5).
     looked: bool,
+    /// Its last look found an earlier pass's turn of it out, or (before its
+    /// first) that turn was out as the pass began: the next look works it
+    /// out once more if it finds it not due at the look's clock, which may
+    /// have been read before that turn ended (review custody-lost-wakes 5,
+    /// finding 2; 6, finding 1).
+    earlier_out: bool,
     /// Its turns in this pass.
     turns: u32,
     /// When its last turns that dialled it started (the pass's clock), the
@@ -2404,6 +2484,7 @@ impl Keeper {
             custodian,
             peers,
             looked: false,
+            earlier_out: false,
             turns: 0,
             started: std::collections::VecDeque::new(),
             out: false,
@@ -2448,10 +2529,18 @@ impl Keeper {
     }
 }
 
-/// While a pass asks several custodians at the same time, the schedule
-/// rings it ([`Shared::ring`]); the bell comes down when the pass ends,
-/// however it ends. Only its own: a pass of a node that stopped may end
-/// after a new node's pass has hung its bell (review mail-friends-2 N3).
+/// While a pass asks several custodians at the same time, or one that asks
+/// them one after the other waits for an earlier pass's turn
+/// ([`Pass::wait_for_earlier`]), the schedule rings it ([`Shared::ring`]);
+/// the bell comes down when that is over, however it ends. Only its own: a
+/// pass of a node that stopped may end after a new node's pass has hung
+/// its bell (review mail-friends-2 N3). One bell at a time: the pass that
+/// hung the last one is rung (of two passes, the new node's, which is the
+/// one that waits for the other's turns; of three, a middle one that waits
+/// for the oldest's takes it from the newest for that wait, and leaves
+/// none), and one whose bell it replaced hears a wake at its next look
+/// (within its `look`: [`LOOK_AT_LEAST`]); its turns' ends still come at
+/// once, on the channel each turn has.
 struct Bell<'a>(&'a Mutex<Shared>, u64);
 
 impl<'a> Bell<'a> {
@@ -2482,6 +2571,37 @@ struct Settled {
     missed: bool,
 }
 
+/// Why [`Pass::plan`] started no turn of a custodian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoTurn {
+    /// Not now: parked, not due (and not taken before its time, rg3), or a
+    /// turn of it is out that is no earlier pass's.
+    NotNow,
+    /// A turn of it is out, an earlier pass's ([`Meanwhile::pass`]: a node
+    /// restarted in this process while the old node's pass still works).
+    /// That was no look at it ([`Keeper::looked`]), and a pass that has not
+    /// asked it waits for that turn while it may ([`Pass::may_wait`]). Only
+    /// a later pass waits for an earlier one, never the other way: two
+    /// passes never wait for each other, and the old node's pass is given
+    /// no more work. A pass that waits is rung as that turn ends
+    /// ([`Shared::earlier_turn_ended`]) while its bell is the one hung
+    /// ([`Bell`]), and looks at its next look otherwise.
+    Earlier,
+}
+
+/// A fetch pass's clock ([`Pass::ask_at_once`], [`Pass::wait_for_earlier`]):
+/// its time `now` and `wall` (ms) plus what has gone by since `began`, and
+/// never behind this device's own, by which kicks, wakes and links make a
+/// custodian due, and a turn that ends does (review mail-friends-2 L3: it
+/// ran behind by the pass's setup, so a ring found the custodian it rang
+/// for not due yet, and its turn waited for a later look).
+fn pass_clock((now, wall): (Instant, u64), began: std::time::Instant) -> (Instant, u64) {
+    let at = (now + began.elapsed()).max(Instant::now());
+    let gone = at.saturating_duration_since(now);
+    let gone_ms = u64::try_from(gone.as_millis()).unwrap_or(u64::MAX);
+    (at, wall.saturating_add(gone_ms))
+}
+
 /// One fetch pass's own things: what a custodian's turn is worked out from
 /// ([`Pass::plan`]) and what is noted when it has ended
 /// ([`Pass::settle`]), both on the pass's thread.
@@ -2501,6 +2621,8 @@ struct Pass<'a> {
     /// it gives those that had their turn another one ([`PassTimes`]).
     again_after: Duration,
     new_turns_for: Duration,
+    /// Its longest sleep between two looks ([`LOOK_AT_LEAST`]).
+    look: Duration,
     /// The custody offers custodians announced (RRH1 §12), read once.
     offers: HashMap<[u8; 32], raven_core::learned_routes::LearnedCustody>,
     cache: TagCache,
@@ -2515,13 +2637,13 @@ impl Pass<'_> {
     /// lock hold ([`Shared::begin_fetch`]): a wake while the turn is worked
     /// out (a kick, a network change, Tor coming up, a link, new routes, an
     /// encounter, a deposit there) acts on its entry as at any other time.
-    /// `None`: not now (parked, not due yet: its entry stays; or a turn of
-    /// it is out, another pass's). `first`: the pass's first look, which
-    /// also takes a custodian that is not due but has a new tag to register
-    /// (rg3); a later look takes only what came due. What it reads beyond
-    /// the schedule (the stores' tags, the beacon) it reads with the turns'
-    /// work held ([`AtWork`]), as a turn's own work: never while another
-    /// turn is at its own.
+    /// `Err`: no turn, and why ([`NoTurn`]): parked or not due yet (its
+    /// entry stays), or a turn of it is out, another pass's. `first`: the
+    /// pass's first look, which also takes a custodian that is not due but
+    /// has a new tag to register (rg3); a later look takes only what came
+    /// due. What it reads beyond the schedule (the stores' tags, the
+    /// beacon) it reads with the turns' work held ([`AtWork`]), as a turn's
+    /// own work: never while another turn is at its own.
     fn plan(
         &mut self,
         io: &PassIo<'_>,
@@ -2529,23 +2651,39 @@ impl Pass<'_> {
         peers: &[[u8; 32]],
         (now, wall): (Instant, u64),
         first: bool,
-    ) -> Option<Turn> {
+    ) -> Result<Turn, NoTurn> {
         let (shared, handoff) = (self.shared, self.handoff);
         let (data_dir, identity) = (self.asking.data_dir, self.asking.identity);
         let custodian = *custodian;
         // Its next time (`now` with no entry yet: it was never asked).
         let due_in = |s: &Shared| s.states.get(&custodian).map_or(now, |(_, due, _)| *due);
+        // A turn of it that is out: an earlier pass's, or another's.
+        let number = self.number;
+        let out = |s: &Shared| {
+            s.in_pass.get(&custodian).map(|meanwhile| {
+                if meanwhile.pass < number {
+                    #[cfg(test)]
+                    let _ = s.earlier_for_tests.set(std::time::Instant::now());
+                    NoTurn::Earlier
+                } else {
+                    NoTurn::NotNow
+                }
+            })
+        };
         {
             let s = lock_of(shared);
+            if s.parked(&custodian, None, now).is_some() {
+                return Err(NoTurn::NotNow);
+            }
             // A turn of it is out, another pass's (see below, where the turn
             // would start: that is the check that counts): nothing to work
             // out, and the turns' work is not waited for (review
             // custody-lost-wakes 2, finding 2).
-            if s.in_pass.contains_key(&custodian) || s.parked(&custodian, None, now).is_some() {
-                return None;
+            if let Some(why) = out(&s) {
+                return Err(why);
             }
             if !first && due_in(&s) > now {
-                return None;
+                return Err(NoTurn::NotNow);
             }
         }
         let _work = AtWork::begin(self.asking.work);
@@ -2621,8 +2759,11 @@ impl Pass<'_> {
         // for the first (review custody-lost-wakes, finding 4).
         let (state, empty) = {
             let mut s = lock_of(shared);
-            if s.in_pass.contains_key(&custodian) || (due.min(due_in(&s)) > now && !early) {
-                return None;
+            if let Some(why) = out(&s) {
+                return Err(why);
+            }
+            if due.min(due_in(&s)) > now && !early {
+                return Err(NoTurn::NotNow);
             }
             let entry = s.states.remove(&custodian);
             s.begin_fetch(&custodian, self.number);
@@ -2651,7 +2792,7 @@ impl Pass<'_> {
             BTreeMap::new()
         };
         let wants_tags = registering && registration_wanted(&state, &register, wall);
-        Some(Turn {
+        Ok(Turn {
             custodian,
             now,
             wall,
@@ -2678,31 +2819,34 @@ impl Pass<'_> {
     /// end is noted as it comes ([`Self::noted`]). The pass sleeps until a
     /// turn ends, the schedule rings ([`Shared::ring`]) or the next
     /// custodian's time comes ([`Self::next_look`]); it is over when no turn
-    /// is out. A turn that panicked ends the pass as a panic in a pass
-    /// always did: no turn starts after it, and it is resumed once the turns
-    /// that are out have ended and been noted; so is a panic on the pass's
-    /// own thread (a turn asked there, or noting one).
+    /// is out, unless it waits for an earlier pass's turn of a custodian it
+    /// has not asked, as for a turn of its own ([`Self::may_wait`]). A turn
+    /// that panicked ends the pass as a panic in a pass always did: no turn
+    /// starts after it, and it is resumed once the turns that are out have
+    /// ended and been noted; so is a panic on the pass's own thread (a turn
+    /// asked there, or noting one). `out_as_it_began`: the custodians whose
+    /// turn an earlier pass had out as the pass began ([`fetch_pass_with`]).
+    /// `true`: it left a custodian it never looked at, whose turn an earlier
+    /// pass had out at its last look (or as the pass began), to that turn.
     fn ask_at_once(
         &mut self,
         io: &PassIo<'_>,
         targets: raven_core::custody_client::FetchTargets,
         (now, wall): (Instant, u64),
-    ) {
+        out_as_it_began: &HashSet<[u8; 32]>,
+    ) -> bool {
         let asking = self.asking;
         let from = FromPassThread::here();
         let began = std::time::Instant::now();
-        // The pass's clock: its time plus what has gone by, and never behind
-        // this device's own, by which kicks, wakes and links make a
-        // custodian due (review mail-friends-2 L3: it ran behind by the
-        // pass's setup, so a ring found the custodian it rang for not due
-        // yet, and its turn waited for a later look).
-        let pass_time = || {
-            let at = (now + began.elapsed()).max(Instant::now());
-            let gone = at.saturating_duration_since(now);
-            let gone_ms = u64::try_from(gone.as_millis()).unwrap_or(u64::MAX);
-            (at, wall.saturating_add(gone_ms))
-        };
+        let pass_time = || pass_clock((now, wall), began);
         let mut keepers: Vec<Keeper> = targets.into_iter().map(Keeper::new).collect();
+        // One whose turn an earlier pass had out as the pass began: that turn
+        // may end after the first look's clock is read, and that end makes it
+        // due then, so its first look too works it out once more (review
+        // custody-lost-wakes 6, finding 1).
+        for k in &mut keepers {
+            k.earlier_out = out_as_it_began.contains(&k.custodian);
+        }
         in_asking_order(&mut keepers, &lock_of(self.shared).failures);
         let (bell, notes) = std::sync::mpsc::channel::<Note>();
         let rung = Bell::hang(self.shared, &bell);
@@ -2733,6 +2877,9 @@ impl Pass<'_> {
                     .filter(|n| keepers[*n].turns == 0)
                     .chain((0..keepers.len()).filter(|n| keepers[*n].turns > 0))
                     .collect();
+                // A custodian not asked yet in this pass whose turn an
+                // earlier pass has out, at this look.
+                let mut earlier = false;
                 for n in order {
                     if !may_start || out >= io.at_once {
                         break;
@@ -2745,9 +2892,42 @@ impl Pass<'_> {
                         continue;
                     }
                     let first = !std::mem::replace(&mut k.looked, true);
+                    // An earlier pass's turn of it was out at its last look,
+                    // and may have ended after this look's clock was read
+                    // (that end makes it due then): not due at that clock,
+                    // it is worked out once more, at the clock now.
+                    let mut again = std::mem::take(&mut k.earlier_out);
                     let custodian = k.custodian;
-                    let Some(turn) = self.plan(io, &custodian, &keepers[n].peers, at, first) else {
-                        continue;
+                    let mut look = (at, first);
+                    let planned = loop {
+                        match self.plan(io, &custodian, &keepers[n].peers, look.0, look.1) {
+                            Err(NoTurn::NotNow) if std::mem::take(&mut again) => {
+                                look = (pass_time(), false);
+                            }
+                            planned => break planned,
+                        }
+                    };
+                    let turn = match planned {
+                        Ok(turn) => turn,
+                        Err(NoTurn::Earlier) => {
+                            // No look at it, when this look was to be its
+                            // first (`look.1`): its first, which may take it
+                            // before its time for a new tag (rg3), is still
+                            // to come. Not when it had its look before (it
+                            // may have been asked in this pass), nor when
+                            // this look's first plan of it was one and said
+                            // not now (that turn started after it): only a
+                            // first look takes one early, and one is left to
+                            // that turn (the pass's `true`) only if it had
+                            // none (review custody-lost-wakes 7, finding 2).
+                            if look.1 {
+                                keepers[n].looked = false;
+                            }
+                            keepers[n].earlier_out = true;
+                            earlier |= keepers[n].turns == 0;
+                            continue;
+                        }
+                        Err(NoTurn::NotNow) => continue,
                     };
                     keepers[n].starts(&turn, young);
                     match on_its_own_thread(scope, (n, turn), asking, &from, &bell) {
@@ -2762,14 +2942,28 @@ impl Pass<'_> {
                         }
                     }
                 }
-                if out == 0 {
+                // With no turn out the pass is over, unless it waits for an
+                // earlier pass's turn of a custodian it has not asked, as
+                // for one of its own: that turn's end rings the next look
+                // ([`Shared::earlier_turn_ended`]).
+                let waits = if earlier {
+                    // At the clock now: a turn asked on this thread took
+                    // its time since the look began.
+                    self.may_wait(io, now, pass_time().0)
+                } else {
+                    Duration::ZERO
+                };
+                if out == 0 && waits.is_zero() {
                     break;
                 }
-                let wait = if may_start && out < io.at_once {
+                let mut wait = if may_start && out < io.at_once {
                     self.next_look(&keepers, pass_time().0, young, held)
                 } else {
-                    LOOK_AT_LEAST
+                    self.look
                 };
+                if out == 0 {
+                    wait = wait.min(waits);
+                }
                 // Everything heard by now, then the next look.
                 let mut heard = notes.recv_timeout(wait).ok();
                 while let Some(note) = heard {
@@ -2814,6 +3008,7 @@ impl Pass<'_> {
         if let Some(panic) = died {
             std::panic::resume_unwind(panic);
         }
+        keepers.iter().any(|k| k.earlier_out && !k.looked)
     }
 
     /// Keeper number `n`'s turn has ended with `asked`, at the pass's time
@@ -2892,17 +3087,19 @@ impl Pass<'_> {
         }
     }
 
-    /// How long a pass with turns out sleeps at `now` (its clock) when no
+    /// How long a pass with turns out (or one that waits for an earlier
+    /// pass's turn, [`Self::may_wait`]) sleeps at `now` (its clock) when no
     /// turn ends and the schedule does not ring: until the first of its
     /// custodians that may start a turn is due (parks, rests and
     /// [`TURNS_IN_AN_INTERVAL`] included; those that had their turn may
     /// have another while the pass is `young`, or while a turn that holds
     /// it keeps it going, `held`, if their last turn reached them), between
-    /// [`LOOK_AGAIN`] and [`LOOK_AT_LEAST`]. One that may not start another
-    /// turn is left out: it is due, and the pass would look every 200 ms for
-    /// nothing. So is one whose turn another pass has out: with its entry
-    /// out of `states` it looks due, but no turn starts here until that one
-    /// ends ([`Self::plan`]).
+    /// [`LOOK_AGAIN`] and its `look` ([`LOOK_AT_LEAST`]). One that may not
+    /// start another turn is left out: it is due, and the pass would look
+    /// every 200 ms for nothing. So is one whose turn another pass has out:
+    /// with its entry out of `states` it looks due, but no turn starts here
+    /// until that one ends ([`Self::plan`]), and the end of an earlier
+    /// pass's rings this one ([`Shared::earlier_turn_ended`]).
     fn next_look(&self, keepers: &[Keeper], now: Instant, young: bool, held: bool) -> Duration {
         let s = lock_of(self.shared);
         keepers
@@ -2923,8 +3120,99 @@ impl Pass<'_> {
                 due.saturating_duration_since(now)
             })
             .min()
-            .unwrap_or(LOOK_AT_LEAST)
-            .clamp(LOOK_AGAIN, LOOK_AT_LEAST)
+            .unwrap_or(self.look)
+            .clamp(LOOK_AGAIN, self.look)
+    }
+
+    /// How much longer this pass (its time `now`) may wait at `at` (its
+    /// clock) for an earlier pass's turn of a custodian it has not asked
+    /// ([`NoTurn::Earlier`]), as for a turn of its own: while it is young
+    /// ([`NEW_TURNS_FOR`], the bound on its own later turns) and a mail
+    /// check's budget lasts ([`PassIo::budget`]). Zero: no longer. That turn
+    /// ends by its own deadlines; the bound is for one that does not, and
+    /// past it the pass ends as it used to, the fetcher woken as that turn
+    /// ends ([`Shared::earlier_turn_ended`]). With one pass at a time, as the
+    /// fetcher runs them, no pass waits.
+    fn may_wait(&self, io: &PassIo<'_>, now: Instant, at: Instant) -> Duration {
+        let young = self
+            .new_turns_for
+            .saturating_sub(at.saturating_duration_since(now));
+        (io.budget)().map_or(young, |left| young.min(left))
+    }
+
+    /// The custodians a pass that asks one after the other
+    /// ([`fetch_pass_with`]) left for an earlier pass's turn of each
+    /// ([`NoTurn::Earlier`]), with their peers: each is asked here, on the
+    /// pass's thread, once that turn has ended, if it is due then or has a
+    /// new tag to register (rg3; a turn that reached it leaves it its own
+    /// next time, one that reached nothing after a wake, or that panicked,
+    /// leaves it due), as long as the pass may wait ([`Self::may_wait`]).
+    /// A look's first plan of it is a first look: the pass's plans of it so
+    /// far found that turn out, unless one of them found it not due and the
+    /// earlier pass started that turn after, in the pass's loop or in a look
+    /// here (rg3 is then worked out once more, the same way, later: review
+    /// custody-lost-wakes 7, finding 3). The pass hears that end through a bell
+    /// hung for the wait ([`Shared::earlier_turn_ended`]), and looks every
+    /// `look` ([`LOOK_AT_LEAST`]) anyway, each look at the pass's clock
+    /// (`began`: when it began asking), since that end makes the custodian
+    /// due then; one not due at a look's clock is worked out once more, at
+    /// a fresh one (that clock may have been read just before that turn
+    /// ended). `true`: it could wait no longer for one of them, before a
+    /// look's first plan of it or with that turn out at its last plan (that
+    /// one may have had its look, as above; one parked, or whose turn a
+    /// later pass has out, counts as looked at).
+    fn wait_for_earlier(
+        &mut self,
+        io: &PassIo<'_>,
+        mut earlier: Vec<([u8; 32], Vec<[u8; 32]>)>,
+        (now, wall): (Instant, u64),
+        began: std::time::Instant,
+    ) -> bool {
+        let clock = || pass_clock((now, wall), began);
+        // No bell for a pass that may wait no longer: it would take down
+        // another pass's (review custody-lost-wakes 5, 8a).
+        if earlier.is_empty() || self.may_wait(io, now, clock().0).is_zero() {
+            return !earlier.is_empty();
+        }
+        let (bell, notes) = std::sync::mpsc::channel::<Note>();
+        let _rung = Bell::hang(self.shared, &bell);
+        let mut left = false;
+        loop {
+            #[cfg(test)]
+            LOOKS_FOR_TESTS.with(|looks| looks.set(looks.get() + 1));
+            // A look at once too: that turn may have ended before the bell
+            // was hung.
+            earlier.retain(|(custodian, peers)| {
+                // Once more if it is not due at the look's clock: that turn
+                // may have ended after the clock was read, and its end makes
+                // it due then (review custody-lost-wakes 5, finding 2).
+                for first in [true, false] {
+                    let at = clock();
+                    if self.may_wait(io, now, at.0).is_zero() {
+                        // Left, unless the first plan of this look was its
+                        // look (review custody-lost-wakes 6, finding 2a).
+                        left |= first;
+                        return false;
+                    }
+                    match self.plan(io, custodian, peers, at, first) {
+                        Ok(turn) => {
+                            let asked = ask(turn, self.asking);
+                            self.settle(io, asked);
+                            return false;
+                        }
+                        Err(NoTurn::Earlier) => return true,
+                        Err(NoTurn::NotNow) => {}
+                    }
+                }
+                false
+            });
+            let waits = self.may_wait(io, now, clock().0);
+            if earlier.is_empty() || waits.is_zero() {
+                return left || !earlier.is_empty();
+            }
+            let _ = notes.recv_timeout(waits.min(self.look));
+            while notes.try_recv().is_ok() {}
+        }
     }
 
     /// A custodian's turn has ended: what it brought is noted (its next
@@ -6332,9 +6620,19 @@ mod tests {
                     base: ms(base),
                     again_after: ms(again_after),
                     new_turns_for: ms(new_turns_for),
+                    look: LOOK_AT_LEAST,
                 }));
             });
             Self
+        }
+
+        /// ... and their longest sleep between two looks, `look` (no
+        /// shorter than [`LOOK_AGAIN`]) in place of [`LOOK_AT_LEAST`]: a
+        /// test of a ring, or of a bound, is not timed against a 5 s look.
+        fn looking(self, look: Duration) -> Self {
+            assert!(look >= LOOK_AGAIN, "{look:?}");
+            PASS_TIMES_FOR_TESTS.with(|t| t.set(t.get().map(|times| PassTimes { look, ..times })));
+            self
         }
     }
 
@@ -8147,6 +8445,7 @@ mod tests {
             base: BASE_INTERVAL,
             again_after: Duration::from_millis(700),
             new_turns_for: NEW_TURNS_FOR,
+            look: LOOK_AT_LEAST,
             offers: HashMap::new(),
             cache: TagCache::default(),
             reg_cache: TagCache::default(),
@@ -9119,28 +9418,35 @@ mod tests {
 
     /// Review custody-lost-wakes, finding 4: two fetch passes on one
     /// schedule, as when a node restarts in this process while the old
-    /// node's pass still works. Pass A has Carol's turn out (her dial waits
-    /// until the test lets it go). Pass B asks Dave meanwhile (his dial
-    /// takes a second), and starts no turn of Carol: with her entry out of
-    /// the schedule she looked never asked, and B dialled her beside A,
-    /// from an empty state, and wrote over what came for A's turn. Nor does
-    /// B look for her every 200 ms while Dave's dial is out (she looked
-    /// due). Once A's dial is let go, her entry is the one A's turn left.
-    /// Both passes keep times of their own: with a lab interval B could ask
-    /// Dave twice (review custody-lost-wakes 2, finding 5).
+    /// node's pass still works. Pass A has Carol's turn out. Pass B asks
+    /// Dave meanwhile (his dial takes a second), and starts no turn of
+    /// Carol: with her entry out of the schedule she looked never asked,
+    /// and B dialled her beside A, from an empty state, and wrote over what
+    /// came for A's turn. Nor does B look for her every 200 ms (she looked
+    /// due). With Dave's turn over B waits for A's, as for a turn of its
+    /// own (review custody-lost-wakes 3, nit 4): her dial in A is let go a
+    /// second after it, and B ends only once A's turn has reached her (she
+    /// is not due then). Her entry is the one A's turn left. Both passes
+    /// keep times of their own: with a lab interval B could ask Dave twice
+    /// (review custody-lost-wakes 2, finding 5).
     #[test]
     fn f19_a_second_pass_starts_no_turn_of_a_custodian_whose_turn_is_out() {
         if !rig::lab_backends() {
             return;
         }
         let _g = Gates::on(true, true);
-        let _t = Times::set(60_000, 5_000, 80_000);
+        // B looks at its start, as Dave's turn ends and as A's does (the
+        // ring): a 5 s look could add one more on a loaded machine while
+        // A's turn ends (review custody-lost-wakes 5, 4a).
+        let _t = Times::set(60_000, 5_000, 80_000).looking(Duration::from_secs(20));
         let (fix, wall) = two_friends(true);
         let shared: Mutex<Shared> = Mutex::default();
         let (carol, dave) = (Carol::default(), Carol::default());
-        let (out, go) = (Told::<bool>::default(), Told::<bool>::default());
+        let (out, out_meanwhile) = (Told::<bool>::default(), Told::<bool>::default());
         let b_dials = Mutex::new(Vec::<&'static str>::new());
-        let (looks, carol_out) = std::thread::scope(|scope| {
+        let b_asked_dave =
+            || b_dials.lock().unwrap().contains(&"dave") && turn_ended(&shared, &fix.dave);
+        let (ready, looks, out_after) = std::thread::scope(|scope| {
             let a = scope.spawn(|| {
                 let _g = Gates::on(true, true);
                 // Dave's turn in A is its only one.
@@ -9155,7 +9461,9 @@ mod tests {
                     &|who, _, frames| match who {
                         "carol" => {
                             out.set(true);
-                            wait_up_to(LONG_WAIT, || go.get());
+                            wait_up_to(LONG_WAIT, b_asked_dave);
+                            // B, with no turn out, waits meanwhile.
+                            std::thread::sleep(Duration::from_secs(1));
                             carol.dial(frames)
                         }
                         "dave" => dave.dial(frames),
@@ -9178,6 +9486,7 @@ mod tests {
                 &|who, _, frames| {
                     b_dials.lock().unwrap().push(who);
                     if who == "dave" {
+                        out_meanwhile.set(lock_of(&shared).in_pass.contains_key(&fix.carol));
                         std::thread::sleep(Duration::from_secs(1));
                         return dave.dial(frames);
                     }
@@ -9185,18 +9494,19 @@ mod tests {
                 },
             );
             let looks = LOOKS_FOR_TESTS.with(std::cell::Cell::get);
-            let carol_out = ready && lock_of(&shared).in_pass.contains_key(&fix.carol);
-            go.set(true);
+            let out_after = lock_of(&shared).in_pass.contains_key(&fix.carol);
             a.join().unwrap();
-            (looks, carol_out)
+            (ready, looks, out_after)
         });
         let s = lock_of(&shared);
-        // Whether A's turn of Carol was out all through B, whom B dialled,
-        // how often B looked, the dials to Carol and to Dave, her empty
-        // rounds (A's turn found an empty page), and no turn out.
+        // Whether A's turn of Carol was out while B asked Dave, and as B
+        // ended; whom B dialled, how often B looked, the dials to Carol and
+        // to Dave, her empty rounds (A's turn found an empty page), and no
+        // turn out.
         assert_eq!(
             (
-                carol_out,
+                ready && out_meanwhile.get(),
+                out_after,
                 b_dials.lock().unwrap().clone(),
                 looks <= 3,
                 carol.count(),
@@ -9204,7 +9514,7 @@ mod tests {
                 s.states.get(&fix.carol).map(|(_, _, empty)| *empty),
                 s.in_pass.is_empty()
             ),
-            (true, vec!["dave"], true, 1, 2, Some(1), true),
+            (true, false, vec!["dave"], true, 1, 2, Some(1), true),
             "B looked {looks} times"
         );
     }
@@ -9410,6 +9720,1059 @@ mod tests {
             told.push((lock_of(&shared).in_pass.is_empty(), rings(), woken() - was));
         }
         assert_eq!(told, [(true, 0, 0), (true, 0, 0), (true, 1, 1)]);
+    }
+
+    // ── Review custody-lost-wakes 3, nits 4 and 5: an earlier pass's turn ──
+
+    /// Alice with one mail friend, Carol: a pass asks her on its own thread
+    /// ([`fetch_pass_with`]: one custodian in all).
+    fn one_friend() -> (Fix, u64) {
+        let fix = Fix::new(0xb5);
+        let wall = raven_core::clock::now_ms();
+        fix.uses_friends(Some(true));
+        fix.carol_offers(0, wall);
+        (fix, wall)
+    }
+
+    /// When pass A lets its dial to Carol go ([`b_while_a_holds_carol`]).
+    #[derive(Clone, Copy)]
+    enum LetGo {
+        /// This long after pass B first found A's turn of her out
+        /// (`Shared::earlier_for_tests`), or once B has ended.
+        After(Duration),
+        /// Once B has ended, 30 s at most: a B that waits on shows as one
+        /// that takes that long, or dials her then.
+        OnceBEnded,
+    }
+
+    /// Where pass B is as it reads its mail check's budget
+    /// ([`b_while_a_holds_carol`]): on its own thread just before a look
+    /// works its custodians out (and before the first, in a pass that asks
+    /// one after the other), and as its dials go out.
+    struct AtBudget<'a> {
+        /// How long ago B began.
+        gone: Duration,
+        /// B's looks so far, on this thread ([`LOOKS_FOR_TESTS`]).
+        looks: usize,
+        /// Lets A's dial to Carol go (it fails) and waits until A's turn of
+        /// her has ended; once, and after that it does nothing.
+        end_a: &'a (dyn Fn() + Sync),
+    }
+
+    /// What is left of pass B's mail check's budget, given where B is
+    /// ([`AtBudget`]; `None`: no check runs).
+    type BudgetLeft<'a> = dyn Fn(&AtBudget<'_>) -> Option<Duration> + Sync + 'a;
+
+    /// How pass B runs while pass A holds its turn of Carol
+    /// ([`b_while_a_holds_carol`]).
+    struct BRuns<'a> {
+        /// Carol alone (B asks one after the other), else Carol and Dave
+        /// (at the same time).
+        one: bool,
+        /// B's times ([`Times::set`], ms) ...
+        times: (u64, u64, u64),
+        /// ... and its longest sleep between two looks ([`Times::looking`]).
+        look: Duration,
+        /// B's mail check's budget, given where B is (`None`: no check).
+        budget: Option<&'a BudgetLeft<'a>>,
+        let_go: LetGo,
+        /// Runs just before A's dial to Carol fails.
+        as_it_lets_go: Option<&'a (dyn Fn() + Sync)>,
+        /// B with the handoff gate open and a contact just linked: a tag of
+        /// a new session may wait to be registered (rg3). A's gate is shut.
+        handoff: bool,
+        /// Dave is due for B, and B's dial to him fails after this long.
+        dave: Option<Duration>,
+        /// No thread for B's turns: each runs on B's own ([`Started::Here`]).
+        no_threads: bool,
+        /// A's dial to Carol is answered once it lets go, and no new routes
+        /// of hers come: she is not due after A's turn.
+        a_reaches: bool,
+    }
+
+    impl BRuns<'_> {
+        /// A pass's usual times with a 20 s look (a ring is not timed
+        /// against a 5 s look), no check; A lets go a second after B found
+        /// its turn out.
+        fn new(one: bool) -> Self {
+            Self {
+                one,
+                times: (60_000, 5_000, 80_000),
+                look: Duration::from_secs(20),
+                budget: None,
+                let_go: LetGo::After(Duration::from_secs(1)),
+                as_it_lets_go: None,
+                handoff: false,
+                dave: None,
+                no_threads: false,
+                a_reaches: false,
+            }
+        }
+    }
+
+    /// What pass B did while pass A had Carol's turn out
+    /// ([`b_while_a_holds_carol`]).
+    #[derive(Debug)]
+    struct WhileOut {
+        /// A's dial to Carol was out as B began.
+        ready: bool,
+        /// Whom B dialled.
+        dials: Vec<&'static str>,
+        /// How long B took.
+        took: Duration,
+        /// How long after its time (`now`, taken a moment before it began)
+        /// B ended: the time it is young for counts from there.
+        from_now: Duration,
+        /// How long after it began B first found A's turn of Carol out.
+        found: Option<Duration>,
+        /// How long after A's dial to Carol let go B dialled her (`None`:
+        /// it did not, or before).
+        to_carol: Option<Duration>,
+        /// The fetcher's wakes on A's thread.
+        a_woke: u32,
+        /// Carol was due by the end (as A's turn left her: at once).
+        due: bool,
+        /// A new tag's registration was left to the next pass (rg3) as B
+        /// ended.
+        register_due: bool,
+    }
+
+    /// Pass A, on a thread of its own, asks Alice's mail friends (Carol
+    /// alone with `one`, else Carol and Dave, whose dial is answered at
+    /// once) and holds its dial to Carol until `let_go`; new routes of hers
+    /// come meanwhile, so she is due at once as that dial fails
+    /// ([`Woken`]; with `a_reaches`, it is answered and no routes come).
+    /// Pass B begins on this thread once that dial is out (and
+    /// Dave's turn has ended: he is not due then), as [`BRuns`] says: with
+    /// Carol alone it asks one after the other, else at the same time. A
+    /// lets go a time after B first found its turn out, not after B began:
+    /// a setup that a loaded machine makes long cannot let A's turn end
+    /// before B looks (review custody-lost-wakes 5, 5a).
+    fn b_while_a_holds_carol(b: BRuns<'_>) -> WhileOut {
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        let _g = Gates::on(true, true);
+        let (base, again_after, new_turns_for) = b.times;
+        let _t = Times::set(base, again_after, new_turns_for).looking(b.look);
+        let (fix, wall) = if b.one {
+            one_friend()
+        } else {
+            two_friends(true)
+        };
+        let shared: Mutex<Shared> = Mutex::default();
+        let (carol, dave) = (Carol::default(), Carol::default());
+        let (out, go, b_ended) = (
+            Told::<bool>::default(),
+            Told::<bool>::default(),
+            Told::<bool>::default(),
+        );
+        let b_began = Told::<Option<std::time::Instant>>::default();
+        let let_go_at = Told::<Option<std::time::Instant>>::default();
+        let b_dials = Mutex::new(Vec::<(&'static str, std::time::Instant)>::new());
+        let woken = || FETCHER_WOKEN_FOR_TESTS.with(std::cell::Cell::get);
+        let found = || lock_of(&shared).earlier_for_tests.get().copied();
+        let lets_go = || {
+            go.get()
+                || b_ended.get()
+                || match b.let_go {
+                    LetGo::After(after) => found().is_some_and(|at| at.elapsed() >= after),
+                    LetGo::OnceBEnded => false,
+                }
+        };
+        let held = match b.let_go {
+            LetGo::After(_) => LONG_WAIT,
+            LetGo::OnceBEnded => Duration::from_secs(30),
+        };
+        let end_a = || {
+            if !go.get() {
+                go.set(true);
+                wait_up_to(LONG_WAIT, || turn_ended(&shared, &fix.carol));
+            }
+        };
+        let b_budget = || {
+            b.budget.and_then(|budget| {
+                budget(&AtBudget {
+                    gone: b_began.get().map_or(Duration::ZERO, |at| at.elapsed()),
+                    looks: LOOKS_FOR_TESTS.with(std::cell::Cell::get),
+                    end_a: &end_a,
+                })
+            })
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                let _g = Gates::on(true, true);
+                if b.handoff {
+                    set_handoff_gate_for_this_thread(Some(false));
+                }
+                // Dave's turn in A is its only one.
+                let _t = Times::set(60_000, 60_000, 80_000);
+                let was = woken();
+                pass_at_once(
+                    &fix,
+                    &shared,
+                    (Instant::now(), wall),
+                    ASKED_AT_ONCE,
+                    &no_finds,
+                    &forget_nothing,
+                    &|who, _, frames| match who {
+                        "carol" => {
+                            out.set(true);
+                            wait_up_to(held, lets_go);
+                            if let Some(then) = b.as_it_lets_go {
+                                then();
+                            }
+                            let_go_at.set(Some(std::time::Instant::now()));
+                            if b.a_reaches {
+                                return carol.dial(frames);
+                            }
+                            Err("lan connect: cannot connect (Connection refused)".into())
+                        }
+                        "dave" => dave.dial(frames),
+                        _ => Err(format!("{who} dialled")),
+                    },
+                );
+                set_handoff_gate_for_this_thread(None);
+                woken() - was
+            });
+            let ready = wait_up_to(LONG_WAIT, || {
+                out.get() && (b.one || turn_ended(&shared, &fix.dave))
+            });
+            let now = Instant::now();
+            {
+                let mut s = lock_of(&shared);
+                if !b.a_reaches {
+                    s.seen(&fix.carol, false, now);
+                }
+                s.register_due = b.handoff;
+                if b.dave.is_some() {
+                    if let Some((_, due, _)) = s.states.get_mut(&fix.dave) {
+                        *due = now;
+                    }
+                }
+            }
+            if b.handoff {
+                set_handoff_gate_for_this_thread(Some(true));
+            }
+            if b.no_threads {
+                TURN_THREADS_FOR_TESTS.with(|left| left.set(Some(0)));
+            }
+            LOOKS_FOR_TESTS.with(|looks| looks.set(0));
+            let began = std::time::Instant::now();
+            b_began.set(Some(began));
+            pass_at_once_in(
+                &fix,
+                &shared,
+                (now, wall),
+                ASKED_AT_ONCE,
+                (&no_finds, &forget_nothing),
+                &|who, _, frames| {
+                    b_dials
+                        .lock()
+                        .unwrap()
+                        .push((who, std::time::Instant::now()));
+                    match (who, b.dave) {
+                        ("carol", _) => carol.dial(frames),
+                        ("dave", Some(takes)) => {
+                            std::thread::sleep(takes);
+                            Err("lan connect: cannot connect (Connection refused)".into())
+                        }
+                        _ => Err(format!("{who} dialled")),
+                    }
+                },
+                &b_budget,
+            );
+            let (took, from_now) = (began.elapsed(), now.elapsed());
+            TURN_THREADS_FOR_TESTS.with(|left| left.set(None));
+            set_handoff_gate_for_this_thread(None);
+            b_ended.set(true);
+            let a_woke = a.join().unwrap();
+            let dials = b_dials.lock().unwrap().clone();
+            let to_carol = dials
+                .iter()
+                .find(|(who, _)| *who == "carol")
+                .zip(let_go_at.get())
+                .and_then(|((_, at), go)| at.checked_duration_since(go));
+            let s = lock_of(&shared);
+            WhileOut {
+                ready,
+                dials: dials.iter().map(|(who, _)| *who).collect(),
+                took,
+                from_now,
+                found: s
+                    .earlier_for_tests
+                    .get()
+                    .map(|at| at.saturating_duration_since(began)),
+                to_carol,
+                a_woke,
+                due: s
+                    .states
+                    .get(&fix.carol)
+                    .is_some_and(|(_, due, _)| *due <= Instant::now()),
+                register_due: s.register_due,
+            }
+        })
+    }
+
+    /// Review custody-lost-wakes 3, nit 4: a later pass waits for an
+    /// earlier pass's turn of a custodian it has not asked, as for a turn
+    /// of its own, whether it asks at the same time or one after the other
+    /// (one custodian in all: one mail friend). Pass A has Carol's turn out
+    /// and lets it go a second after pass B found it out. B, with no turn
+    /// of its own out, used to end at once, and a mail check that waited
+    /// for it reported done without her: the fetcher asked her only after.
+    /// Now B asks her once that turn has ended (it reached nothing after
+    /// new routes of hers, so she is due then), rung as it ends: well
+    /// within its look (here 20 s).
+    #[test]
+    fn f19_a_later_pass_waits_for_an_earlier_passs_turn() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [false, true] {
+            let b = b_while_a_holds_carol(BRuns::new(one));
+            let rung = b
+                .to_carol
+                .is_some_and(|after| after < Duration::from_secs(10));
+            // Whether A's turn of Carol was out, whether B found it out,
+            // whom B dialled, whether it dialled her within 10 s after A's
+            // turn let go (not before), the fetcher's wakes (A's turn ended
+            // while B was the last pass), and whether she was due by the
+            // end (B's turn reached her).
+            assert_eq!(
+                (
+                    b.ready,
+                    b.found.is_some(),
+                    b.dials.clone(),
+                    rung,
+                    b.a_woke,
+                    b.due
+                ),
+                (true, true, vec!["carol"], true, 1, false),
+                "one friend {one}: {b:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 3, nit 4: a later pass waits for an
+    /// earlier pass's turn only while it is young ([`NEW_TURNS_FOR`], here
+    /// 3 s). Pass A lets its turn of Carol go only once pass B has ended:
+    /// B, which found that turn out while young, ends as it grows old (not
+    /// at once, nor at its 20 s look, nor as A's 30 s hold ends), and as
+    /// A's turn ends the fetcher is woken ([`Shared::earlier_turn_ended`]),
+    /// with her due. B took no new tag's registration (no contact linked),
+    /// so it leaves none to the next pass (review custody-lost-wakes 6,
+    /// finding 3).
+    #[test]
+    fn f19_a_later_pass_waits_for_an_earlier_passs_turn_only_while_it_is_young() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let young = Duration::from_secs(3);
+        for one in [false, true] {
+            let b = b_while_a_holds_carol(BRuns {
+                times: (60_000, 5_000, 3_000),
+                let_go: LetGo::OnceBEnded,
+                ..BRuns::new(one)
+            });
+            // B is young from its time on, taken a moment before it began
+            // (review custody-lost-wakes 6, finding 4).
+            let waited = b.found.is_some_and(|at| at < young)
+                && b.from_now >= young
+                && b.took < young + Duration::from_secs(9);
+            // Whether A's turn of Carol was out, whom B dialled, whether B
+            // found that turn out while young and waited until it was old,
+            // the fetcher's wakes, whether she was due by the end, and
+            // whether a registration was left to the next pass.
+            assert_eq!(
+                (
+                    b.ready,
+                    b.dials.clone(),
+                    waited,
+                    b.a_woke,
+                    b.due,
+                    b.register_due
+                ),
+                (true, vec![], true, 1, true, false),
+                "one friend {one}: {b:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 3, nit 4: a later pass waits for an
+    /// earlier pass's turn only while a mail check's budget lasts. The
+    /// check's time runs out after 3 s while pass A has Carol's turn out (A
+    /// lets it go once pass B has ended): B ends then. Or it is spent as
+    /// A's turn ends, a second after B found that turn out, and that end
+    /// rings B: B starts no turn of hers then. One would dial nothing (no
+    /// dial goes out once the budget is spent), yet put her next time an
+    /// interval on, as a round the check cut: not at once, where A's turn
+    /// left her.
+    #[test]
+    fn f19_a_later_pass_waits_for_an_earlier_passs_turn_only_while_its_check_lasts() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let check = Duration::from_secs(3);
+        for one in [false, true] {
+            let b = b_while_a_holds_carol(BRuns {
+                budget: Some(&|at: &AtBudget<'_>| Some(check.saturating_sub(at.gone))),
+                let_go: LetGo::OnceBEnded,
+                ..BRuns::new(one)
+            });
+            let waited = b.found.is_some_and(|at| at < check)
+                && b.took >= check
+                && b.took < check + Duration::from_secs(9);
+            // Whether A's turn of Carol was out, whom B dialled, whether B
+            // found that turn out within the check and waited it out, the
+            // fetcher's wakes, and whether she was due by the end.
+            assert_eq!(
+                (b.ready, b.dials.clone(), waited, b.a_woke, b.due),
+                (true, vec![], true, 1, true),
+                "time up, one friend {one}: {b:?}"
+            );
+            let spent = Told::<bool>::default();
+            let b = b_while_a_holds_carol(BRuns {
+                budget: Some(&|_: &AtBudget<'_>| {
+                    Some(if spent.get() { Duration::ZERO } else { LATER })
+                }),
+                as_it_lets_go: Some(&|| spent.set(true)),
+                ..BRuns::new(one)
+            });
+            let waited = b
+                .found
+                .is_some_and(|at| b.took >= at + Duration::from_secs(1));
+            assert_eq!(
+                (b.ready, b.dials.clone(), waited, b.a_woke, b.due),
+                (true, vec![], true, 1, true),
+                "spent, one friend {one}: {b:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 5, finding 1, and 6, finding 1: a pass
+    /// that asks one after the other (one mail friend) works its custodians
+    /// out at its own time, taken as it is called, and one that asks at the
+    /// same time at its clock, read as its first look begins. An earlier
+    /// pass's turn of Carol that ends during the setup, or after that
+    /// clock, makes her due after that time (new routes of hers came
+    /// meanwhile), and she looked not due: the pass ended without her, and
+    /// a mail check that waited for it reported done. That turn was out as
+    /// the pass began, so she is worked out once more, at the pass's clock,
+    /// and asked. Here pass A's turn ends as pass B first reads its budget,
+    /// just before it works her out (and after its first look's clock).
+    #[test]
+    fn f19_a_later_pass_asks_one_whose_earlier_turn_ended_as_it_began() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [false, true] {
+            let b = b_while_a_holds_carol(BRuns {
+                budget: Some(&|at: &AtBudget<'_>| {
+                    (at.end_a)();
+                    None
+                }),
+                let_go: LetGo::OnceBEnded,
+                ..BRuns::new(one)
+            });
+            // Whether A's turn of Carol was out as B began, whether B found
+            // it out (no: it had ended), whom B dialled, the fetcher's wakes,
+            // and whether she was due by the end (B's turn reached her).
+            assert_eq!(
+                (b.ready, b.found, b.dials.clone(), b.a_woke, b.due),
+                (true, None, vec!["carol"], 1, false),
+                "one friend {one}: {b:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 5, finding 2: a later pass reads its clock
+    /// for a look, and an earlier pass's turn of Carol that it found out at
+    /// its last look ends before it works her out. Due at that turn's end,
+    /// she looked not due at the look's clock, and the pass, with no turn
+    /// of its own out, ended without her. She is worked out once more, at
+    /// the clock then, and asked: at the same time or one after the other.
+    /// Here pass A's turn ends as pass B reads its budget in its second
+    /// look (half a second after the first), after that look's clock.
+    #[test]
+    fn f19_a_later_pass_looks_again_at_one_whose_earlier_turn_ended_as_it_looked() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [false, true] {
+            let b = b_while_a_holds_carol(BRuns {
+                look: Duration::from_millis(500),
+                budget: Some(&|at: &AtBudget<'_>| {
+                    if at.looks >= 2 {
+                        (at.end_a)();
+                    }
+                    None
+                }),
+                let_go: LetGo::OnceBEnded,
+                ..BRuns::new(one)
+            });
+            // Whether A's turn of Carol was out, whether B found it out,
+            // whom B dialled, the fetcher's wakes, and whether she was due
+            // by the end (B's turn reached her).
+            assert_eq!(
+                (b.ready, b.found.is_some(), b.dials.clone(), b.a_woke, b.due),
+                (true, true, vec!["carol"], 1, false),
+                "one friend {one}: {b:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 5, finding 3: a later pass that took a new
+    /// tag's registration (a contact just linked: rg3) and can wait for an
+    /// earlier pass's turn of Carol no longer (here it is young for 3 s:
+    /// time for its setup on a loaded machine, so that it waits, review
+    /// custody-lost-wakes 6, finding 5) leaves that registration to the
+    /// next pass, which takes her before her time if the tag still waits
+    /// there: it is due again as the pass ends. It used to wait for her own
+    /// next time. A pass that asked her leaves nothing.
+    #[test]
+    fn f19_a_later_pass_that_cannot_wait_leaves_a_new_tag_to_the_next() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [false, true] {
+            let left = b_while_a_holds_carol(BRuns {
+                times: (60_000, 5_000, 3_000),
+                let_go: LetGo::OnceBEnded,
+                handoff: true,
+                ..BRuns::new(one)
+            });
+            let asked = b_while_a_holds_carol(BRuns {
+                handoff: true,
+                ..BRuns::new(one)
+            });
+            // Whether A's turn of Carol was out each time, whether B
+            // dialled her, and whether the registration waits for the next
+            // pass: when B could wait no longer, and when it asked her.
+            assert_eq!(
+                (
+                    left.ready && asked.ready,
+                    left.dials.contains(&"carol"),
+                    left.register_due,
+                    asked.dials.contains(&"carol"),
+                    asked.register_due
+                ),
+                (true, false, true, true, false),
+                "one friend {one}: {left:?} {asked:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 5, 8b: a later pass waits for an earlier
+    /// pass's turn no longer than it may from where a look ends, not from
+    /// where it began: a turn asked on the pass's own thread (the system
+    /// gave no thread) takes its time in the look. Here pass B, young for
+    /// 6 s, asks Dave on its own thread (5 s) while pass A has Carol's turn
+    /// out, and ends about its sixth second, not 5 s or more later.
+    #[test]
+    fn f19_a_later_pass_waits_from_where_its_look_ends() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let young = Duration::from_secs(6);
+        let b = b_while_a_holds_carol(BRuns {
+            times: (60_000, 5_000, 6_000),
+            let_go: LetGo::OnceBEnded,
+            dave: Some(Duration::from_secs(5)),
+            no_threads: true,
+            ..BRuns::new(false)
+        });
+        // Young from its time on (review custody-lost-wakes 6, finding 4).
+        let ended = b.from_now >= young && b.took < young + Duration::from_secs(3);
+        // Whether A's turn of Carol was out, whether B found it out, whom B
+        // dialled, whether it ended as it grew old, the fetcher's wakes,
+        // and whether she was due by the end.
+        assert_eq!(
+            (
+                b.ready,
+                b.found.is_some(),
+                b.dials.clone(),
+                ended,
+                b.a_woke,
+                b.due
+            ),
+            (true, true, vec!["dave"], true, 1, true),
+            "{b:?}"
+        );
+    }
+
+    /// Review custody-lost-wakes 5, 8a: a pass that asks one after the
+    /// other and may wait no longer (here it has no new turns at all) hangs
+    /// no bell for the custodians it left for an earlier pass's turn: it
+    /// would take down the bell of a pass that waits. It says it left them.
+    #[test]
+    fn a_pass_that_may_wait_no_longer_hangs_no_bell() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let (fix, wall) = one_friend();
+        let shared: Mutex<Shared> = Mutex::default();
+        let (bell, _notes) = std::sync::mpsc::channel::<Note>();
+        lock_of(&shared).bell = Some((u64::MAX, bell));
+        let left = with_pass(&fix, &shared, |pass, io| {
+            pass.new_turns_for = Duration::ZERO;
+            pass.wait_for_earlier(
+                io,
+                vec![(fix.carol, vec![fix.bob])],
+                (Instant::now(), wall),
+                std::time::Instant::now(),
+            )
+        });
+        let hung = lock_of(&shared).bell.as_ref().map(|(number, _)| *number);
+        assert_eq!((left, hung), (true, Some(u64::MAX)));
+    }
+
+    /// Review custody-lost-wakes 6, finding 2a: a pass that asks one after
+    /// the other and can wait no longer between the two plans of one look
+    /// at a custodian it left for an earlier pass's turn does not say it
+    /// left her when the first plan was her look (worked out as a first
+    /// look, she was not due: that turn had ended). Nothing is owed to the
+    /// next pass for her. Here a mail check's time runs out as that plan
+    /// works her out.
+    #[test]
+    fn a_pass_that_looked_at_one_as_it_could_wait_no_longer_leaves_nothing() {
+        if !rig::lab_backends() {
+            return;
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _g = Gates::on(true, true);
+        let (fix, wall) = one_friend();
+        let shared: Mutex<Shared> = Mutex::default();
+        let now = Instant::now();
+        lock_of(&shared)
+            .states
+            .insert(fix.carol, (FetchState::default(), now + LATER, 0));
+        // Her plans that got past their first lock hold; the check's time
+        // is up from the first on.
+        let planned = Arc::new(AtomicUsize::new(0));
+        let _p = WhilePlanned::on({
+            let planned = Arc::clone(&planned);
+            move |_, _| {
+                planned.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let budget = || (planned.load(Ordering::SeqCst) > 0).then_some(Duration::ZERO);
+        let left = with_pass(&fix, &shared, |pass, io| {
+            let mut home_changed = |_: usize| {};
+            let io = PassIo {
+                dial: io.dial,
+                want: io.want,
+                finds: io.finds,
+                find_failed: io.find_failed,
+                home_changed: &mut home_changed,
+                lan: io.lan,
+                kick: io.kick,
+                at_once: io.at_once,
+                budget: &budget,
+            };
+            pass.wait_for_earlier(
+                &io,
+                vec![(fix.carol, vec![fix.bob])],
+                (now, wall),
+                std::time::Instant::now(),
+            )
+        });
+        assert_eq!((left, planned.load(Ordering::SeqCst)), (false, 1));
+    }
+
+    /// Review custody-lost-wakes 6, finding 6 (6b): a later pass waits for
+    /// an earlier pass's turn only of a custodian it has not asked yet (its
+    /// first turn in the pass is still to come), not of one it asked. Pass
+    /// B asks Carol and Dave at the same time. Carol answers at once; once
+    /// her turn has ended an earlier pass's turn of her is out (a mark of
+    /// pass 0, which never ends here), and then Dave answers. As his turn
+    /// ends B finds that turn out at its next look of her and ends, young
+    /// as it still is (20 s). B has handoff live and a contact just linked:
+    /// having looked at Carol, it leaves no registration to the next pass
+    /// (review custody-lost-wakes 7, finding 2).
+    #[test]
+    fn f19_a_later_pass_waits_for_no_earlier_passs_turn_of_one_it_asked() {
+        if !rig::lab_backends() {
+            return;
+        }
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        let _g = Gates::on(true, true);
+        // No rest between two turns of a custodian: she is looked at again
+        // as soon as hers has ended.
+        let _t = Times::set(60_000, 0, 20_000);
+        let (fix, wall) = two_friends(true);
+        let shared: Mutex<Shared> = Mutex::default();
+        lock_of(&shared).register_due = true;
+        let (carol, dave) = (Carol::default(), Carol::default());
+        // Whether Carol's turn had ended as Dave's dial waited for it.
+        let ended = Told::<bool>::default();
+        set_handoff_gate_for_this_thread(Some(true));
+        let now = Instant::now();
+        pass_at_once(
+            &fix,
+            &shared,
+            (now, wall),
+            ASKED_AT_ONCE,
+            &no_finds,
+            &forget_nothing,
+            &|who, _, frames| match who {
+                "carol" => carol.dial(frames),
+                "dave" => {
+                    ended.set(wait_up_to(LONG_WAIT, || turn_ended(&shared, &fix.carol)));
+                    lock_of(&shared).begin_fetch(&fix.carol, 0);
+                    dave.dial(frames)
+                }
+                _ => Err(format!("{who} dialled")),
+            },
+        );
+        let took = now.elapsed();
+        set_handoff_gate_for_this_thread(None);
+        let s = lock_of(&shared);
+        // Whether Carol's turn had ended before that one was out, whether B
+        // found that turn out, the dials to Carol and to Dave, whether B
+        // ended well before it grew old, whether that turn is the only one
+        // out, and whether a registration was left to the next pass.
+        assert_eq!(
+            (
+                ended.get(),
+                s.earlier_for_tests.get().is_some(),
+                carol.count(),
+                dave.count(),
+                took < Duration::from_secs(10),
+                s.in_pass.len() == 1 && s.in_pass.contains_key(&fix.carol),
+                s.register_due
+            ),
+            (true, true, 1, 1, true, true, false),
+            "{took:?}"
+        );
+    }
+
+    /// Review custody-lost-wakes 7, finding 2: a look that finds an earlier
+    /// pass's turn of a custodian out gives the first look back only when
+    /// it was to be the first: not to one the pass has asked. Pass B, with
+    /// handoff live and a contact just linked (a tag of its new session
+    /// waits to be registered), asks Carol and Dave at the same time. The
+    /// tag still waits after her turn: rg3 is worked out on B's thread, the
+    /// only one with the handoff gate open, so her turn, on a thread of its
+    /// own, registers nothing (and Carol answers no TAGS either). Carol
+    /// answers at once; then an earlier pass's turn of her is out (a mark
+    /// of pass 0), and Dave's dial waits until B has found it at a look (B
+    /// looks every half second), takes the mark away and answers. B leaves
+    /// Carol to her own time, and no registration to the next pass: a B
+    /// that gave her look back took her again before it, for the tag, as at
+    /// a first look, or, grown old by then, counted her as left to that
+    /// turn and gave the registration back (review custody-lost-wakes 9,
+    /// finding 1).
+    #[test]
+    fn f19_a_later_pass_gives_no_first_look_back_to_one_it_asked() {
+        if !rig::lab_backends() {
+            return;
+        }
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        let _g = Gates::on(true, true);
+        // No rest between two turns of a custodian: she is looked at again
+        // as soon as hers has ended. Young for far longer than the test's
+        // waits take (B looks every half second): once no turn of its own
+        // is out, only a young pass looks again at one it asked. Her own
+        // next time, ten minutes after her turn, comes only after B has
+        // grown old: a B that asks her again took her early.
+        let _t = Times::set(600_000, 0, 80_000).looking(Duration::from_millis(500));
+        let (fix, wall) = two_friends(true);
+        // The letters keep, for the whole process, which custodians serve
+        // the handoff ops: were they to believe she did not, no B would take
+        // her early, and the test would show nothing (review
+        // custody-lost-wakes 8, finding 1).
+        assert_ne!(
+            crate::letters::handoff_supported(&fix.carol, wall),
+            Some(false),
+            "the letters believe Carol lacks the handoff ops"
+        );
+        let shared: Mutex<Shared> = Mutex::default();
+        lock_of(&shared).register_due = true;
+        let (carol, dave) = (Carol::default(), Carol::default());
+        let found = || lock_of(&shared).earlier_for_tests.get().is_some();
+        // Whether Dave's dial saw Carol's turn end, and then B find the
+        // earlier pass's turn of her out.
+        let waited = Told::<bool>::default();
+        set_handoff_gate_for_this_thread(Some(true));
+        pass_at_once(
+            &fix,
+            &shared,
+            (Instant::now(), wall),
+            ASKED_AT_ONCE,
+            &no_finds,
+            &forget_nothing,
+            &|who, _, frames| match who {
+                "carol" => carol.dial(frames),
+                "dave" => {
+                    let ended = wait_up_to(LONG_WAIT, || turn_ended(&shared, &fix.carol));
+                    lock_of(&shared).begin_fetch(&fix.carol, 0);
+                    waited.set(ended && wait_up_to(LONG_WAIT, found));
+                    lock_of(&shared).in_pass.remove(&fix.carol);
+                    dave.dial(frames)
+                }
+                _ => Err(format!("{who} dialled")),
+            },
+        );
+        set_handoff_gate_for_this_thread(None);
+        let s = lock_of(&shared);
+        // Whether Dave's dial saw both, the dials to Carol and to Dave, the
+        // turns out, and whether a registration was left to the next pass.
+        assert_eq!(
+            (
+                waited.get(),
+                carol.count(),
+                dave.count(),
+                s.in_pass.is_empty(),
+                s.register_due
+            ),
+            (true, 1, 1, true, false)
+        );
+    }
+
+    /// Review custody-lost-wakes 3, nit 5: a look at a custodian whose turn
+    /// an earlier pass has out is no look at it ([`Keeper::looked`]), so
+    /// the first look after that turn may still take it before its time for
+    /// a new tag to register (rg3). Pass A (no handoff) has Carol's turn
+    /// out, which reaches her: she is not due after it. Pass B, with
+    /// handoff live and a contact just linked (a tag of its new session
+    /// waits to be registered), asks Dave meanwhile; his dial, once B has
+    /// found A's turn of Carol out, lets A's go and then waits for B to ask
+    /// her: B takes her early, for the tag, while Dave's turn is still out.
+    /// Her first look was spent on finding A's turn out, and the tag waited
+    /// for her next time. That is ten minutes after A's turn here (A's
+    /// interval), well past the most Dave's dial waits (`LONG_WAIT` three
+    /// times): with a one-minute interval, a B that did not take her early
+    /// still asked her as she came due, and the test passed (found by this
+    /// round's cuts).
+    #[test]
+    fn a_look_at_a_custodian_whose_turn_an_earlier_pass_has_out_is_none() {
+        if !rig::lab_backends() {
+            return;
+        }
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        let _g = Gates::on(true, true);
+        let _t = Times::set(60_000, 5_000, 80_000);
+        // A fixture of its own among the `Fix` seeds. The letters keep, for
+        // the whole process, which custodians serve the handoff ops, and
+        // Carol's key is also a custodian's in a handoff test (h11's F2),
+        // which answers TAGS, so the letters can only learn that she serves
+        // them. Were they to believe she did not, B would not take her early
+        // for the tag: the test checks that first (review custody-lost-wakes
+        // 6, finding 8). B's dial to Dave waits until B has found A's turn
+        // of Carol out, whichever of the two it works out first (review
+        // custody-lost-wakes 5, 5c).
+        let fix = Fix::new(0xf5);
+        let wall = raven_core::clock::now_ms();
+        assert_ne!(
+            crate::letters::handoff_supported(&fix.carol, wall),
+            Some(false),
+            "the letters believe Carol lacks the handoff ops"
+        );
+        fix.uses_friends(Some(true));
+        two_offer(&fix, wall);
+        let shared: Mutex<Shared> = Mutex::default();
+        let (carol, dave) = (Carol::default(), Carol::default());
+        let (out, go) = (Told::<bool>::default(), Told::<bool>::default());
+        // B's dials, and Dave's coming back.
+        let seen = Mutex::new(Vec::<&'static str>::new());
+        let asked_carol = || seen.lock().unwrap().contains(&"carol");
+        let ready = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                let _g = Gates::on(true, true);
+                set_handoff_gate_for_this_thread(Some(false));
+                // Ten minutes on for her once its turn has reached her.
+                let _t = Times::set(600_000, 60_000, 80_000);
+                pass_at_once(
+                    &fix,
+                    &shared,
+                    (Instant::now(), wall),
+                    ASKED_AT_ONCE,
+                    &no_finds,
+                    &forget_nothing,
+                    &|who, _, frames| match who {
+                        "carol" => {
+                            out.set(true);
+                            wait_up_to(LONG_WAIT, || go.get());
+                            carol.dial(frames)
+                        }
+                        "dave" => dave.dial(frames),
+                        _ => Err(format!("{who} dialled")),
+                    },
+                );
+                set_handoff_gate_for_this_thread(None);
+            });
+            let ready = wait_up_to(LONG_WAIT, || out.get() && turn_ended(&shared, &fix.dave));
+            {
+                let mut s = lock_of(&shared);
+                if let Some((_, due, _)) = s.states.get_mut(&fix.dave) {
+                    *due = Instant::now();
+                }
+                s.register_due = true;
+            }
+            set_handoff_gate_for_this_thread(Some(true));
+            pass_at_once(
+                &fix,
+                &shared,
+                (Instant::now(), wall),
+                ASKED_AT_ONCE,
+                &no_finds,
+                &forget_nothing,
+                &|who, _, frames| {
+                    seen.lock().unwrap().push(who);
+                    match who {
+                        "dave" => {
+                            wait_up_to(LONG_WAIT, || {
+                                lock_of(&shared).earlier_for_tests.get().is_some()
+                            });
+                            go.set(true);
+                            wait_up_to(LONG_WAIT, || turn_ended(&shared, &fix.carol));
+                            // B is rung as A's turn ends: only a B that does
+                            // not take her keeps Dave's dial this long
+                            // (review custody-lost-wakes 5, 4d).
+                            wait_up_to(LONG_WAIT, asked_carol);
+                            seen.lock().unwrap().push("dave back");
+                            dave.dial(frames)
+                        }
+                        "carol" => carol.dial(frames),
+                        _ => Err(format!("{who} dialled")),
+                    }
+                },
+            );
+            set_handoff_gate_for_this_thread(None);
+            a.join().unwrap();
+            ready
+        });
+        // Whether A's turn of Carol was out, B's dials and Dave's coming
+        // back in order, the dials to Carol (A's, then B's early one) and
+        // to Dave, and no turn out.
+        assert_eq!(
+            (
+                ready,
+                seen.lock().unwrap().clone(),
+                carol.count(),
+                dave.count(),
+                lock_of(&shared).in_pass.is_empty()
+            ),
+            (true, vec!["dave", "carol", "dave back"], 2, 2, true)
+        );
+    }
+
+    /// Review custody-lost-wakes 5, 6a: nit 5 (the test above) whether a
+    /// later pass asks at the same time or one after the other (one mail
+    /// friend), with no turn of its own out. Pass A (no handoff) has
+    /// Carol's turn out, which reaches her: she is not due after it. Pass B
+    /// waits for that turn. With handoff live and a contact just linked (a
+    /// tag of its new session waits to be registered) it then takes her
+    /// before her time, for the tag: its look at her while A's turn was out
+    /// was no look at her, and the one after that turn is its first. With
+    /// no tag to register it leaves her.
+    #[test]
+    fn f19_a_later_pass_takes_one_early_for_a_new_tag_after_an_earlier_passs_turn() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [false, true] {
+            let run = |handoff| {
+                b_while_a_holds_carol(BRuns {
+                    handoff,
+                    a_reaches: true,
+                    ..BRuns::new(one)
+                })
+            };
+            let (tag, none) = (run(true), run(false));
+            // Whether A's turn of Carol was out and B found it out, each
+            // time; whether B dialled her with a tag to register and with
+            // none; whether she was due by the end, each time (A's turn
+            // reached her, and so did B's early one); and whether B left the
+            // registration to the next pass.
+            assert_eq!(
+                (
+                    tag.ready && none.ready,
+                    tag.found.is_some() && none.found.is_some(),
+                    tag.dials.contains(&"carol"),
+                    none.dials.contains(&"carol"),
+                    tag.due || none.due,
+                    tag.register_due
+                ),
+                (true, true, true, false, false, false),
+                "one friend {one}: {tag:?} {none:?}"
+            );
+        }
+    }
+
+    /// Review custody-lost-wakes 3, nits 4 and 5: why [`Pass::plan`] starts
+    /// no turn ([`NoTurn`]). A turn of the custodian that an earlier pass
+    /// has out is told from the rest, also one that starts while this turn
+    /// is worked out (the hold that would start it finds it): only for that
+    /// one does a pass wait, and give the look back. Its own pass's turn, a
+    /// later pass's, a park (an earlier pass's turn out too: review
+    /// custody-lost-wakes 5, 6d), and a later look at one not due are no
+    /// turn now, nor is a first look at one not due with no new tag to
+    /// register; one that is due has its turn.
+    #[test]
+    fn plan_tells_an_earlier_passs_turn_from_the_other_reasons() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let (fix, wall) = one_friend();
+        let shared: Mutex<Shared> = Mutex::default();
+        let (carol, now) = (fix.carol, Instant::now());
+        let why = with_pass(&fix, &shared, |pass, io| {
+            pass.number = 5;
+            let mut plan = |first: bool| {
+                let why = pass.plan(io, &carol, &[fix.bob], (now, wall), first).err();
+                lock_of(&shared).in_pass.clear();
+                why
+            };
+            let mut why = Vec::new();
+            // Out as the turn is worked out: an earlier pass's, this one's,
+            // a later one's.
+            for mark in [4, 5, 6] {
+                lock_of(&shared).begin_fetch(&carol, mark);
+                why.push(plan(true));
+            }
+            // Out from the hold that would start it on.
+            for mark in [4, 6] {
+                let _p = WhilePlanned::on(move |s, c| lock_of(s).begin_fetch(c, mark));
+                why.push(plan(true));
+            }
+            lock_of(&shared).park_for_code(&carol, &fix.bob, CustodyCode::Hold, now);
+            why.push(plan(true));
+            lock_of(&shared).begin_fetch(&carol, 4);
+            why.push(plan(true));
+            {
+                let mut s = lock_of(&shared);
+                s.parked.clear();
+                s.parked_pair.clear();
+                s.states
+                    .insert(carol, (FetchState::default(), now + LATER, 0));
+            }
+            // Not due: a later look, and the first.
+            why.push(plan(false));
+            why.push(plan(true));
+            lock_of(&shared)
+                .states
+                .insert(carol, (FetchState::default(), now, 0));
+            why.push(plan(false));
+            why
+        });
+        use NoTurn::{Earlier, NotNow};
+        assert_eq!(
+            why,
+            [
+                Some(Earlier),
+                Some(NotNow),
+                Some(NotNow),
+                Some(Earlier),
+                Some(NotNow),
+                Some(NotNow),
+                Some(NotNow),
+                Some(NotNow),
+                Some(NotNow),
+                None
+            ]
+        );
     }
 
     /// Phase 5 P5.33 (custody on a nearby encounter): with the lab gates on,
