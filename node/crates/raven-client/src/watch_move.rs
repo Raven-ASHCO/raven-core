@@ -4,13 +4,20 @@
 //! shares with its tunnel, its keychain items into the access group `group`
 //! (that app group's name), so that the tunnel's node opens it (raven-core
 //! `profile_move`; docs/IOS.md 8.2). `step` is `state`, `move`, `finish`
-//! (removes the old copy: no way back after it) or `undo`.
+//! (removes the old copy: no undo after it), `undo`, or `back` (a finished
+//! move taken back: the profile in the app's container again, its keys in
+//! the app's own access group only; it ends at `back-moved`, where the
+//! profile may be opened in its old place, and a run at a later launch,
+//! before the profile is opened, looks at the keys again, removes what is
+//! left in the group's folder and says `before`; run with no move at all it
+//! looks at the keys and removes what a move that stopped left in the
+//! group's folder).
 //!
 //! The app calls it first thing in a launch of its own, before any other op
 //! has opened the profile. While a step runs, and once the profile is not in
-//! its old place any more (halfway, moved or finished), this engine refuses
-//! every op but this one and `app.info`: the profile is no longer where it
-//! looks. That holds in a later launch too (iOS): the folders say so
+//! its old place any more (halfway, moved, finished, or on its way back and
+//! not there yet), this engine refuses every op but this one and `app.info`:
+//! the profile is no longer where it looks. That holds in a later launch too (iOS): the folders say so
 //! (`profile_move::old_place_left`), and what the move leaves in the old
 //! place lets no profile be made there.
 //!
@@ -21,7 +28,9 @@
 //! folder anew once an undo took the profile back.
 //!
 //! The answer: `{stage, files, bytes, keys_copied, keys_already,
-//! keys_removed}`, numbers and the stage only (no path, no key, no group).
+//! keys_removed, one_step}`, numbers and the stage only (no path, no key, no
+//! group); `one_step`: a way back put the folder into its old place and took
+//! the mark out of it in one step of the file system.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -138,10 +147,20 @@ pub(crate) fn refused_after_the_move(inner: &Inner, op: &str) -> bool {
     #[cfg(unix)]
     if cfg!(target_os = "ios") || seam::looks() {
         inner.moved.looked.call_once(|| {
-            if inner
-                .data_dir()
-                .is_ok_and(raven_core::profile_use::old_place_left)
-            {
+            let Ok(dir) = inner.data_dir() else {
+                return;
+            };
+            // A profile in an app group's folder is no old place of a move:
+            // each of its ops runs only where its folder is ([`in_use`]),
+            // asked anew. A move's copy or a way back's kept folder may lie
+            // beside it for a while; a look taken then would close this
+            // engine for good.
+            let in_group = inner
+                .moved
+                .group_root
+                .get_or_init(|| group_root(dir))
+                .is_some();
+            if !in_group && raven_core::profile_use::old_place_left(dir) {
                 inner.moved.away.store(true, Ordering::SeqCst);
             }
         });
@@ -242,6 +261,17 @@ fn in_use_as(
         .map_err(not_now)
 }
 
+/// The steps of a move and of its way back.
+fn is_step(step: &str) -> bool {
+    matches!(step, "state" | "move" | "finish" | "undo" | "back")
+}
+
+fn not_a_step() -> ApiError {
+    ApiError::bad_request(format!(
+        "{OP}: \"step\" is state, move, finish, undo or back"
+    ))
+}
+
 fn text<'a>(args: &'a Args, key: &str) -> Result<&'a str, ApiError> {
     args.get(key)
         .and_then(serde_json::Value::as_str)
@@ -253,10 +283,8 @@ impl Inner {
         let step = text(args, "step")?;
         let to = std::path::PathBuf::from(text(args, "to")?);
         let group = text(args, "group")?;
-        if !matches!(step, "state" | "move" | "finish" | "undo") {
-            return Err(ApiError::bad_request(format!(
-                "{OP}: \"step\" is state, move, finish or undo"
-            )));
+        if !is_step(step) {
+            return Err(not_a_step());
         }
         // A client of the tunnel's node never moves the profile it reads.
         if crate::node::node_elsewhere() {
@@ -325,6 +353,7 @@ fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
         "move" => pm::move_profile(from, to, group),
         "finish" => pm::finish(from, to, group),
         "undo" => pm::undo(from, to, group),
+        "back" => pm::back(from, to, group),
         _ => pm::stage(from, to).map(|stage| pm::Report {
             stage,
             files: 0,
@@ -332,6 +361,7 @@ fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
             copied: 0,
             already: 0,
             removed: 0,
+            one_step: false,
         }),
     };
     match done {
@@ -342,6 +372,7 @@ fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
             "keys_copied": report.copied,
             "keys_already": report.already,
             "keys_removed": report.removed,
+            "one_step": report.one_step,
         })),
         Err(MoveError::Refused(why)) => Err(ApiError::of(
             code::BAD_REQUEST,
@@ -387,10 +418,8 @@ pub(crate) fn call_at_launch(request_json: &str, engine_made: bool) -> String {
             std::path::PathBuf::from(text(&args, "to")?),
         );
         let group = text(&args, "group")?;
-        if !matches!(step, "state" | "move" | "finish" | "undo") {
-            return Err(ApiError::bad_request(format!(
-                "{OP}: \"step\" is state, move, finish or undo"
-            )));
+        if !is_step(step) {
+            return Err(not_a_step());
         }
         if engine_made {
             return Err(ApiError::of(
@@ -502,9 +531,20 @@ mod tests {
             detail.contains("before this launch's first call"),
             "{detail}"
         );
-        let (ok, code_said, detail) = ask(full, false);
+        let (ok, code_said, detail) = ask(full.clone(), false);
         assert!(!ok && code_said == code::NOT_AVAILABLE_YET);
         assert!(detail.contains("iOS only"), "{detail}");
+        // Every step of the move and of its way back is known by its name.
+        for step in ["state", "move", "finish", "undo", "back"] {
+            let mut request = full.clone();
+            request["step"] = json!(step);
+            assert_eq!(ask(request, false).1, code::NOT_AVAILABLE_YET, "{step}");
+        }
+        for step in ["Back", "back ", "back-finish", "return", ""] {
+            let mut request = full.clone();
+            request["step"] = json!(step);
+            assert_eq!(ask(request, false).1, code::BAD_REQUEST, "{step:?}");
+        }
     }
 
     /// Off iOS (or in a release build) the op is not there; a request
@@ -734,6 +774,24 @@ mod tests {
             before.len(),
             after.len(),
             "nothing was made beside the kept folder"
+        );
+        // A profile in the group's folder is no old place: a move's copy or
+        // a way back's kept folder beside it closes nothing for good. Each
+        // op is answered by the folder itself, and runs once it is there.
+        let group_place = _ios.root.join("Library/Raven");
+        for beside in ["Raven.moving", "Raven.kept"] {
+            std::fs::create_dir(_ios.root.join("Library").join(beside)).unwrap();
+        }
+        let tunnel = Inner::new(Ok(group_place.clone()));
+        let (code, detail) = ask(&tunnel, "contacts.list");
+        assert_eq!(code, code::PROFILE_UNREADABLE);
+        assert!(detail.contains("not in the app group's folder"), "{detail}");
+        assert!(!tunnel.moved.away());
+        std::fs::create_dir(&group_place).unwrap();
+        let (_, detail) = ask(&tunnel, "contacts.list");
+        assert!(
+            !detail.contains("app group's folder") && !detail.contains("moved"),
+            "{detail}"
         );
     }
 }

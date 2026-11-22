@@ -43,15 +43,21 @@ fn mark_sized(path: &Path) -> bool {
 
 /// Whether the profile that was at `data_dir` left it in a move: its kept
 /// folder lies beside it (`<name>.kept`), or the move's mark lies in its
-/// place (a file of the mark's length that cannot be read counts for it).
+/// place (a file of the mark's length that cannot be read counts for it),
+/// or the copy of a way back lies beside it (`<name>.moving`: where the
+/// way back's last step is two steps, the place is empty for a moment).
 /// Nothing opens such a place (it would start a new profile under the
 /// moved one's keychain names).
 pub fn old_place_left(data_dir: &Path) -> bool {
-    let kept = data_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|name| data_dir.with_file_name(format!("{name}.kept")));
-    kept.is_some_and(|kept| std::fs::symlink_metadata(kept).is_ok_and(|m| m.is_dir()))
+    let beside = |end: &str| {
+        data_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|name| data_dir.with_file_name(format!("{name}{end}")))
+            .is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
+    };
+    beside(".kept")
+        || beside(".moving")
         || left_here(data_dir).unwrap_or_else(|_| mark_sized(data_dir))
 }
 
@@ -165,7 +171,18 @@ mod tests {
         std::fs::create_dir(&kept).unwrap();
         assert!(old_place_left(&place));
         std::fs::remove_dir(&kept).unwrap();
+        // A way back's copy beside the place closes it too, as a folder
+        // only, and whether the place is empty or not.
+        let moving = dir.path().join("Raven.moving");
+        std::fs::write(&moving, LEFT_HERE).unwrap();
+        assert!(!old_place_left(&place));
+        std::fs::remove_file(&moving).unwrap();
+        std::fs::create_dir(&moving).unwrap();
+        assert!(old_place_left(&place));
         std::fs::remove_dir(&place).unwrap();
+        assert!(old_place_left(&place));
+        std::fs::remove_dir(&moving).unwrap();
+        assert!(!old_place_left(&place));
         std::fs::write(&place, &LEFT_HERE[..LEFT_HERE.len() - 1]).unwrap();
         assert!(!old_place_left(&place));
         std::fs::write(&place, LEFT_HERE).unwrap();

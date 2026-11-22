@@ -49,10 +49,18 @@ void raven_free(char *response);
 char *raven_watch_probe(const char *request_json);
 
 /* Keep watch (docs/IOS.md, section 8.2): one step of a profile's move into
- * the app group's folder, at the app's launch and before its first
- * raven_call (afterwards it is refused). One JSON object in:
+ * the app group's folder, or of its way back ("back": a finished move taken
+ * back), at the app's launch and before its first raven_call (afterwards it
+ * is refused). A way back ends at the stage "back-moved": the profile may
+ * then be opened in its old place, and "back" is run once more at a LATER
+ * launch, before the profile is opened: it looks at the keys again, removes
+ * what is left in the group's folder and says "before" (or "back-moved"
+ * once more while that cannot be removed; an error at "back-moved": open
+ * nothing). Run at "before" it looks at the keys and removes what a move
+ * that stopped left in the group's folder. A caller never runs it in a
+ * loop. One JSON object in:
  *
- *   {"step": "state" | "move" | "finish" | "undo",
+ *   {"step": "state" | "move" | "finish" | "undo" | "back",
  *    "from": "<the profile in the app's container>",
  *    "to": "<the same place below the app group's folder>",
  *    "group": "<the app group's name>"}

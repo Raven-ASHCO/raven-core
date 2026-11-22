@@ -47,7 +47,7 @@ pub(crate) use ios::{
 // Keep watch's profile move (`crate::profile_move`): each call names the
 // access group it reads or changes, whatever ACCESS_GROUP_ENV says.
 #[cfg(target_os = "ios")]
-pub(crate) use ios::{accounts_in_any_group, add_in, delete_in, get_in, groups_of};
+pub(crate) use ios::{accounts_in_any_group, add_in, add_own, delete_in, get_in, groups_of};
 
 /// `RAVEN_KEYCHAIN_ACCESS_GROUP` (iOS): the keychain access group of every
 /// item, for a profile that more than one program of the app opens (the
@@ -350,8 +350,10 @@ mod ios {
     // made in (the app's own) into the group the app and its tunnel share,
     // and later deletes the first copy: every call below names the group it
     // reads or changes (or, to find them, searches all of them), whatever
-    // ACCESS_GROUP_ENV says. A group's name may hold the developer team's
-    // id: callers never show one.
+    // ACCESS_GROUP_ENV says. The way back copies each into the app's own
+    // group again (`add_own`, which names none: the group's name is found
+    // afterwards, by a search). A group's name may hold the developer
+    // team's id: callers never show one.
 
     /// The query of the item of `service` and `account` in `group` only.
     fn query_group(group: &str, service: &str, account: &str) -> Vec<(CFString, CFType)> {
@@ -406,6 +408,27 @@ mod ios {
     /// `errSecDuplicateItem` when that group has the item already.
     pub(crate) fn add_in(group: &str, service: &str, account: &str, value: &[u8]) -> Result<()> {
         let mut attrs = query_group(group, service, account);
+        attrs.push((
+            key(unsafe { kSecAttrAccessible }),
+            key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).into_CFType(),
+        ));
+        attrs.push((
+            key(unsafe { kSecValueData }),
+            CFData::from_buffer(value).into_CFType(),
+        ));
+        let attrs = CFDictionary::from_CFType_pairs(&attrs);
+        // SAFETY: a valid dictionary; no result is asked for.
+        check(unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), std::ptr::null_mut()) })
+    }
+
+    /// Add-only, in the access group this program adds to when it names
+    /// none (the first of its keychain access groups: the app's own, where
+    /// a profile's keys are made before any move), whatever ACCESS_GROUP_ENV
+    /// says, with the protection of every Raven item; `errSecDuplicateItem`
+    /// when that group has the item already (one of the same name in
+    /// another group does not stop it).
+    pub(crate) fn add_own(service: &str, account: &str, value: &[u8]) -> Result<()> {
+        let mut attrs = query_in(service, Some(account));
         attrs.push((
             key(unsafe { kSecAttrAccessible }),
             key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).into_CFType(),

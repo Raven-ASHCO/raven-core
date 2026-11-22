@@ -22,8 +22,8 @@
 //!
 //! Every step but [`stage`] holds the move's lock in the group's folder
 //! (one step at a time, whichever program runs it) and checks both places
-//! first; a move and an undo also hold the profile's instance locks (no node
-//! has it open meanwhile). An engine holds the move's lock too, shared, for
+//! first; a move, an undo and a way back also hold the profile's instance
+//! locks (no node has it open meanwhile). An engine holds the move's lock too, shared, for
 //! each of its ops on a profile in the group's folder ([`in_use`]): no step
 //! runs under an op, no op under a step, and an op finds the folder there
 //! or does not run (it would make the folder anew). No identity is made or
@@ -49,12 +49,48 @@
 //! old one below the container (it would bind otherwise), a key of the
 //! profile in more than one group outside the shared one.
 //!
+//! The way back ([`back`]): a finished move taken back, the profile again
+//! in the app's container and its keys again in the app's own access group
+//! only, so that a build without the group opens it as before Keep watch.
+//! One step, run again after a stop; once the profile left the group's
+//! folder it only goes on, there is no undo of it. It ends at
+//! [`Stage::BackMoved`]; its last part is a later run, which says
+//! [`Stage::Before`], or back-moved once more while what is left cannot be
+//! removed (so a caller never runs it in a loop). Its order:
+//! - every key looked at, the folder copied beside the old place
+//!   (`<name>.moving` there) and each key copied from the shared group into
+//!   the app's own and read back, the profile's node stopped (its instance
+//!   lock) and the profile still whole in the group ([`Stage::BackBegun`]
+//!   after a stop here: a move's [`finish`] tidies that away, a new
+//!   [`back`] makes the copy again);
+//! - the group's folder renamed (`<name>.kept` there:
+//!   [`Stage::BackHalfway`]); no file of the profile is read from here on;
+//! - each key removed from the shared group once the app's own group has
+//!   the same, and a last look that none is left in an app group;
+//! - the copy put into the old place, where the mark lies: the two change
+//!   places in one step where the file system has such a step (APFS has),
+//!   so that the place is never empty, and the mark goes after
+//!   ([`Stage::BackMoved`]: the run ends here, and the profile may be
+//!   opened in its old place);
+//! - a later run: the keys looked at once more (a phone that lost its power
+//!   may come back with a removed key in the shared group again: it goes),
+//!   then the group's kept folder, the last sign of the way back, removed.
+//!
+//! So a way back puts the folder in the old place only when none of its
+//! keys is in two groups: what opens it there names no group and would
+//! find both. And because a keychain keeps what it is told a little later
+//! than a file system that was told to wait, [`back`] looks at the keys
+//! again whenever it is run with the profile in its old place, after a way
+//! back or with no move at all: what the shared group has of the profile
+//! goes. Its caller runs it before the profile is opened there, and at
+//! back-moved opens the profile only when the look has passed.
+//!
 //! Nothing here names a path, a key, an account or a group in what it says:
 //! a group's name may hold the developer team's id.
 
 pub use crate::profile_use::{old_place_left, InUse};
 use crate::profile_use::{LEFT_HERE, MOVE_LOCK};
-use crate::raven_passphrase::{profile_items, Item, Kind};
+use crate::raven_passphrase::{profile_items_as, Item, Kind};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -69,6 +105,14 @@ pub enum Stage {
     Moved,
     /// The new folder only.
     Finished,
+    /// A way back that stopped early: the profile whole in the new place,
+    /// a copy of it (whole or not) beside the old one.
+    BackBegun,
+    /// On the way back: the new folder kept, the copy not yet in the old
+    /// place.
+    BackHalfway,
+    /// Back in the old place; the new folder, kept, still to erase.
+    BackMoved,
 }
 
 impl Stage {
@@ -78,6 +122,9 @@ impl Stage {
             Stage::Halfway => "halfway",
             Stage::Moved => "moved",
             Stage::Finished => "finished",
+            Stage::BackBegun => "back-begun",
+            Stage::BackHalfway => "back-halfway",
+            Stage::BackMoved => "back-moved",
         }
     }
 }
@@ -90,11 +137,14 @@ pub struct Report {
     /// Files copied, and their bytes.
     pub files: u64,
     pub bytes: u64,
-    /// Keys copied into the shared group, keys found there already (the
-    /// same value), keys removed.
+    /// Keys copied into the shared group (a way back: into the app's own),
+    /// keys found there already (the same value), keys removed.
     pub copied: usize,
     pub already: usize,
     pub removed: usize,
+    /// A way back put the folder into the old place and took the mark out
+    /// of it in one step of the file system (`into_place`).
+    pub one_step: bool,
 }
 
 impl Report {
@@ -106,6 +156,7 @@ impl Report {
             copied: 0,
             already: 0,
             removed: 0,
+            one_step: false,
         }
     }
 }
@@ -152,6 +203,9 @@ pub(crate) trait Keys {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
     /// Add-only, in `group`.
     fn add(&self, group: &str, service: &str, account: &str, value: &[u8]) -> Result<(), String>;
+    /// Add-only, in the group this program adds to when it names none (the
+    /// app's own: where a profile's keys are made before any move).
+    fn add_own(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String>;
     /// `Ok(true)` when `group` had it.
     fn delete(&self, group: &str, service: &str, account: &str) -> Result<bool, String>;
     /// The account of every item of `service`, in all the groups.
@@ -175,7 +229,8 @@ pub fn move_profile(from: &Path, to: &Path, group: &str) -> Result<Report, MoveE
 }
 
 /// Removes what a move kept (the old folder, the items outside `group`).
-/// After it there is no way back.
+/// After it there is no undo, only the way back ([`back`]). It also takes
+/// away what a way back that stopped early left outside the group.
 #[cfg(target_os = "ios")]
 pub fn finish(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> {
     finish_with(from, to, group, &ios::Keychain)
@@ -186,6 +241,15 @@ pub fn finish(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> 
 #[cfg(target_os = "ios")]
 pub fn undo(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> {
     undo_with(from, to, group, &ios::Keychain)
+}
+
+/// Takes a finished move back: the profile at `to` (in the app group's
+/// folder) again at `from` (in the app's container), its keys out of
+/// `group` into the app's own access group. Run again after a stop, it goes
+/// on; it is done when it says [`Stage::Before`].
+#[cfg(target_os = "ios")]
+pub fn back(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> {
+    back_with(from, to, group, &ios::Keychain)
 }
 
 pub(crate) fn move_with(
@@ -212,9 +276,10 @@ pub(crate) fn move_with(
             rename(&places.moving, &places.to)?;
             return Ok(Report::at(Stage::Moved));
         }
-        done => return Ok(Report::at(done)),
+        done @ (Stage::Moved | Stage::Finished | Stage::BackBegun) => return Ok(Report::at(done)),
+        Stage::BackHalfway | Stage::BackMoved => return Err(on_its_way_back()),
     }
-    check_profile(&places)?;
+    check_profile(&places.from)?;
     let _held = hold(&[&places.from, &places.to])?;
     if stage_of(&places)? != Stage::Before {
         return Err(refused(
@@ -264,10 +329,11 @@ pub(crate) fn finish_with(
     check_places(&places)?;
     let step = hold_move(&places)?;
     match stage_of(&places)? {
-        Stage::Moved | Stage::Finished => {}
+        Stage::Moved | Stage::Finished | Stage::BackBegun => {}
         Stage::Before | Stage::Halfway => {
             return Err(refused("the profile is not moved yet: nothing was removed"))
         }
+        Stage::BackHalfway | Stage::BackMoved => return Err(on_its_way_back()),
     }
     // The moved profile may be open in the tunnel meanwhile: nothing of it
     // is touched, only what lies outside it.
@@ -356,6 +422,14 @@ pub(crate) fn finish_with(
             }
         }
     }
+    // What a way back that stopped left beside the old place: its copy of
+    // the folder goes with its copies of the keys, under the lock (a new way
+    // back makes its copy anew there).
+    if from_there(&places.back_moving)? {
+        std::fs::remove_dir_all(&places.back_moving)
+            .map_err(|e| stopped("an earlier copy could not be removed", e))?;
+        sync_dir(&parent_of(&places.back_moving)?)?;
+    }
     // The group's part is done (an undo finds the keys outside gone and is
     // refused): the engine's calls on the moved profile need not wait for
     // the kept folder's erase, which is in the app's own container.
@@ -381,9 +455,12 @@ pub(crate) fn undo_with(
     let _held = hold(&[&places.from, &places.to])?;
     let mut report = Report::at(Stage::Before);
     match stage_of(&places)? {
-        Stage::Finished => {
-            return Err(refused("the move was finished: there is no way back"));
+        Stage::Finished | Stage::BackBegun => {
+            return Err(refused(
+                "the move was finished: it is not undone any more, only taken back",
+            ));
         }
+        Stage::BackHalfway | Stage::BackMoved => return Err(on_its_way_back()),
         Stage::Moved => {
             if !as_it_came(&places, group, keys)? {
                 return Err(refused(
@@ -432,6 +509,229 @@ pub(crate) fn undo_with(
     Ok(report)
 }
 
+pub(crate) fn back_with(
+    from: &Path,
+    to: &Path,
+    group: &str,
+    keys: &dyn Keys,
+) -> Result<Report, MoveError> {
+    let places = places(from, to)?;
+    let group = shared_group(group)?;
+    check_places(&places)?;
+    let _step = hold_move(&places)?;
+    let mut report = Report::at(Stage::Before);
+    let mut stage = stage_of(&places)?;
+    if matches!(stage, Stage::Halfway | Stage::Moved) {
+        return Err(refused(
+            "the move into the group's folder is not finished yet: nothing was changed",
+        ));
+    }
+    // No node has the profile open, in either place, while this runs.
+    let _held = hold(&[&places.from, &places.to])?;
+    // Taken again under the locks: another step may have run.
+    if stage_of(&places)? != stage {
+        return Err(refused(
+            "another step changed the folders meanwhile: run this again",
+        ));
+    }
+    if matches!(stage, Stage::Finished | Stage::BackBegun) {
+        check_profile(&places.to)?;
+        // The keys first, as a move lists them (the session store's side
+        // files are then in the copy too), and every one of them looked
+        // at: a refusal comes before anything changes, an earlier try's
+        // copy too.
+        let items = items(&places.to, keys)?;
+        let steps = keys_home_plan(&items, group, keys)?;
+        let outside = steps.iter().any(HomeStep::outside);
+        // The copy's folder: one an earlier try left is emptied, and where
+        // there is none it is made before anything else. So while keys of
+        // an earlier try are outside the group, the folders say back-begun
+        // wherever this stops (the folder goes again only after a copy that
+        // did not go with no key outside), and a finish or a new way back
+        // tidies them.
+        if from_there(&places.back_moving)? {
+            empty_folder(&places.back_moving)?;
+        } else {
+            // (A mark under the copy's name, which no stop leaves while the
+            // profile is in the group's folder, would be in the way.)
+            take_word(&places.back_moving)?;
+            make_folder(&places.back_moving)?;
+        }
+        sync_dir(&parent_of(&places.back_moving)?)?;
+        if let Err(e) = copy_into(&places.to, &places.back_moving, &mut report) {
+            if outside {
+                // Keys of an earlier try are outside the group still: the
+                // copy's folder stays as the sign of them (emptied: its
+                // space is given back), and a finish or a new way back
+                // tidies them.
+                let _ = empty_folder(&places.back_moving);
+            } else {
+                // No key outside the group: nothing was changed, and the
+                // copy goes.
+                let _ = std::fs::remove_dir_all(&places.back_moving);
+            }
+            return Err(e);
+        }
+        keys_home(steps, group, keys, &mut report)?;
+        // Out of the tunnel's reach. From here the way back only goes on:
+        // nothing is refused any more, and what does not go stops.
+        rename(&places.to, &places.back_kept)?;
+        stage = Stage::BackHalfway;
+    }
+    if stage == Stage::BackHalfway {
+        // Neither place has the folder, and no file of it is read: the
+        // keys are known by their names, as the keychain has them.
+        let items = named_items(&places.to, keys)?;
+        // No key in two groups once the folder is in the old place: what
+        // opens it there names no group, and would find both.
+        leave_group(&items, group, keys, Live::Shared, &mut report)?;
+        all_home(&items, keys, true)?;
+        report.one_step = into_place(&places.back_moving, &places.from)?;
+        // In its old place, its keys in the app's own group. The kept
+        // folder, the last sign of this way back, stays for a later run:
+        // the keychain keeps what it is told a little later than a file
+        // system that was told to wait, so a phone that loses its power in
+        // this moment may come back with a removed key in the shared group
+        // again. A later run looks once more.
+        report.stage = Stage::BackMoved;
+        return Ok(report);
+    }
+    // The folder is in its old place: after a way back (this is a later
+    // run of it), or with no move at all. The keys are looked at: what the
+    // shared group has of this profile goes, and here the app's own group's
+    // value is the profile's. (A keychain that had not kept its last word
+    // when the phone lost its power gives a removed key back; a move that
+    // was undone and stopped leaves one.) An error from here says that the
+    // look did not pass (or, with no move at all, that what a stopped move
+    // left in the folders could not be removed); at back-moved its caller
+    // then opens nothing.
+    let items = named_items(&places.to, keys)?;
+    leave_group(&items, group, keys, Live::Own, &mut report)?;
+    all_home(&items, keys, false)?;
+    if stage == Stage::Before {
+        // No move at all: what a move that stopped (and is not gone on
+        // with) left in the folders goes too, as an undo takes it: its copy
+        // in the group's folder, and half a mark beside the old place.
+        if there(&places.moving).map_err(stops)? {
+            std::fs::remove_dir_all(&places.moving)
+                .map_err(|e| stopped("the new folder's copy could not be removed", e))?;
+            sync_dir(&parent_of(&places.moving)?)?;
+        }
+        if let Some(beside) = beside_of(&places.from) {
+            if std::fs::symlink_metadata(&beside).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&beside);
+            }
+        }
+    }
+    if stage == Stage::BackMoved {
+        // The keys are the app's own group's alone. What the way back left
+        // in the folders goes: the mark, where the last step left it under
+        // the copy's name, and the kept folder, plainly (the same bytes lie
+        // in the old place, which has its record). Where that does not go
+        // now, a later run takes it: the stage says so, and the profile is
+        // in its place either way.
+        let has_record = matches!(
+            crate::identity_store::recorded_identity_backend(&places.from),
+            Ok(Some(_))
+        );
+        if has_record
+            && take_word(&places.back_moving).is_ok()
+            && std::fs::remove_dir_all(&places.back_kept).is_ok()
+        {
+            let _ = parent_of(&places.back_kept).and_then(|dir| sync_dir(&dir));
+        }
+        // As the folders say now.
+        report.stage = stage_of(&places).unwrap_or(Stage::BackMoved);
+    }
+    Ok(report)
+}
+
+/// The way back's last step: the folder at `copy` into the old place
+/// `from`. Where the move's mark lies there, the two change places in one
+/// step on a file system that has such a step (APFS has): the place is
+/// never empty, so nothing makes a folder there meanwhile; the mark, then
+/// under the copy's name, is removed after. Where that step is not to be
+/// had (or did not go, for whatever reason), the mark goes first and the
+/// folder is renamed: a stop between the two leaves the place empty, and an
+/// engine opens nothing there while the copy lies beside it
+/// (`profile_use::old_place_left`). `Ok(true)`: it went as one step.
+fn into_place(copy: &Path, from: &Path) -> Result<bool, MoveError> {
+    let marked = match std::fs::symlink_metadata(from) {
+        Ok(meta) if meta.is_file() && left_here(from)? => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(_) => {
+            return Err(MoveError::Stopped(
+                "something other than the move's mark is in the old place".into(),
+            ))
+        }
+        Err(e) => return Err(stopped("a folder could not be looked at", e)),
+    };
+    // The copy is there before the mark is touched.
+    if !there(copy).map_err(stops)? {
+        return Err(MoveError::Stopped(
+            "the copy for the old place is not there".into(),
+        ));
+    }
+    if marked {
+        if swap(copy, from) {
+            sync_dir(&parent_of(from)?)?;
+            take_word(copy).map_err(stops)?;
+            return Ok(true);
+        }
+        take_word(from).map_err(stops)?;
+    }
+    rename(copy, from)?;
+    Ok(false)
+}
+
+/// Whether the two changed places in one step of the file system. `false`:
+/// they are as they were (this file system has no such step, or it did not
+/// go).
+#[cfg(target_vendor = "apple")]
+fn swap(a: &Path, b: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(all(test, target_os = "macos"))]
+    if NO_SWAP.with(std::cell::Cell::get) {
+        return false;
+    }
+    let name = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).ok();
+    let (Some(a), Some(b)) = (name(a), name(b)) else {
+        return false;
+    };
+    // SAFETY: two NUL-terminated strings that live through the call.
+    unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) == 0 }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn swap(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    /// A test's word: as on a file system with no step that swaps two
+    /// names (the way back's last step then goes its other way).
+    static NO_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A test runs the way back's last step as a file system without the one
+/// step does (`on`), on this thread.
+#[cfg(all(test, not(target_os = "ios")))]
+fn no_swap_for_test(on: bool) {
+    #[cfg(target_os = "macos")]
+    NO_SWAP.with(|no| no.set(on));
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+}
+
+/// After the way back's first rename nothing is refused: what does not go
+/// stopped.
+fn stops(e: MoveError) -> MoveError {
+    match e {
+        MoveError::Refused(why) | MoveError::Stopped(why) => MoveError::Stopped(why),
+    }
+}
+
 // ── The places and their stage ──────────────────────────────────────────────
 
 struct Places {
@@ -439,10 +739,15 @@ struct Places {
     kept: PathBuf,
     to: PathBuf,
     moving: PathBuf,
+    /// The way back's two: the new folder kept (`<name>.kept` beside the
+    /// new place), and the copy for the old place (`<name>.moving` beside
+    /// that).
+    back_kept: PathBuf,
+    back_moving: PathBuf,
 }
 
-/// The four folders of a move: each in its canonical parent (which must
-/// exist), under a plain name.
+/// The folders of a move and of its way back: each in its canonical parent
+/// (which must exist), under a plain name.
 fn places(from: &Path, to: &Path) -> Result<Places, MoveError> {
     let place = |path: &Path, which: &str| -> Result<(PathBuf, String), MoveError> {
         let name = path
@@ -469,27 +774,44 @@ fn places(from: &Path, to: &Path) -> Result<Places, MoveError> {
     Ok(Places {
         kept: from_parent.join(format!("{from_name}.kept")),
         moving: to_parent.join(format!("{to_name}.moving")),
+        back_kept: to_parent.join(format!("{to_name}.kept")),
+        back_moving: from_parent.join(format!("{from_name}.moving")),
         from,
         to,
     })
 }
 
 fn stage_of(p: &Places) -> Result<Stage, MoveError> {
-    match (
+    let there_now = (
         from_there(&p.from)?,
         there(&p.kept)?,
         there(&p.moving)?,
         there(&p.to)?,
-    ) {
-        (true, false, _, false) => Ok(Stage::Before),
-        (false, true, true, false) => Ok(Stage::Halfway),
-        (false, true, false, true) => Ok(Stage::Moved),
-        (false, false, false, true) => Ok(Stage::Finished),
-        (false, false, false, false) => Err(refused("there is no profile at either place")),
+    );
+    // The way back's own two folders: its copy beside the old place (the
+    // mark may lie under that name for a moment: `into_place`), and the new
+    // folder kept.
+    let back = (from_there(&p.back_moving)?, there(&p.back_kept)?);
+    match (there_now, back) {
+        ((true, false, _, false), (false, false)) => Ok(Stage::Before),
+        ((false, true, true, false), (false, false)) => Ok(Stage::Halfway),
+        ((false, true, false, true), (false, false)) => Ok(Stage::Moved),
+        ((false, false, false, true), (false, false)) => Ok(Stage::Finished),
+        ((false, false, false, true), (true, false)) => Ok(Stage::BackBegun),
+        ((false, false, false, false), (true, true)) => Ok(Stage::BackHalfway),
+        ((true, false, false, false), (false, true)) => Ok(Stage::BackMoved),
+        ((false, false, false, false), (false, false)) => {
+            Err(refused("there is no profile at either place"))
+        }
         _ => Err(refused(
             "the folders are not as a move leaves them: nothing was changed",
         )),
     }
+}
+
+/// What a step of the move itself says while a way back is under way.
+fn on_its_way_back() -> MoveError {
+    refused("the profile is on its way back to its old place: that goes on first")
 }
 
 /// Whether a folder is at `path` (a file or a link there is refused).
@@ -582,17 +904,27 @@ fn take_word(from: &Path) -> Result<(), MoveError> {
     }
 }
 
-/// Whether nothing of a move is at either place: the profile in its old
-/// place, or no profile at all. `None`: the places cannot be told (a
+/// Whether the profile is in its old place for an engine to open: nothing
+/// of a move at either place, or only what a way back has still to remove
+/// in the group's folder ([`Stage::BackMoved`]: the keys were in the app's
+/// own group alone when the folder came there, and a way back's later run
+/// looks again); or no profile at all. `None`: the places cannot be told (a
 /// folder they should lie in is missing).
 pub fn untouched(from: &Path, to: &Path) -> Option<bool> {
     let p = places(from, to).ok()?;
     let absent = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     Some(
-        matches!(stage_of(&p), Ok(Stage::Before))
-            || [&p.from, &p.kept, &p.moving, &p.to]
-                .into_iter()
-                .all(|x| absent(x)),
+        matches!(stage_of(&p), Ok(Stage::Before | Stage::BackMoved))
+            || [
+                &p.from,
+                &p.kept,
+                &p.moving,
+                &p.to,
+                &p.back_kept,
+                &p.back_moving,
+            ]
+            .into_iter()
+            .all(|x| absent(x)),
     )
 }
 
@@ -648,10 +980,10 @@ fn check_places(p: &Places) -> Result<(), MoveError> {
     Ok(())
 }
 
-/// What a move needs of the profile.
-fn check_profile(p: &Places) -> Result<(), MoveError> {
+/// What a move, and its way back, need of the profile in the folder `dir`.
+fn check_profile(dir: &Path) -> Result<(), MoveError> {
     use crate::identity_store::IdentityStoreBackend;
-    match crate::identity_store::recorded_identity_backend(&p.from) {
+    match crate::identity_store::recorded_identity_backend(dir) {
         Ok(Some(IdentityStoreBackend::IosKeychain)) => {}
         Ok(Some(IdentityStoreBackend::PassphraseVault)) => {
             return Err(refused(
@@ -667,7 +999,7 @@ fn check_profile(p: &Places) -> Result<(), MoveError> {
         Ok(None) => return Err(refused("this profile has no identity yet")),
         Err(_) => return Err(refused("this profile's identity record could not be read")),
     }
-    match crate::keystore_select::has_passphrase(&p.from) {
+    match crate::keystore_select::has_passphrase(dir) {
         Ok(false) => Ok(()),
         Ok(true) => Err(refused(
             "this profile has a Raven passphrase: its keys are in its vault, and their move is \
@@ -683,7 +1015,11 @@ fn check_profile(p: &Places) -> Result<(), MoveError> {
 
 /// The instance locks of the profiles at `dirs` (`ipc::instance_lock_path`,
 /// the lock raven-node holds while it serves one), held while it lives. A
-/// lock whose folder is not there yet is no node's.
+/// lock whose folder is not there yet is no node's. (A lock need not lie in
+/// its profile's folder: on an iPhone that of a profile in the group's
+/// folder lies in the group's root, and is taken here though the profile's
+/// folder is away. The tunnel's node holds it there for the moment of each
+/// start it tries; a step that meets it is refused, and run again.)
 struct Held(#[allow(dead_code)] Vec<std::fs::File>);
 
 fn hold(dirs: &[&Path]) -> Result<Held, MoveError> {
@@ -759,11 +1095,39 @@ fn lock_file(path: &Path, busy: &str) -> Result<std::fs::File, MoveError> {
 /// regular files, each file synced and read back, then each folder synced.
 /// A socket (a node's endpoint) is left out; a link stops the copy.
 fn copy_tree(from: &Path, into: &Path, report: &mut Report) -> Result<(), MoveError> {
+    make_folder(into)?;
+    copy_into(from, into, report)
+}
+
+/// A folder of a copy, made 0700; one that is there is an error.
+fn make_folder(dir: &Path) -> Result<(), MoveError> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(into)
-        .map_err(|e| stopped("a folder of the copy could not be made", e))?;
+        .create(dir)
+        .map_err(|e| stopped("a folder of the copy could not be made", e))
+}
+
+/// Removes all that lies in the folder `dir` (an earlier copy); the folder
+/// itself stays.
+fn empty_folder(dir: &Path) -> Result<(), MoveError> {
+    use std::os::unix::fs::PermissionsExt;
+    let gone = |e: std::io::Error| stopped("an earlier copy could not be removed", e);
+    // As a folder made here is: its owner's alone.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(gone)?;
+    for entry in std::fs::read_dir(dir).map_err(gone)? {
+        let entry = entry.map_err(gone)?;
+        if entry.file_type().map_err(gone)?.is_dir() {
+            std::fs::remove_dir_all(entry.path()).map_err(gone)?;
+        } else {
+            std::fs::remove_file(entry.path()).map_err(gone)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`copy_tree`] into the folder `into`, which is there and empty.
+fn copy_into(from: &Path, into: &Path, report: &mut Report) -> Result<(), MoveError> {
     for (name, kind) in listing(from)? {
         let (src, dst) = (from.join(&name), into.join(&name));
         match kind {
@@ -926,7 +1290,17 @@ fn sync_dir(dir: &Path) -> Result<(), MoveError> {
 fn items(dir: &Path, keys: &dyn Keys) -> Result<Vec<Item>, MoveError> {
     // Not the store's own words: SQLite names the database's whole path
     // when it cannot open it.
-    profile_items(dir, &|service| keys.accounts(service))
+    profile_items_as(Some(dir), dir, &|service| keys.accounts(service))
+        .map_err(|_| MoveError::Stopped("the profile's keys could not be listed".into()))
+}
+
+/// The keys of the profile whose place is `place`, by their names alone:
+/// the identity, the history key, the prekey state, and each conversation's
+/// key the keychain has in any group. No file of the profile is read:
+/// between a way back's renames neither place has its folder, and every key
+/// there is of it the keychain names itself.
+fn named_items(place: &Path, keys: &dyn Keys) -> Result<Vec<Item>, MoveError> {
+    profile_items_as(None, place, &|service| keys.accounts(service))
         .map_err(|_| MoveError::Stopped("the profile's keys could not be listed".into()))
 }
 
@@ -1101,6 +1475,300 @@ fn as_it_came(p: &Places, group: &str, keys: &dyn Keys) -> Result<bool, MoveErro
     Ok(true)
 }
 
+/// What [`keys_home`] does with one item ([`keys_home_plan`] says which).
+enum HomeStep<'a> {
+    /// Copy the shared group's value into the app's own group (`replace`:
+    /// the group outside the shared one whose copy differs and goes first).
+    Copy {
+        item: &'a Item,
+        value: Zeroizing<Vec<u8>>,
+        replace: Option<String>,
+    },
+    /// The app's own group has the same value already.
+    Already,
+    /// A copy in the named group outside the shared one whose key the
+    /// profile no longer has.
+    Drop(&'a Item, String),
+}
+
+impl HomeStep<'_> {
+    /// Whether this step found a copy of its key outside the shared group
+    /// (an earlier try's).
+    fn outside(&self) -> bool {
+        !matches!(self, HomeStep::Copy { replace: None, .. })
+    }
+}
+
+/// What the way back's copy of the keys has to do: every item is looked
+/// at, and nothing is changed, so that a refusal comes before anything
+/// changes ([`keys_home`] does it). The profile is in the group's folder
+/// and its node stopped: the shared group's keys are the profile's, and
+/// nothing opens a copy outside it. One an earlier way back that stopped
+/// left there is made again from the shared group's when that changed
+/// since, or removed (a conversation's, or the prekey state's) when the
+/// shared group has none any more.
+fn keys_home_plan<'a>(
+    items: &'a [Item],
+    group: &str,
+    keys: &dyn Keys,
+) -> Result<Vec<HomeStep<'a>>, MoveError> {
+    let mut steps = Vec::with_capacity(items.len());
+    for item in items {
+        let groups = keys
+            .groups(item.service, &item.account)
+            .map_err(|e| stopped("the keychain could not be searched", e))?;
+        let inside = groups.iter().any(|g| g == group);
+        let outside: Vec<&String> = groups.iter().filter(|g| *g != group).collect();
+        let own = match outside.as_slice() {
+            [] => None,
+            [one] if is_app_group(one) => {
+                return Err(refused(
+                    "a key of this profile is in another app group: nothing was moved",
+                ))
+            }
+            [one] => Some(one.as_str()),
+            _ => {
+                return Err(refused(
+                    "a key of this profile is in more than one access group: nothing was moved",
+                ))
+            }
+        };
+        if !inside {
+            match own {
+                None if item.kind == Kind::Identity => {
+                    return Err(refused(
+                        "this profile's identity key is not in the keychain: nothing was moved",
+                    ))
+                }
+                None => {}
+                Some(_) if matches!(item.kind, Kind::Identity | Kind::HistKey) => {
+                    return Err(refused(
+                        "a key of this profile is not in the shared group: nothing was moved",
+                    ))
+                }
+                Some(own) => steps.push(HomeStep::Drop(item, own.to_owned())),
+            }
+            continue;
+        }
+        let read = |g: &str| {
+            keys.get(g, item.service, &item.account)
+                .map_err(|e| stopped("a key could not be read", e))
+        };
+        let value = read(group)?.ok_or_else(|| {
+            MoveError::Stopped("a key went while it was read: run this again".into())
+        })?;
+        well_sized(item, &value)?;
+        let same = match own {
+            Some(own) => read(own)?.is_some_and(|there| there[..] == value[..]),
+            None => false,
+        };
+        // The identity never changes: a copy of it outside the group that
+        // differs is not this profile's, and is not removed here.
+        if !same && own.is_some() && item.kind == Kind::Identity {
+            return Err(refused(
+                "the identity key outside the shared group differs from the profile's: nothing \
+                 was moved",
+            ));
+        }
+        steps.push(if same {
+            HomeStep::Already
+        } else {
+            HomeStep::Copy {
+                item,
+                value,
+                replace: own.map(str::to_owned),
+            }
+        });
+    }
+    Ok(steps)
+}
+
+/// The way back's copy of the keys ([`keys_home_plan`]'s steps): each item
+/// of the shared group copied into the app's own group and read back.
+/// Nothing is refused here: what does not go stops.
+fn keys_home(
+    steps: Vec<HomeStep<'_>>,
+    group: &str,
+    keys: &dyn Keys,
+    report: &mut Report,
+) -> Result<(), MoveError> {
+    for step in steps {
+        match step {
+            HomeStep::Already => report.already += 1,
+            HomeStep::Drop(item, own) => {
+                if keys
+                    .delete(&own, item.service, &item.account)
+                    .map_err(|e| {
+                        stopped("a key outside the shared group could not be removed", e)
+                    })?
+                {
+                    report.removed += 1;
+                }
+            }
+            HomeStep::Copy {
+                item,
+                value,
+                replace,
+            } => {
+                if let Some(own) = replace {
+                    keys.delete(&own, item.service, &item.account)
+                        .map_err(|e| {
+                            stopped("a key outside the shared group could not be removed", e)
+                        })?;
+                }
+                put_own(item, &value, group, keys)?;
+                report.copied += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds `value` as `item` in the app's own group (the add names none) and
+/// reads it back from the one group other than `group` that then has it.
+/// An add that landed in an app group, or reads back otherwise, is taken
+/// away again.
+fn put_own(item: &Item, value: &[u8], group: &str, keys: &dyn Keys) -> Result<(), MoveError> {
+    keys.add_own(item.service, &item.account, value)
+        .map_err(|e| stopped("a key could not be copied into the app's own group", e))?;
+    let outside = outside_groups(keys, item, group)?;
+    let [own] = outside.as_slice() else {
+        return Err(MoveError::Stopped(
+            "a key copied into the app's own group is not found there: run this again".into(),
+        ));
+    };
+    if is_app_group(own) {
+        // Never with an app's own keychain group first in its list; what
+        // was added goes again, so that no other app group keeps a key.
+        let _ = keys.delete(own, item.service, &item.account);
+        return Err(MoveError::Stopped(
+            "this program adds its keys to an app group: they cannot come back".into(),
+        ));
+    }
+    let back = keys
+        .get(own, item.service, &item.account)
+        .map_err(|e| stopped("a key could not be read", e))?;
+    if !back.is_some_and(|back| back[..] == value[..]) {
+        // What was added here and reads otherwise goes again: no value but
+        // the profile's stays under the key's name.
+        let _ = keys.delete(own, item.service, &item.account);
+        return Err(MoveError::Stopped(
+            "a key read back from the app's own group differs: run this again".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whose value of a key is the profile's while the shared group and the
+/// app's own both have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Live {
+    /// The shared group's: the folder has not reached the old place, and
+    /// nothing opened the profile since its keys were copied.
+    Shared,
+    /// The app's own: the folder is in the old place, where what opens it
+    /// names no group.
+    Own,
+}
+
+/// Each key the shared group still has goes from it, once the app's own
+/// group has one: no file of the profile is read, the keys are known by
+/// their names. Between a way back's renames ([`Live::Shared`]: neither
+/// place has the folder, nothing opens the profile) [`keys_home`] made the
+/// own group's the same; where a stop or anything else left it otherwise,
+/// the shared group's value is copied first, and read back before the
+/// shared one goes. With the folder in the old place ([`Live::Own`]) the
+/// own group's value stays as it is, and what the shared group has of the
+/// key goes (what opens the profile there keeps its keys in the own group;
+/// a copy the keychain gave back is of the time before the way back
+/// ended). An identity key that differs between the two groups is never
+/// removed, in either: the way back stops.
+fn leave_group(
+    items: &[Item],
+    group: &str,
+    keys: &dyn Keys,
+    live: Live,
+    report: &mut Report,
+) -> Result<(), MoveError> {
+    for item in items {
+        let groups = keys
+            .groups(item.service, &item.account)
+            .map_err(|e| stopped("the keychain could not be searched", e))?;
+        if !groups.iter().any(|g| g == group) {
+            continue;
+        }
+        let outside: Vec<&String> = groups.iter().filter(|g| *g != group).collect();
+        let read = |g: &str| {
+            keys.get(g, item.service, &item.account)
+                .map_err(|e| stopped("a key could not be read", e))
+        };
+        let value = read(group)?.ok_or_else(|| {
+            MoveError::Stopped("a key went while it was read: run this again".into())
+        })?;
+        match outside.as_slice() {
+            [] => {
+                put_own(item, &value, group, keys)?;
+                report.copied += 1;
+            }
+            [own] if !is_app_group(own) => {
+                let same = read(own)?.is_some_and(|there| there[..] == value[..]);
+                // The identity never changes: of two that differ neither
+                // is removed here, whichever place the folder is in.
+                if !same && item.kind == Kind::Identity {
+                    return Err(MoveError::Stopped(
+                        "the identity key in the app's own group is not the one in the shared \
+                         group: neither was removed"
+                            .into(),
+                    ));
+                }
+                if !same && live == Live::Shared {
+                    keys.delete(own, item.service, &item.account).map_err(|e| {
+                        stopped("a key outside the shared group could not be removed", e)
+                    })?;
+                    put_own(item, &value, group, keys)?;
+                    report.copied += 1;
+                }
+            }
+            _ => {
+                return Err(MoveError::Stopped(
+                    "a key of this profile is in more groups than a move leaves it in".into(),
+                ))
+            }
+        }
+        if keys
+            .delete(group, item.service, &item.account)
+            .map_err(|e| stopped("a key in the shared group could not be removed", e))?
+        {
+            report.removed += 1;
+        }
+    }
+    Ok(())
+}
+
+/// The last look before the folder goes into the old place, and each look
+/// while it is there: none of the profile's keys is in an app group (the
+/// shared one under another name too); and, on the way (`identity`: the
+/// profile came with its identity in the keychain), its identity key is in
+/// a group.
+fn all_home(items: &[Item], keys: &dyn Keys, identity: bool) -> Result<(), MoveError> {
+    for item in items {
+        let groups = keys
+            .groups(item.service, &item.account)
+            .map_err(|e| stopped("the keychain could not be searched", e))?;
+        if groups.iter().any(|g| is_app_group(g)) {
+            return Err(MoveError::Stopped(
+                "a key of this profile is still in an app group".into(),
+            ));
+        }
+        if identity && item.kind == Kind::Identity && groups.is_empty() {
+            return Err(MoveError::Stopped(
+                "this profile's identity key is in no group".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ── iOS ─────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "ios")]
@@ -1143,6 +1811,11 @@ mod ios {
             value: &[u8],
         ) -> Result<(), String> {
             crate::apple_keychain::add_in(group, service, account, value)
+                .map_err(|e| format!("keychain add failed: {e}"))
+        }
+
+        fn add_own(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+            crate::apple_keychain::add_own(service, account, value)
                 .map_err(|e| format!("keychain add failed: {e}"))
         }
 

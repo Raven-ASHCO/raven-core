@@ -7,6 +7,8 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+mod back;
+
 /// The app's own access group (on an iPhone it begins with the team's id)
 /// and the one the app and its tunnel share.
 const OWN: &str = "own.app.test";
@@ -22,6 +24,10 @@ struct MapKeys {
     items: RefCell<BTreeMap<Name, Vec<u8>>>,
     changes: Cell<usize>,
     fail_at: Cell<usize>,
+    /// Where an add that names no group goes, when not [`OWN`].
+    own: RefCell<Option<String>>,
+    /// An add that names no group keeps another value than it was given.
+    garbles_own: Cell<bool>,
 }
 
 impl MapKeys {
@@ -98,6 +104,16 @@ impl Keys for MapKeys {
         Ok(())
     }
 
+    fn add_own(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+        let group = self.own.borrow().clone().unwrap_or_else(|| OWN.to_owned());
+        if self.garbles_own.get() {
+            let mut other = value.to_vec();
+            other[0] ^= 1;
+            return self.add(&group, service, account, &other);
+        }
+        self.add(&group, service, account, value)
+    }
+
     fn delete(&self, group: &str, service: &str, account: &str) -> Result<bool, String> {
         self.change()?;
         Ok(self
@@ -129,6 +145,10 @@ struct Lab {
     kept: PathBuf,
     to: PathBuf,
     moving: PathBuf,
+    /// The way back's two: the group's folder kept, and the copy beside
+    /// the old place.
+    back_kept: PathBuf,
+    back_moving: PathBuf,
 }
 
 impl Drop for Lab {
@@ -157,6 +177,8 @@ fn lab() -> Lab {
     Lab {
         kept: from.with_file_name("RavenMoveLab.kept"),
         moving: to.with_file_name("RavenMoveLab.moving"),
+        back_kept: to.with_file_name("RavenMoveLab.kept"),
+        back_moving: from.with_file_name("RavenMoveLab.moving"),
         _dir: dir,
         root,
         home,
@@ -227,6 +249,7 @@ fn a_profile_moves_with_its_keys_and_keeps_its_binding() {
             copied: 4,
             already: 0,
             removed: 0,
+            one_step: false,
         }
     );
     assert_eq!(stage(&lab.from, &lab.to).unwrap(), Stage::Moved);
@@ -297,7 +320,7 @@ fn finish_removes_the_kept_folder_and_every_key_outside_the_group() {
     assert!(!exists(&lab.kept));
     assert!(left_here(&lab.from).unwrap(), "the old place stays marked");
     assert_eq!(stage(&lab.from, &lab.to).unwrap(), Stage::Finished);
-    // Again: nothing more; and no way back.
+    // Again: nothing more; and no undo.
     let again = finish_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
     assert_eq!((again.stage, again.removed), (Stage::Finished, 0));
     assert!(matches!(
