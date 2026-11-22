@@ -58,9 +58,13 @@ char *raven_watch_probe(const char *request_json);
  * once more while that cannot be removed; an error at "back-moved": open
  * nothing). Run at "before" it looks at the keys and removes what a move
  * that stopped left in the group's folder. A caller never runs it in a
- * loop. One JSON object in:
+ * loop. "look", at a launch that finds the profile in the group's folder
+ * and before it is opened: where the shared keychain group lost the
+ * profile's identity key (a phone that lost its power just after a move),
+ * its keys are copied there again from the app's own group; nothing else
+ * changes. One JSON object in:
  *
- *   {"step": "state" | "move" | "finish" | "undo" | "back",
+ *   {"step": "state" | "move" | "finish" | "undo" | "back" | "look",
  *    "from": "<the profile in the app's container>",
  *    "to": "<the same place below the app group's folder>",
  *    "group": "<the app group's name>"}

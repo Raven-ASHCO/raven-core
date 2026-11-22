@@ -49,6 +49,23 @@
 //! old one below the container (it would bind otherwise), a key of the
 //! profile in more than one group outside the shared one.
 //!
+//! A keychain keeps what it is told later than a file system that was told
+//! to wait, so a phone that loses its power just after a move may come back
+//! with the folders moved and the last copied keys gone again. The move
+//! copies the identity key last: after a move in one run the shared group
+//! has it only when it has every other copy too, and a moved profile's node
+//! does not start without it. [`look`] (and a [`finish`], which then
+//! removes nothing in that run) finds a profile in the group's folder whose
+//! identity key or history key the shared group lacks (`copy_again`): with
+//! the identity key gone and the moved folder as it came, every key is
+//! copied there again from the app's own group, which still has each as it
+//! was moved; else the history key and then the identity key only (an
+//! older state of a conversation is worse than none: after such a loss on a
+//! profile that was used, the conversations whose copies went start anew).
+//! A caller runs it at a launch that finds the profile in the group's
+//! folder, before it opens it; the tunnel, which cannot see the app's own
+//! keychain group, waits for that launch.
+//!
 //! The way back ([`back`]): a finished move taken back, the profile again
 //! in the app's container and its keys again in the app's own access group
 //! only, so that a build without the group opens it as before Keep watch.
@@ -228,7 +245,9 @@ pub fn move_profile(from: &Path, to: &Path, group: &str) -> Result<Report, MoveE
     move_with(from, to, group, &ios::Keychain)
 }
 
-/// Removes what a move kept (the old folder, the items outside `group`).
+/// Removes what a move kept (the old folder, the items outside `group`),
+/// after a look as [`look`] takes it: a run that had to copy a key again
+/// removes nothing.
 /// After it there is no undo, only the way back ([`back`]). It also takes
 /// away what a way back that stopped early left outside the group.
 #[cfg(target_os = "ios")]
@@ -241,6 +260,18 @@ pub fn finish(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> 
 #[cfg(target_os = "ios")]
 pub fn undo(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> {
     undo_with(from, to, group, &ios::Keychain)
+}
+
+/// Looks at a moved profile's keys once more (`copy_again`): where the
+/// shared group lost its identity key or its history key, they are copied
+/// there again from the app's own group (and every other key too, while
+/// the move is not finished and the moved profile was never used). With
+/// the profile not in the group's folder, or
+/// while another step or an op of the profile's node holds the move's lock,
+/// it does nothing. It says the stage.
+#[cfg(target_os = "ios")]
+pub fn look(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> {
+    look_with(from, to, group, &ios::Keychain)
 }
 
 /// Takes a finished move back: the profile at `to` (in the app group's
@@ -274,7 +305,12 @@ pub(crate) fn move_with(
             }
             leave_word(&places.from)?;
             rename(&places.moving, &places.to)?;
-            return Ok(Report::at(Stage::Moved));
+            // Its keys were copied by an earlier run, maybe before the
+            // phone lost its power: looked at once more. The move is done
+            // either way (a look that does not go is taken again later).
+            let mut report = Report::at(Stage::Moved);
+            let _ = copy_again(&places, Stage::Moved, group, keys, &mut report);
+            return Ok(report);
         }
         done @ (Stage::Moved | Stage::Finished | Stage::BackBegun) => return Ok(Report::at(done)),
         Stage::BackHalfway | Stage::BackMoved => return Err(on_its_way_back()),
@@ -328,15 +364,28 @@ pub(crate) fn finish_with(
     let group = shared_group(group)?;
     check_places(&places)?;
     let step = hold_move(&places)?;
-    match stage_of(&places)? {
+    let at = stage_of(&places)?;
+    match at {
         Stage::Moved | Stage::Finished | Stage::BackBegun => {}
         Stage::Before | Stage::Halfway => {
             return Err(refused("the profile is not moved yet: nothing was removed"))
         }
         Stage::BackHalfway | Stage::BackMoved => return Err(on_its_way_back()),
     }
+    // Before a key outside the group goes: where the shared group lost one
+    // of the profile's fixed keys, what is outside it is copied there
+    // again. The run that had to do so removes nothing: the keychain keeps
+    // what it was just told a little later than the kept folder's removal
+    // would be kept, and a later run finishes.
+    let mut report = Report::at(Stage::Moved);
+    copy_again(&places, at, group, keys, &mut report)?;
+    if report.copied > 0 {
+        report.stage = at;
+        return Ok(report);
+    }
     // The moved profile may be open in the tunnel meanwhile: nothing of it
-    // is touched, only what lies outside it.
+    // is touched, only what lies outside it (and a key of it the shared
+    // group lost, which no running node has, was put back above).
     let items = items(&places.to, keys)?;
     // A Raven passphrase set on the moved profile took its keys out of the
     // keychain into its vault: the group has none of them any more, and the
@@ -408,7 +457,6 @@ pub(crate) fn finish_with(
         }
         plan.push((item, outside));
     }
-    let mut report = Report::at(Stage::Moved);
     leave_word(&places.from)?;
     // Every copy outside the group goes: what the moved profile has is in
     // the group (a key its node ended there is ended outside too).
@@ -505,6 +553,32 @@ pub(crate) fn undo_with(
         if std::fs::symlink_metadata(&beside).is_ok_and(|m| m.is_file()) {
             let _ = std::fs::remove_file(&beside);
         }
+    }
+    Ok(report)
+}
+
+pub(crate) fn look_with(
+    from: &Path,
+    to: &Path,
+    group: &str,
+    keys: &dyn Keys,
+) -> Result<Report, MoveError> {
+    let places = places(from, to)?;
+    let group = shared_group(group)?;
+    check_places(&places)?;
+    let in_group = |at: Stage| matches!(at, Stage::Moved | Stage::Finished | Stage::BackBegun);
+    let at = stage_of(&places)?;
+    if !in_group(at) {
+        return Ok(Report::at(at));
+    }
+    // A look waits for nobody: it is taken again at the next launch.
+    let Ok(_step) = hold_move_for(&places, LOOK_WAIT) else {
+        return Ok(Report::at(at));
+    };
+    let at = stage_of(&places)?;
+    let mut report = Report::at(at);
+    if in_group(at) {
+        copy_again(&places, at, group, keys, &mut report)?;
     }
     Ok(report)
 }
@@ -1045,11 +1119,20 @@ const STEP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// step but [`stage`] while it runs, so that one step runs at a time and
 /// none under an engine's op on the profile ([`in_use`]).
 fn hold_move(p: &Places) -> Result<Held, MoveError> {
+    hold_move_for(p, STEP_WAIT)
+}
+
+/// How long a look waits for the move's lock (it runs at an app's launch,
+/// on its main thread).
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// [`hold_move`], waiting up to `wait` for the lock.
+fn hold_move_for(p: &Places, wait: std::time::Duration) -> Result<Held, MoveError> {
     use std::os::fd::AsRawFd;
     let root = crate::paths::app_group_root(&p.to)
         .ok_or_else(|| refused("the new place is not in an app group's folder"))?;
     let file = open_lock(&root.join(MOVE_LOCK))?;
-    let until = std::time::Instant::now() + STEP_WAIT;
+    let until = std::time::Instant::now() + wait;
     loop {
         // SAFETY: a file descriptor this function owns.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -1405,6 +1488,13 @@ fn copy_keys(
             }
         });
     }
+    // The identity key is copied last: where the shared group has it, it
+    // has every copy made before it too (a keychain that lost its last
+    // changes lost that one first), and the moved profile's node does not
+    // start without it (`copy_again`).
+    steps.sort_by_key(
+        |step| matches!(step, KeyStep::Copy { item, .. } if item.kind == Kind::Identity),
+    );
     for step in steps {
         match step {
             KeyStep::Already => report.already += 1,
@@ -1440,6 +1530,111 @@ fn copy_keys(
                 report.copied += 1;
             }
         }
+    }
+    Ok(())
+}
+
+/// A profile in the group's folder whose identity key, or history key, the
+/// shared group lacks while the app's own group has it. A keychain keeps
+/// what it is told later than a file system that was told to wait: a phone
+/// that lost its power just after a move may come back with the folders
+/// moved and the last copied keys gone again, the identity key (copied
+/// last) first of all. Without it the profile's node does not start, and
+/// neither a finish nor an undo nor a way back goes; with it and without
+/// the history key, a node that cannot see the app's own group could make
+/// a new history key.
+///
+/// What the app's own group has of the profile is copied into the shared
+/// group again, each key read back, the identity key last:
+/// - with the identity key lacking, the move not finished (`at`) and the
+///   moved folder as it came (its node never ran on it): every key the
+///   shared group lacks. The own group has each as it was moved, and none
+///   is older than the profile's own records.
+/// - else the history key and the identity key only, which never change.
+///   A conversation's state and the prekey state change as they are used,
+///   and an older state is worse for them than none (without one the node
+///   starts that conversation anew). A folder that cannot be compared
+///   counts as changed.
+///
+/// Where the shared group has both fixed keys nothing is done: whatever
+/// else it lacks, the profile's node took away itself. Nothing is removed,
+/// and no key the shared group has is touched. A profile whose keys are not
+/// in the keychain (a Raven passphrase was set on it) is left alone.
+fn copy_again(
+    p: &Places,
+    at: Stage,
+    group: &str,
+    keys: &dyn Keys,
+    report: &mut Report,
+) -> Result<(), MoveError> {
+    if check_profile(&p.to).is_err() {
+        return Ok(());
+    }
+    let identity = crate::identity_store::keychain_item(&p.to);
+    let history = crate::chat_history::history_key_item(&p.to);
+    // Lacking in the shared group, and in exactly one group of the app's
+    // own to copy it from.
+    let lacking = |item: &(&'static str, String)| -> Result<bool, MoveError> {
+        let groups = keys
+            .groups(item.0, &item.1)
+            .map_err(|e| stopped("the keychain could not be searched", e))?;
+        Ok(!groups.iter().any(|g| g == group)
+            && groups.iter().filter(|g| !is_app_group(g)).count() == 1)
+    };
+    let (no_identity, no_history) = (lacking(&identity)?, lacking(&history)?);
+    if !no_identity && !no_history {
+        return Ok(());
+    }
+    let every = if no_identity && at == Stage::Moved && same_tree(&p.to, &p.kept).unwrap_or(false) {
+        items(&p.to, keys).ok()
+    } else {
+        None
+    };
+    let mut lost: Vec<(&'static str, String, bool)> = Vec::new();
+    match every {
+        Some(every) => lost.extend(
+            every
+                .into_iter()
+                .filter(|item| item.kind != Kind::Identity)
+                .map(|item| (item.service, item.account, item.kind == Kind::HistKey)),
+        ),
+        None => lost.push((history.0, history.1, true)),
+    }
+    lost.push((identity.0, identity.1, true));
+    for (service, account, fixed) in lost {
+        let groups = keys
+            .groups(service, &account)
+            .map_err(|e| stopped("the keychain could not be searched", e))?;
+        if groups.iter().any(|g| g == group) {
+            continue;
+        }
+        let outside: Vec<&String> = groups.iter().filter(|g| !is_app_group(g)).collect();
+        let [own] = outside.as_slice() else {
+            continue;
+        };
+        let read = |g: &str| {
+            keys.get(g, service, &account)
+                .map_err(|e| stopped("a key could not be read", e))
+        };
+        // The identity key and the history key are 32 bytes; a damaged one
+        // is no key to copy.
+        let Some(value) = read(own)?.filter(|value| !fixed || value.len() == 32) else {
+            continue;
+        };
+        keys.add(group, service, &account, &value)
+            .map_err(|e| stopped("a key could not be copied into the shared group", e))?;
+        let back = read(group);
+        if !matches!(&back, Ok(Some(back)) if back[..] == value[..]) {
+            // What was added here and does not read back as it was written
+            // goes again (the add is add-only: it is this run's own).
+            let _ = keys.delete(group, service, &account);
+            return Err(back.err().unwrap_or_else(|| {
+                MoveError::Stopped(
+                    "a key read back from the shared group differs: run this again".into(),
+                )
+            }));
+        }
+        report.copied += 1;
     }
     Ok(())
 }

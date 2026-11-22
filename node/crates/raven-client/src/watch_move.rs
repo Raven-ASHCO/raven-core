@@ -11,7 +11,11 @@
 //! before the profile is opened, looks at the keys again, removes what is
 //! left in the group's folder and says `before`; run with no move at all it
 //! looks at the keys and removes what a move that stopped left in the
-//! group's folder).
+//! group's folder). `look`: a profile in the group's folder whose identity
+//! key the shared keychain group lost (a phone that lost its power just after
+//! a move) gets its keys copied there again from the app's own group; it
+//! changes nothing else, waits for nobody, and is run at a launch before the
+//! profile is opened.
 //!
 //! The app calls it first thing in a launch of its own, before any other op
 //! has opened the profile. While a step runs, and once the profile is not in
@@ -263,12 +267,12 @@ fn in_use_as(
 
 /// The steps of a move and of its way back.
 fn is_step(step: &str) -> bool {
-    matches!(step, "state" | "move" | "finish" | "undo" | "back")
+    matches!(step, "state" | "move" | "finish" | "undo" | "back" | "look")
 }
 
 fn not_a_step() -> ApiError {
     ApiError::bad_request(format!(
-        "{OP}: \"step\" is state, move, finish, undo or back"
+        "{OP}: \"step\" is state, move, finish, undo, back or look"
     ))
 }
 
@@ -354,6 +358,7 @@ fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
         "finish" => pm::finish(from, to, group),
         "undo" => pm::undo(from, to, group),
         "back" => pm::back(from, to, group),
+        "look" => pm::look(from, to, group),
         _ => pm::stage(from, to).map(|stage| pm::Report {
             stage,
             files: 0,
@@ -535,12 +540,12 @@ mod tests {
         assert!(!ok && code_said == code::NOT_AVAILABLE_YET);
         assert!(detail.contains("iOS only"), "{detail}");
         // Every step of the move and of its way back is known by its name.
-        for step in ["state", "move", "finish", "undo", "back"] {
+        for step in ["state", "move", "finish", "undo", "back", "look"] {
             let mut request = full.clone();
             request["step"] = json!(step);
             assert_eq!(ask(request, false).1, code::NOT_AVAILABLE_YET, "{step}");
         }
-        for step in ["Back", "back ", "back-finish", "return", ""] {
+        for step in ["Back", "back ", "back-finish", "return", "Look", ""] {
             let mut request = full.clone();
             request["step"] = json!(step);
             assert_eq!(ask(request, false).1, code::BAD_REQUEST, "{step:?}");

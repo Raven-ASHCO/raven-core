@@ -7,6 +7,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+mod again;
 mod back;
 
 /// The app's own access group (on an iPhone it begins with the team's id)
@@ -28,6 +29,8 @@ struct MapKeys {
     own: RefCell<Option<String>>,
     /// An add that names no group keeps another value than it was given.
     garbles_own: Cell<bool>,
+    /// An add into the shared group keeps another value than it was given.
+    garbles_shared: Cell<bool>,
 }
 
 impl MapKeys {
@@ -100,7 +103,11 @@ impl Keys for MapKeys {
         if items.contains_key(&name) {
             return Err("duplicate item".into());
         }
-        items.insert(name, value.to_vec());
+        let mut kept = value.to_vec();
+        if group == SHARED && self.garbles_shared.get() {
+            kept[0] ^= 1;
+        }
+        items.insert(name, kept);
         Ok(())
     }
 
@@ -330,7 +337,7 @@ fn finish_removes_the_kept_folder_and_every_key_outside_the_group() {
 }
 
 #[test]
-fn finish_waits_for_the_move_and_for_the_identity_in_the_group() {
+fn finish_waits_for_the_move_and_copies_a_lost_identity_key_again_first() {
     let lab = lab();
     let keys = MapKeys::default();
     let items = profile(&lab, &keys);
@@ -339,12 +346,16 @@ fn finish_waits_for_the_move_and_for_the_identity_in_the_group() {
         Err(MoveError::Refused(_))
     ));
     move_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
+    // The identity key in no group at all: nothing stands for the profile.
     let identity = items.iter().find(|i| i.kind == Kind::Identity).unwrap();
-    keys.items.borrow_mut().remove(&(
-        SHARED.into(),
-        identity.service.into(),
-        identity.account.clone(),
-    ));
+    let seed = keys.value(OWN, identity).unwrap();
+    for group in [SHARED, OWN] {
+        keys.items.borrow_mut().remove(&(
+            group.into(),
+            identity.service.into(),
+            identity.account.clone(),
+        ));
+    }
     let own = keys.in_group(OWN);
     assert!(matches!(
         finish_with(&lab.from, &lab.to, SHARED, &keys),
@@ -352,6 +363,23 @@ fn finish_waits_for_the_move_and_for_the_identity_in_the_group() {
     ));
     assert_eq!(keys.in_group(OWN), own);
     assert!(exists(&lab.kept));
+    // Gone from the shared group only (a keychain that lost its last word):
+    // copied there again from the one kept outside, before that one goes.
+    keys.put(OWN, identity, &seed);
+    let report = finish_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
+    assert_eq!(
+        (report.stage, report.copied, report.removed),
+        (Stage::Moved, 1, 0)
+    );
+    assert_eq!(keys.value(SHARED, identity), Some(seed.to_vec()));
+    assert!(keys.in_group(OWN).len() == 4 && exists(&lab.kept));
+    // The run that had to copy removes nothing; a later one finishes.
+    let report = finish_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
+    assert_eq!(
+        (report.stage, report.copied, report.removed),
+        (Stage::Finished, 0, 4)
+    );
+    assert!(keys.in_group(OWN).is_empty() && !exists(&lab.kept));
 }
 
 #[test]
@@ -811,11 +839,14 @@ fn finish_removes_no_key_the_group_does_not_have() {
         if kind == Kind::Identity {
             keys.put(SHARED, item, &[0xeeu8; 32]);
         } else {
+            // Missing there, and the one kept outside is no key to copy
+            // there again (damaged).
             keys.items.borrow_mut().remove(&(
                 SHARED.into(),
                 item.service.into(),
                 item.account.clone(),
             ));
+            keys.put(OWN, item, &[0x11u8; 31]);
         }
         let own = keys.in_group(OWN);
         assert!(
