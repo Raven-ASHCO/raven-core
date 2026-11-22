@@ -1,5 +1,5 @@
-//! A moved profile whose identity key the shared group lost (`copy_again`,
-//! the step `look_with`): a keychain keeps what it is told later than a
+//! A moved profile whose identity key or history key the shared group lost
+//! (`copy_again`, the step `look_with`): a keychain keeps what it is told later than a
 //! file system that was told to wait, so a phone that lost its power just
 //! after a move may come back with the folders moved and the last copied
 //! keys gone again.
@@ -337,6 +337,44 @@ fn a_finish_looks_before_it_removes_the_keys_outside_the_group() {
     assert_eq!(keys.in_group(SHARED).len(), 2);
 }
 
+/// A copy that cannot be read back is not left in the shared group, where
+/// the identity key is gone (no node runs there); with the identity key
+/// there, a history key that was added stays (a running node may have taken
+/// it for its own), and the look says that the read did not go.
+#[test]
+fn a_copy_that_cannot_be_read_back_goes_unless_a_node_may_have_taken_it() {
+    let lab = lab();
+    let keys = MapKeys::default();
+    let items = moved_now(&lab, &keys);
+    let (identity, hist) = (of(&items, Kind::Identity), of(&items, Kind::HistKey));
+    lose(&keys, std::slice::from_ref(hist));
+    keys.unreadable_shared.set(true);
+    assert!(matches!(look(&lab, &keys), Err(MoveError::Stopped(_))));
+    keys.unreadable_shared.set(false);
+    assert_eq!(keys.value(SHARED, hist), keys.value(OWN, hist));
+    assert_eq!(look(&lab, &keys).unwrap(), Report::at(Stage::Moved));
+
+    lose(&keys, &[identity.clone(), hist.clone()]);
+    used(&lab);
+    keys.unreadable_shared.set(true);
+    assert!(matches!(look(&lab, &keys), Err(MoveError::Stopped(_))));
+    keys.unreadable_shared.set(false);
+    assert_eq!(keys.value(SHARED, hist), None);
+    assert_eq!(keys.value(SHARED, identity), None);
+    assert_eq!(look(&lab, &keys).unwrap().copied, 2);
+
+    // A finish that finds the history key alone gone copies it, and
+    // removes nothing in that run.
+    lose(&keys, std::slice::from_ref(hist));
+    let report = finish_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
+    assert_eq!(
+        (report.stage, report.copied, report.removed),
+        (Stage::Moved, 1, 0)
+    );
+    assert_eq!(keys.value(SHARED, hist), keys.value(OWN, hist));
+    assert!(exists(&lab.kept));
+}
+
 /// A moved folder that cannot be compared with the kept one counts as
 /// changed: the two fixed keys still come back, and the look does not stop
 /// on it.
@@ -380,12 +418,13 @@ fn a_look_changes_nothing_else_and_waits_for_nobody() {
     drop(step);
     assert_eq!(look(&lab, &keys).unwrap().copied, 4);
     assert_eq!(keys.in_group(SHARED), own);
-    // A place that is no profile's is refused as by every step.
-    let elsewhere = lab.group_root.join("Library/Application Support/Elsewhere");
-    assert!(matches!(
-        look_with(&lab.from, &elsewhere, SHARED, &keys),
-        Err(MoveError::Refused(_))
-    ));
+    // The two places are checked as by every step: named for another old
+    // place, the folders would read as a finished move.
+    let other_from = lab.home.join("Library/Application Support/Other");
+    match look_with(&other_from, &lab.to, SHARED, &keys) {
+        Err(MoveError::Refused(why)) => assert!(why.contains("same place"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
     // On its way back, nothing.
     finish_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
     let first = back_with(&lab.from, &lab.to, SHARED, &keys).unwrap();

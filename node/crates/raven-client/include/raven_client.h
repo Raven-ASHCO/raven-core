@@ -60,9 +60,12 @@ char *raven_watch_probe(const char *request_json);
  * that stopped left in the group's folder. A caller never runs it in a
  * loop. "look", at a launch that finds the profile in the group's folder
  * and before it is opened: where the shared keychain group lost the
- * profile's identity key (a phone that lost its power just after a move),
- * its keys are copied there again from the app's own group; nothing else
- * changes. One JSON object in:
+ * profile's identity key or its history key (a phone that lost its power
+ * just after a move), they are copied there again from the app's own group
+ * (and every other key too while the moved profile was never used);
+ * nothing else changes. "finish" looks first as well, and a run of it that
+ * had to copy a key removes nothing: it then says the stage it found, not
+ * "finished". One JSON object in:
  *
  *   {"step": "state" | "move" | "finish" | "undo" | "back" | "look",
  *    "from": "<the profile in the app's container>",

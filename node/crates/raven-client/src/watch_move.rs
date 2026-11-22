@@ -12,10 +12,12 @@
 //! left in the group's folder and says `before`; run with no move at all it
 //! looks at the keys and removes what a move that stopped left in the
 //! group's folder). `look`: a profile in the group's folder whose identity
-//! key the shared keychain group lost (a phone that lost its power just after
-//! a move) gets its keys copied there again from the app's own group; it
-//! changes nothing else, waits for nobody, and is run at a launch before the
-//! profile is opened.
+//! key or history key the shared keychain group lost (a phone that lost its
+//! power just after a move) gets them copied there again from the app's own
+//! group, and every other key too while it was never used; it changes
+//! nothing else, waits for nobody, and is run at a launch before the profile
+//! is opened. `finish` looks first as well: a run of it that had to copy a
+//! key removes nothing and says the stage it found.
 //!
 //! The app calls it first thing in a launch of its own, before any other op
 //! has opened the profile. While a step runs, and once the profile is not in

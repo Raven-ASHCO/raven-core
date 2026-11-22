@@ -63,8 +63,8 @@
 //! older state of a conversation is worse than none: after such a loss on a
 //! profile that was used, the conversations whose copies went start anew).
 //! A caller runs it at a launch that finds the profile in the group's
-//! folder, before it opens it; the tunnel, which cannot see the app's own
-//! keychain group, waits for that launch.
+//! folder, before it opens it. The tunnel cannot see the app's own keychain
+//! group: with the identity key gone its node waits for that launch.
 //!
 //! The way back ([`back`]): a finished move taken back, the profile again
 //! in the app's container and its keys again in the app's own access group
@@ -384,8 +384,7 @@ pub(crate) fn finish_with(
         return Ok(report);
     }
     // The moved profile may be open in the tunnel meanwhile: nothing of it
-    // is touched, only what lies outside it (and a key of it the shared
-    // group lost, which no running node has, was put back above).
+    // is touched, only what lies outside it.
     let items = items(&places.to, keys)?;
     // A Raven passphrase set on the moved profile took its keys out of the
     // keychain into its vault: the group has none of them any more, and the
@@ -1585,8 +1584,10 @@ fn copy_again(
     if !no_identity && !no_history {
         return Ok(());
     }
+    // (By their names: the session store is not read. A conversation it
+    // lists that has no key in the keychain has nothing to copy.)
     let every = if no_identity && at == Stage::Moved && same_tree(&p.to, &p.kept).unwrap_or(false) {
-        items(&p.to, keys).ok()
+        Some(named_items(&p.to, keys)?)
     } else {
         None
     };
@@ -1626,8 +1627,13 @@ fn copy_again(
         let back = read(group);
         if !matches!(&back, Ok(Some(back)) if back[..] == value[..]) {
             // What was added here and does not read back as it was written
-            // goes again (the add is add-only: it is this run's own).
-            let _ = keys.delete(group, service, &account);
+            // goes again (the add is add-only: it is this run's own). Not
+            // after a read that failed while the identity key is in the
+            // group: a node may run there, and have taken the history key
+            // this run added for its own.
+            if no_identity || back.is_ok() {
+                let _ = keys.delete(group, service, &account);
+            }
             return Err(back.err().unwrap_or_else(|| {
                 MoveError::Stopped(
                     "a key read back from the shared group differs: run this again".into(),

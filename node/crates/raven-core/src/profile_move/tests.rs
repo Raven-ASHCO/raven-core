@@ -31,6 +31,8 @@ struct MapKeys {
     garbles_own: Cell<bool>,
     /// An add into the shared group keeps another value than it was given.
     garbles_shared: Cell<bool>,
+    /// A value in the shared group cannot be read.
+    unreadable_shared: Cell<bool>,
 }
 
 impl MapKeys {
@@ -89,6 +91,9 @@ impl Keys for MapKeys {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        if group == SHARED && self.unreadable_shared.get() {
+            return Err("lab: not to be read".into());
+        }
         Ok(self
             .items
             .borrow()
