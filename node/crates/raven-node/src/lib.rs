@@ -1099,25 +1099,17 @@ pub(crate) mod netutil {
         }
     }
 
-    /// What a dial's error says when it failed, or ran out of time, once the
-    /// caller's frames began to go out and before their replies came: the
-    /// peer may have read them ([`with_frames_may_have_gone`],
-    /// [`DialProgress::on_deadline`]). It errs on the safe side: the
-    /// deadline says so from the start of the "sending frames" stage, which
-    /// begins with the route hints and the update exchange.
-    pub(crate) const FRAMES_MAY_HAVE_GONE: &str = "; the frames may have been delivered";
-
-    /// Whether a dial's error says its frames went out, or may have: the peer
-    /// closed the link, or answered what cannot be read, after them
-    /// (`*_DIAL_PEER_CLOSED`, `*_DIAL_BAD_REPLY`), its replies overflowed
-    /// after them (`*_DIAL_REPLY_OVERFLOW`), or it failed or ran out of time
-    /// while they went out ([`FRAMES_MAY_HAVE_GONE`]). The peer may hold
-    /// what they carried.
-    pub(crate) fn frames_may_have_gone(error: &str) -> bool {
-        error.contains("; the frames were sent")
-            || error.contains("(frames were sent)")
-            || error.contains(FRAMES_MAY_HAVE_GONE)
-    }
+    // What a dial's error says when it failed, or ran out of time, once the
+    // caller's frames began to go out and before their replies came: the
+    // peer may have read them (`with_frames_may_have_gone`,
+    // `DialProgress::on_deadline`). It errs on the safe side: the deadline
+    // says so from the start of the "sending frames" stage, which begins
+    // with the route hints and the update exchange. And whether a dial's
+    // error says its frames went out, or may have (`*_DIAL_PEER_CLOSED`,
+    // `*_DIAL_BAD_REPLY`, `*_DIAL_REPLY_OVERFLOW` after them, or this
+    // marker): the peer may hold what they carried. raven-core holds both,
+    // so that `raven send` and the apps read the same words.
+    pub(crate) use raven_core::outbox::{frames_may_have_gone, FRAMES_MAY_HAVE_GONE};
 
     /// `error`, of a dial whose frames began to go out (a write that broke
     /// between two of them, an answer to the peer's route hints that could
@@ -1144,6 +1136,12 @@ pub(crate) mod netutil {
         /// A send's check ([`crate::learning::DialMeta::send_check`]): its
         /// link wakes no outbox attempt for the contact.
         pub(crate) send_check: bool,
+        /// An earlier link of this dial took its frames, or may have: a
+        /// kept link whose batch went silent or failed after its write
+        /// (`crate::onion::warm`, W1), before a fresh link took over with
+        /// its progress begun again. Whatever that link says, the contact
+        /// may hold them ([`Self::told`], [`Self::on_deadline`]).
+        pub(crate) earlier_link_wrote: bool,
         /// When the dial began ([`Self::timing`]).
         started: tokio::time::Instant,
     }
@@ -1185,7 +1183,19 @@ pub(crate) mod netutil {
                 collector: ReplyCollector::new(carrier, waits),
                 connect: ConnectWait::new(connect),
                 send_check: false,
+                earlier_link_wrote: false,
                 started: tokio::time::Instant::now(),
+            }
+        }
+
+        /// `error`, of this dial: it says the frames may have gone
+        /// ([`with_frames_may_have_gone`]) when an earlier link of the dial
+        /// may have written them ([`Self::earlier_link_wrote`]).
+        pub(crate) fn told(&self, error: String) -> String {
+            if self.earlier_link_wrote {
+                with_frames_may_have_gone(error)
+            } else {
+                error
             }
         }
 
@@ -1226,7 +1236,10 @@ pub(crate) mod netutil {
 
         /// The overall dial deadline fired. Once the frames were written the
         /// replies collected so far are the answer (the caller maps a missing
-        /// ACK to "waiting for ACK" and retries); before that it is an error.
+        /// ACK to "waiting for ACK" and retries); before that it is an error,
+        /// which says the frames may have gone while they were being sent,
+        /// or when an earlier link of the dial may have written them
+        /// ([`Self::earlier_link_wrote`]).
         pub(crate) fn on_deadline(
             self,
             carrier: &str,
@@ -1236,7 +1249,7 @@ pub(crate) mod netutil {
             if self.frames_sent {
                 return Ok(self.collector.into_replies());
             }
-            let sent = if self.stage == "sending frames" {
+            let sent = if self.stage == "sending frames" || self.earlier_link_wrote {
                 FRAMES_MAY_HAVE_GONE
             } else {
                 ""
@@ -2991,27 +3004,42 @@ pub(crate) mod netutil {
                 collector.mark_frames_sent();
                 collector.first(ReplyWait::Closed(why.into())).unwrap_err()
             };
-            let deadline = |stage: &'static str| {
+            let on = |stage: &'static str, earlier_link_wrote: bool| {
                 let mut progress = DialProgress::new("LAN", WAITS);
                 progress.stage = stage;
+                progress.earlier_link_wrote = earlier_link_wrote;
                 progress
+            };
+            let deadline = |stage: &'static str| {
+                on(stage, false)
                     .on_deadline("lan", "the contact", Duration::from_secs(40))
                     .unwrap_err()
             };
+            // An earlier link of the dial (a kept Tor link) may have
+            // written the frames: the next link's failure before its own,
+            // or the deadline, says they may have gone.
+            let connecting = "connecting and in the Noise handshake";
+            let refused = "lan connect: cannot connect (Connection refused)";
+            let after_a_kept_link = on(connecting, true)
+                .on_deadline("lan", "the contact", Duration::from_secs(40))
+                .unwrap_err();
             for went in [
                 closed(PEER_CLOSED),
                 closed("link tag failed"),
                 overflow(true),
                 deadline("sending frames"),
                 with_frames_may_have_gone("lan write timeout".into()),
+                after_a_kept_link,
+                on(connecting, true).told(refused.into()),
             ] {
                 assert!(frames_may_have_gone(&went), "{went}");
                 assert_eq!(with_frames_may_have_gone(went.clone()), went);
             }
             for before in [
                 overflow(false),
-                deadline("connecting and in the Noise handshake"),
-                "lan connect: cannot connect (Connection refused)".to_string(),
+                deadline(connecting),
+                refused.to_string(),
+                on(connecting, false).told(refused.into()),
             ] {
                 assert!(!frames_may_have_gone(&before), "{before}");
             }

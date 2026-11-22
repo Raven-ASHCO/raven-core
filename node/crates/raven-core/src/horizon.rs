@@ -48,7 +48,7 @@ use crate::custody_gate::CustodyGates;
 use crate::identity::Identity;
 use crate::indexed_session_store::{
     EndpointDeliveryState, EndpointOutbound, EndpointOutboundKind, IndexedSessionRecordKey,
-    IndexedSessionStore, MAX_ENDPOINT_ENVELOPE_LIFETIME_MS,
+    IndexedSessionStore, ParkedOutbound, MAX_ENDPOINT_ENVELOPE_LIFETIME_MS,
 };
 use crate::outbox::{
     localize_lan_route, GiveUp, OutboxCarrier, OutboxRoute, HISTORY_CANCELLED, HISTORY_EXPIRED,
@@ -281,7 +281,7 @@ pub struct HorizonReport {
     /// A copy was delivered after all (a late ACK): settled.
     pub delivered: Vec<[u8; 16]>,
     /// Past the deadline: given up (history `expired`), each with whether it
-    /// never left this computer (its route record's `unsent`, CP.6).
+    /// never left this computer (CP.6: not [`parked_may_have_left`]).
     pub expired: Vec<([u8; 16], bool)>,
     /// At [`HORIZON_MAX_COPIES`]: given up (history `failed`).
     pub capped: Vec<[u8; 16]>,
@@ -651,13 +651,31 @@ pub fn settle_parked(
     }
     let evidence = crate::outbox::object_route_evidence(data_dir, now_ms).unwrap_or_default();
     for row in due {
-        let never_sent = evidence
-            .get(&row.message_id)
-            .is_some_and(|e| e.unsent && !e.written && !e.with_friend);
+        let never_sent = !parked_may_have_left(&row, evidence.get(&row.message_id));
         give_up_parked_message(data_dir, store, peer, &row.message_id, HISTORY_EXPIRED)?;
         report.expired.push((row.message_id, never_sent));
     }
     Ok(())
+}
+
+/// Whether the parked message `row` may have left this computer, by its
+/// route record (`evidence`: [`crate::outbox::object_route_evidence`]'s,
+/// `None` when it has none): a carrier wrote it, or may have, or a friend
+/// holds a copy, or it was parked from a session (a copy of it was sealed
+/// there) and the record does not say it never left. One parked with no
+/// session named was never sealed (a message parked before any session, a
+/// friend's copy of a group message: both are marked unsent too). How the
+/// horizon step tells one it gives up at its deadline
+/// ([`HorizonReport::expired`]: the opposite), raven-node lists one
+/// (`may_have_left`) and `raven outbox cancel` tells one.
+pub fn parked_may_have_left(
+    row: &ParkedOutbound,
+    evidence: Option<&crate::outbox::RouteEvidence>,
+) -> bool {
+    let (unsent, written, with_friend) = evidence.map_or((false, false, false), |e| {
+        (e.unsent, e.written, e.with_friend)
+    });
+    with_friend || written || (row.from_session.is_some() && !unsent)
 }
 
 /// Give up the parked message `mid` to `peer`: its history takes `delivery`
@@ -861,6 +879,8 @@ fn reseal_parked_with(
     }
     let mut rng = rand::rngs::OsRng;
     let mut sealed = 0usize;
+    // Read once, when one is given up at its deadline.
+    let mut evidence = None;
     for row in rows {
         if sealed >= into.limit {
             break;
@@ -884,8 +904,12 @@ fn reseal_parked_with(
         };
         let margin = now_ms.saturating_add(RESET_RESEAL_MIN_REMAINING_MS);
         if row.deadline_ms <= margin {
+            let evidence = evidence.get_or_insert_with(|| {
+                crate::outbox::object_route_evidence(data_dir, now_ms).unwrap_or_default()
+            });
+            let never_sent = !parked_may_have_left(&row, evidence.get(&mid));
             give_up_parked_message(data_dir, store, peer, &mid, HISTORY_EXPIRED)?;
-            report.expired.push((mid, false));
+            report.expired.push((mid, never_sent));
             continue;
         }
         let expires = row
@@ -950,6 +974,45 @@ const _: () = assert!(MAX_LETTER_CLAIMS_PER_INITIATOR <= MAX_ACCEPTED_PREKEY_CLA
 mod tests {
     use super::*;
     use crate::custody_gate::set_custody_gates_for_this_thread;
+
+    /// A parked message may have left this computer when its route record
+    /// says a carrier wrote it or a friend holds it, or when it was parked
+    /// from a session and the record does not say it never left (no record
+    /// says nothing). One parked with no session named was never sealed.
+    #[test]
+    fn a_parked_message_may_have_left_by_its_record_and_session() {
+        use crate::outbox::RouteEvidence;
+        let row = |from_session| ParkedOutbound {
+            recipient_device: [1; 32],
+            message_id: [2; 16],
+            created_at_ms: 1,
+            deadline_ms: 2,
+            parked_at_ms: 1,
+            from_session,
+            send_order: 0,
+        };
+        let record = |unsent, written, with_friend| RouteEvidence {
+            expires_at_ms: 2,
+            unsent,
+            written,
+            with_friend,
+        };
+        for from_session in [None, Some([3; 32])] {
+            let sealed = from_session.is_some();
+            let row = row(from_session);
+            assert_eq!(parked_may_have_left(&row, None), sealed);
+            assert_eq!(
+                parked_may_have_left(&row, Some(&record(false, false, false))),
+                sealed
+            );
+            assert!(!parked_may_have_left(
+                &row,
+                Some(&record(true, false, false))
+            ));
+            assert!(parked_may_have_left(&row, Some(&record(true, true, false))));
+            assert!(parked_may_have_left(&row, Some(&record(true, false, true))));
+        }
+    }
 
     /// 2026-10: the horizon is on in release builds, letters stay off.
     #[test]

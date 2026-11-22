@@ -732,8 +732,8 @@ pub(super) fn confirm_code_matches(typed: &str, code: &str) -> bool {
 // retrying, and its classifier of the raw failure behind an outcome
 // (pub(super) in ext.rs for the app, OD-8). errors.rs words each for the screen.
 pub(super) use super::super::ext::{
-    classify_cause, is_noise_pin_mismatch, Cause, BACKGROUND_RETRY, QUEUED_PREFIX,
-    UNCONFIRMED_PREFIX,
+    classify_cause, is_noise_pin_mismatch, node_stopped_answering, Cause, BACKGROUND_RETRY,
+    MAY_HAVE_ARRIVED, QUEUED_PREFIX, UNCONFIRMED_PREFIX,
 };
 // What `raven status` says on no network at all (P3.C6): the network
 // screen says the same words.
@@ -745,9 +745,9 @@ pub(super) use super::super::ext::first_message_rule;
 // the app gets them.
 #[cfg(test)]
 pub(super) use super::super::ext::{
-    earlier_undelivered_text, not_sent_text, offline_stage_full_text, peer_reset_unreachable_text,
-    queue_full_text, queued_text, send_ctx, unconfirmed_text, verified_only_text, RetryNote,
-    SendCtx,
+    earlier_undelivered_text, may_have_arrived_text, not_sent_text, offline_stage_full_text,
+    peer_reset_unreachable_text, queue_full_text, queued_text, send_ctx, unconfirmed_text,
+    verified_only_text, RetryNote, SendCtx,
 };
 #[cfg(test)]
 pub(super) use super::super::pair_init_lab::{

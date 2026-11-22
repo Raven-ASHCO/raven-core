@@ -129,6 +129,29 @@ independent review.
 - A message whose first try failed is no longer said to have never left this computer when Raven's
   stop cut a later try while it went to the contact (the iPhone app pausing the engine, for one):
   the contact may have it.
+- A message whose connection to the contact broke while it was being sent (a write that ran out of
+  time, a reply that could not be read, or a send that went past its time limit) is no longer taken
+  for one that never left this computer: the contact may have it. `raven send` says it may already
+  be on the contact's computer, not that they did not answer, and the apps no longer say a stopped
+  one cannot arrive, or that sending it again is safe, also when it was raven-node's later try that
+  broke, or while it waits for a new secure connection. It goes again, in the background while
+  raven-node runs (else with the next send), and a copy that did arrive is not shown twice;
+  `raven outbox list` and `raven outbox status` say that one which was not confirmed in time may
+  have arrived. Earlier messages that went out on the same send, also on an earlier part of a long
+  one, are no longer called unsent, and neither is a message the contact had read before when a
+  later send hands it to the queue. Over Tor, a second try that fails before it sends anything no
+  longer hides that the first one may have arrived, nor does a new connection that fails after the
+  kept one took the message, nor a failed try after the contact's Raven turned one away while busy.
+  A message held back behind a connection that was lost after its part of a long send went out, or
+  behind a Tor try whose second try did not get through either, is no longer told as the contact's
+  Raven refusing it: `raven send` says the connection was lost partway through the send, the apps
+  that the contact could not be reached, and it waits to go again. When raven-node stops answering
+  during a send that may have arrived, `raven send` and the terminal app say so, and `raven send`
+  that the send goes on once raven-node answers again. A message that waited for a new secure
+  connection and ran out of time, also when it was given up just before a new connection was made,
+  or while raven-node is not running, is counted as one that will not be sent only when
+  `raven outbox cancel` would have said it never left (it was never sealed for the contact, or its
+  record says so); else it may have arrived.
 - The iPhone's background refresh asks every mail friend, also one that had nothing just before the
   app went to the background.
 - A message to a friend whose Tor connection died without notice gets a new connection after 6

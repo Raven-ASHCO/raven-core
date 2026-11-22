@@ -1820,6 +1820,14 @@ pub(super) fn classify_cause(raw: &str) -> Cause {
         NOISE_PIN_NEEDLE,
     ]) {
         Cause::WrongIdentity
+    } else if raw.contains(super::pair_init_lab::LINK_LOST_CODE) {
+        // A link of `raven send`'s that closed after its frames went out and
+        // was no refusal: an earlier link of the message's dial, or the link
+        // of an earlier message before it, which this one never went out on
+        // (its own dial's second Tor try says it may have arrived first).
+        // raven-node's words in it say the peer closed: never the contact
+        // refusing, and nothing of this message reached the contact.
+        Cause::NotReachable
     } else if has(&[
         "_dial_peer_closed",
         "link_not_accepted",
@@ -2090,6 +2098,15 @@ fn history_file(ctx: &SendCtx) -> String {
 
 /// What happened, without a closing period: the caller adds the sentence end.
 fn cause_sentence(cause: Cause, ctx: &SendCtx, raw: &str, first_contact: bool) -> String {
+    // A link of this send closed after earlier frames went out, and no
+    // second try got through (`classify_cause`): not "did not answer". First:
+    // over Tor its text carries the check's mark below too.
+    if cause == Cause::NotReachable && raw.contains(super::pair_init_lab::LINK_LOST_CODE) {
+        return format!(
+            "the connection to {} was lost partway through this send",
+            ctx.who()
+        );
+    }
     // E2 r40: Tor answered the send's check, the message's own Tor dial
     // connection then did not get through: say exactly that.
     if raw.contains(super::pair_init_lab::ONION_CHECKED_THEN_LOST) {
@@ -3722,11 +3739,15 @@ fn next_step_queued(cause: Cause, ctx: &SendCtx, raw: &str, retry: &RetryNote) -
     // E2 r9 #5, #6: every way failed with Tor among them, or a mail friend
     // will carry it, or (r40) Tor answered and only the message did not get
     // through: no address to fix and no network to share, so no LAN advice.
-    if retry.background
-        && (every_way_failed(ctx, raw).is_some()
-            || carried(retry)
-            || tor_only_no_answer(raw)
-            || raw.contains(super::pair_init_lab::ONION_CHECKED_THEN_LOST))
+    // Nor for a link lost partway through the send, which was up, also
+    // without a background outbox.
+    let lost_partway = raw.contains(super::pair_init_lab::LINK_LOST_CODE);
+    if lost_partway
+        || (retry.background
+            && (every_way_failed(ctx, raw).is_some()
+                || carried(retry)
+                || tor_only_no_answer(raw)
+                || raw.contains(super::pair_init_lab::ONION_CHECKED_THEN_LOST)))
     {
         return do_not_retype;
     }
@@ -3799,7 +3820,7 @@ pub(crate) fn queued_text(ctx: &SendCtx, raw: &str, preview: &str, retry: &Retry
             )
         },
         next_step_queued(cause, ctx, raw, retry),
-        custody_sentence(&who, retry, &until),
+        custody_sentence(&who, retry, &until, false),
         technical_note(raw),
     ])
 }
@@ -3918,7 +3939,7 @@ pub(crate) fn carry_first_words(name: &str, met: &str, delivered: u32, outcomes:
 /// and how to hand it over now; with carry choice's reason when raven-node
 /// learned who goes first (P6.16). Empty without a friend, or when nothing
 /// retries it in the background.
-fn custody_sentence(who: &str, retry: &RetryNote, until: &str) -> String {
+fn custody_sentence(who: &str, retry: &RetryNote, until: &str, reached: bool) -> String {
     if retry.custodians.is_empty() || !retry.background {
         return String::new();
     }
@@ -3945,12 +3966,18 @@ fn custody_sentence(who: &str, retry: &RetryNote, until: &str) -> String {
     } else {
         ("mail friends you share", "pass")
     };
+    // `reached`: the send got as far as their Raven (its message may have
+    // arrived), so not "can't be reached now".
+    let opening = if reached {
+        format!("If {who} can't be reached, raven-node also leaves a sealed copy with")
+    } else {
+        format!("{who} can't be reached now: raven-node keeps trying and leaves a sealed copy with")
+    };
     format!(
-        "{who} can't be reached now: raven-node keeps trying and leaves a sealed copy with \
-         {friend} ({shared}) {}, who {passes} it on when {who} is back.{first} {holds} it \
-         until {copy_until}, when that copy expires. {friend} can't read it, but {knows} that \
-         you wrote to {who}, and when. Keep this computer online until `raven outbox list` \
-         says it is held by a friend, or run `raven outbox hand-off`.",
+        "{opening} {friend} ({shared}) {}, who {passes} it on when {who} is back.{first} \
+         {holds} it until {copy_until}, when that copy expires. {friend} can't read it, but \
+         {knows} that you wrote to {who}, and when. Keep this computer online until `raven \
+         outbox list` says it is held by a friend, or run `raven outbox hand-off`.",
         custody_after_words()
     )
 }
@@ -4023,6 +4050,77 @@ pub(crate) fn unconfirmed_text(
                 retry.until()
             )
         },
+        technical_note(raw),
+    ])
+}
+
+/// The start of a queued outcome that says its message may already be on
+/// the friend's computer ([`may_have_arrived_text`]): it starts with
+/// [`QUEUED_PREFIX`], and comes before the message's quoted text and the
+/// friend's name. The apps look for it at the start (engine_bridge's
+/// `MAY_HAVE_ARRIVED`, the terminal app's errors.rs), so neither the
+/// message's own text nor raven-node's word in the raw failure (which a
+/// send's check may say of its own dial too) can pass for it.
+pub(crate) const MAY_HAVE_ARRIVED: &str = "not delivered yet, and it may already be on";
+
+/// Whether raven-node stopped, or did not answer in time, while it held the
+/// request behind `raw` (ash's IPC client's words for it, which it marks on a
+/// dial with frames: `after_the_request`). An answer it gave that could not
+/// be read (`IPC_FRAME`, an unexpected one) is a [`Cause::ServiceDown`] too,
+/// but not this: it did answer.
+pub(super) fn node_stopped_answering(raw: &str) -> bool {
+    let l = raw.to_ascii_lowercase();
+    l.contains("service stopped during the request")
+        || l.contains("raven-node did not answer in time")
+}
+
+/// The message is queued here, and its own dial broke once its frames began
+/// to go out, or may have, before the friend's answer came (raven-node's
+/// word for it: [`raven_core::outbox::frames_may_have_gone`]): it may
+/// already be on the friend's computer. Never "did not answer": the dial
+/// got through to them.
+/// It goes again until the friend confirms it, and a copy that did arrive is
+/// answered as a duplicate, never shown twice.
+pub(crate) fn may_have_arrived_text(
+    ctx: &SendCtx,
+    raw: &str,
+    preview: &str,
+    retry: &RetryNote,
+) -> String {
+    let (who, whose) = (ctx.who(), ctx.whose());
+    join_sentences(&[
+        format!(
+            "{MAY_HAVE_ARRIVED} {whose} computer: your message{} may have begun to go out, and \
+             the send stopped before {whose} Raven confirmed it.",
+            spaced(preview)
+        ),
+        // raven-node stopped, or did not answer in time, while it held the
+        // dial (ipc_client's `after_the_request`): nothing goes until it
+        // answers again.
+        if node_stopped_answering(raw) {
+            "RAVEN's background service (raven-node) on this computer stopped answering during \
+             the send, and it goes on once raven-node answers again (`ash doctor` shows why it \
+             stopped)."
+                .to_string()
+        } else {
+            String::new()
+        },
+        if retry.background {
+            format!(
+                "Do not retype it: {BACKGROUND_RETRY} in the background until {who} confirms \
+                 it or until {} (`raven outbox list` shows it), and a copy that did arrive is \
+                 not shown twice.",
+                retry.until()
+            )
+        } else {
+            format!(
+                "Do not retype it: it stays queued, and your next send to {who} sends it \
+                 again until {}; a copy that did arrive is not shown twice.",
+                retry.until()
+            )
+        },
+        "After that it is not sent again, though it may have arrived.".to_string(),
+        custody_sentence(&who, retry, &retry.until(), true),
         technical_note(raw),
     ])
 }
@@ -5672,8 +5770,11 @@ fn outbox_items(
             });
         }
     }
-    // Parked messages (the long message horizon, lab only), as raven-node
-    // lists them: `waiting` until their own deadline.
+    // Parked messages (the long message horizon), as raven-node lists them:
+    // `waiting` until their own deadline, and whether they may have left
+    // this computer (`parked_items`' rule), so that one past its deadline
+    // is never counted with those that will not be sent when it may have
+    // arrived.
     if raven_core::horizon::horizon_live_enabled() {
         let peers = match want {
             Some(p) => vec![p],
@@ -5695,6 +5796,10 @@ fn outbox_items(
                     kind: "message".into(),
                     state: "waiting".into(),
                     expires_at_ms: row.deadline_ms,
+                    may_have_left: raven_core::horizon::parked_may_have_left(
+                        &row,
+                        records.get(&row.message_id),
+                    ),
                     ..Default::default()
                 });
             }
@@ -5929,7 +6034,8 @@ pub(crate) fn waiting_messages_line(data_dir: &Path, now_ms: u64) -> Option<Stri
 /// A row still listed as waiting whose deadline passed at `now` (raven-node
 /// is down, or has not settled it yet) waits no longer: it is counted apart
 /// and never named as the next to run out (review C-time-deadlines-4). One a
-/// carrier already wrote (`sent`: only the confirmation is missing) may have
+/// carrier already wrote (`sent`: only the confirmation is missing), or may
+/// have (`may_have_left`: its dial broke once it began to go out), may have
 /// arrived, so it is never said to be "not sent" (review FU-4).
 fn waiting_words(
     items: &[raven_core::ipc::OutboxItem],
@@ -5944,7 +6050,10 @@ fn waiting_words(
         })
         .partition(|i| i.expires_at_ms > 0 && i.expires_at_ms <= now);
     let n = waiting.len();
-    let unconfirmed = ran_out.iter().filter(|i| i.state == "sent").count();
+    let unconfirmed = ran_out
+        .iter()
+        .filter(|i| i.state == "sent" || i.may_have_left)
+        .count();
     let unsent = ran_out.len() - unconfirmed;
     let line = match waiting
         .iter()
@@ -5973,14 +6082,14 @@ fn waiting_words(
 }
 
 /// [`waiting_words`]' rows past their deadline: `unsent` never written
-/// (they will not be sent), `unconfirmed` written but not confirmed in time
-/// (they may have arrived). `more`: " more" after the waiting count.
+/// (they will not be sent), `unconfirmed` written or perhaps written, and
+/// not confirmed in time (they may have arrived). `more`: " more" after the waiting count.
 fn ran_out_words(unsent: usize, unconfirmed: usize, more: &str) -> String {
     let unsent =
         (unsent > 0).then(|| format!("{unsent}{more} ran out of time and will not be sent"));
     let unconfirmed = (unconfirmed > 0).then(|| {
         let were = if unconfirmed == 1 { "was" } else { "were" };
-        format!("{unconfirmed}{more} {were} sent but not confirmed in time and may have arrived")
+        format!("{unconfirmed}{more} {were} not confirmed in time and may have arrived")
     });
     [unsent, unconfirmed]
         .into_iter()
@@ -6037,6 +6146,35 @@ pub(crate) fn time_ran_out_text(who: &str) -> String {
         "time ran out before {who} could be reached: it never left this computer (send it again \
          when you are together)"
     )
+}
+
+/// Why an expired message that may have arrived was not confirmed: a
+/// carrier wrote it, or may have (its dial broke once it began to go out,
+/// `OutboxItem::may_have_left`), and no friend held a copy. Never "never
+/// left this computer".
+pub(crate) fn ran_out_may_have_arrived_text(who: &str) -> String {
+    format!("time ran out before {who} confirmed it, and it may have arrived")
+}
+
+/// Why an expired message was not delivered, for `raven outbox list` and
+/// `raven outbox status`: it never left this computer
+/// ([`time_ran_out_text`]), friends held it ([`custody_expired_text`]), or
+/// it may have arrived ([`ran_out_may_have_arrived_text`]). `None` for any
+/// other row, and for an expired one raven-node says none of that of (an
+/// older raven-node's).
+fn expired_why(who: &str, item: &raven_core::ipc::OutboxItem, now: u64) -> Option<String> {
+    if item.state != "expired" {
+        return None;
+    }
+    Some(if item.never_sent {
+        time_ran_out_text(who)
+    } else if item.in_custody > 0 {
+        custody_expired_text(who, item, now)
+    } else if item.may_have_left {
+        ran_out_may_have_arrived_text(who)
+    } else {
+        return None;
+    })
 }
 
 /// "held by 2 friends until today 14:05 (in about 3 h), not delivered yet":
@@ -6229,10 +6367,8 @@ fn outbox_row_line_with(
             )
         ));
     }
-    if item.state == "expired" && item.never_sent {
-        line.push_str(&format!("  {}", time_ran_out_text(&who)));
-    } else if item.state == "expired" && item.in_custody > 0 {
-        line.push_str(&format!("  {}", custody_expired_text(&who, item, now)));
+    if let Some(why) = expired_why(&who, item, now) {
+        line.push_str(&format!("  {why}"));
     } else if let Some((word, when)) = deadline_part(item, now) {
         // "held by N friends until …" names that time already.
         if !(held && word == "expires") {
@@ -6728,13 +6864,8 @@ pub fn cmd_outbox(data_dir: &Path, cmd: OutboxCmd) -> Result<(), String> {
                 }
                 let ctx = send_ctx(data_dir, "", "", &i.peer_pub_hex);
                 after_last_error(&mut rows, outbox_why_rows(&ctx, &i.why));
-                if i.state == "expired" && i.never_sent {
-                    rows.push(format!("  why         {}", time_ran_out_text(&who)));
-                } else if i.state == "expired" && i.in_custody > 0 {
-                    rows.push(format!(
-                        "  why         {}",
-                        custody_expired_text(&who, i, now)
-                    ));
+                if let Some(why) = expired_why(&who, i, now) {
+                    rows.push(format!("  why         {why}"));
                 }
                 for row in rows {
                     println!("{row}");
@@ -10288,6 +10419,22 @@ mod send_outcome_tests {
                 Cause::PeerRefused,
                 vec!["accepted the connection but refused it without saying why", "ash whoami"],
             ),
+            // The same close, told as a lost link by `raven send`: a Tor try
+            // that a second try could not get through after (with the mark of
+            // the send's Tor check, as every Tor dial of a send has it), and
+            // an earlier link of a send (pair_init_lab's LINK_LOST_CODE).
+            // Nothing of the message went out on it, and the contact refused
+            // nothing.
+            (
+                "ONION_CHECKED_THEN_LOST: ipc ONION_DIAL: ONION_DIAL_LINK_LOST: the peer closed the connection without replying; the frames were sent, delivery is unconfirmed and a retry is safe",
+                Cause::NotReachable,
+                vec!["the connection to Bob was lost partway through this send"],
+            ),
+            (
+                "ipc LAN_DIAL: LAN_DIAL_LINK_LOST: the peer closed the connection without replying; the frames were sent, delivery is unconfirmed and a retry is safe (an earlier link of this send; the frames after it did not go out)",
+                Cause::NotReachable,
+                vec!["the connection to Bob was lost partway through this send"],
+            ),
             (
                 "WAITING_FOR_PAIR_RESPONSE: no PairResponse on LanDial (1 frames: rlb1)",
                 Cause::PeerRefused,
@@ -10360,6 +10507,66 @@ mod send_outcome_tests {
             ),
             ("message is empty", Cause::EmptyMessage, vec!["empty", "Type some text"]),
         ]
+    }
+
+    /// A message `raven send` did not put on the wire because a link closed
+    /// after earlier frames went out, with no second try through (told as a
+    /// lost link): queued with the words of a lost connection, never the
+    /// contact's refusal nor advice to send it again.
+    #[test]
+    fn a_message_after_a_lost_link_is_queued_without_a_refusal() {
+        let ctx = SendCtx::named("Bob");
+        let close = "the peer closed the connection without replying; the frames were sent, \
+                     delivery is unconfirmed and a retry is safe";
+        // As `raven send` tells them: over the LAN an earlier link of its
+        // dial, over Tor a try its second try did not get through after.
+        let lan = format!(
+            "ipc LAN_DIAL: LAN_DIAL_LINK_LOST: {close} (an earlier link of this send; the frames \
+             after it did not go out)"
+        );
+        let tor = format!(
+            "{}: ipc ONION_DIAL: ONION_DIAL_LINK_LOST: {close}",
+            super::super::pair_init_lab::ONION_CHECKED_THEN_LOST
+        );
+        for lost in [&lan, &tor] {
+            assert!(lost.contains(super::super::pair_init_lab::LINK_LOST_CODE));
+            assert_eq!(classify_cause(lost), Cause::NotReachable, "{lost}");
+            for retry in [
+                background(),
+                RetryNote {
+                    background: false,
+                    ..background()
+                },
+            ] {
+                let text = queued_text(&ctx, lost, "\"hi\"", &retry);
+                assert!(
+                    text.contains(
+                        "queued locally because the connection to Bob was lost partway through \
+                         this send."
+                    ),
+                    "{text}"
+                );
+                // The link was up: no address to fix, no network to share.
+                let next = if retry.background {
+                    "says so. Do not retype this message. (technical: "
+                } else {
+                    "expires. Do not retype this message: it goes out with your next send to \
+                     Bob. (technical: "
+                };
+                assert!(text.contains(next), "{text}");
+                assert!(!text.contains("refused"), "{text}");
+                assert!(!text.contains("send it again"), "{text}");
+            }
+        }
+        // raven-node's close itself, as it says it, stays the contact's
+        // refusal.
+        let refused = format!("ipc ONION_DIAL: ONION_DIAL_PEER_CLOSED: {close}");
+        assert_eq!(classify_cause(&refused), Cause::PeerRefused);
+        assert!(
+            queued_text(&ctx, &refused, "\"hi\"", &background())
+                .contains("refused it without saying why"),
+            "{refused}"
+        );
     }
 
     /// (a text the send path can see, how it must be read, words its sentence
@@ -12511,6 +12718,48 @@ mod send_outcome_tests {
         );
     }
 
+    /// Without raven-node, a parked message read from the store says
+    /// whether it may have left this computer, as raven-node lists it
+    /// ([`raven_core::horizon::parked_may_have_left`]): one parked from its
+    /// session that no record calls unsent may have. Past its deadline it
+    /// is counted with those that may have arrived, never with those that
+    /// will not be sent.
+    #[test]
+    fn a_parked_message_read_from_the_store_says_whether_it_may_have_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = [0x43u8; 32];
+        let now = now_ms();
+        let deadline = raven_core::horizon::message_deadline(now);
+        let (never_sealed, sealed) = ([0x5bu8; 16], [0x5cu8; 16]);
+        let mut store = raven_core::IndexedSessionStore::open(dir.path()).unwrap();
+        assert!(store
+            .park_outbound(&peer, &never_sealed, None, now, deadline, now)
+            .unwrap());
+        assert!(store
+            .park_outbound(&peer, &sealed, Some(&[0x77; 32]), now, deadline, now)
+            .unwrap());
+        drop(store);
+        raven_core::horizon::set_lab_horizon_for_this_thread(Some(true));
+        let (running, items) = outbox_items(dir.path(), None, now).unwrap();
+        raven_core::horizon::set_lab_horizon_for_this_thread(None);
+        assert!(!running);
+        let left = |mid: &[u8; 16]| {
+            items
+                .iter()
+                .find(|i| i.message_id_hex == hex::encode(mid))
+                .map(|i| (i.state.as_str(), i.may_have_left))
+        };
+        assert_eq!(left(&never_sealed), Some(("waiting", false)));
+        assert_eq!(left(&sealed), Some(("waiting", true)));
+        assert_eq!(
+            waiting_words(&items, deadline + 1, |_| "<deadline>".into()).as_deref(),
+            Some(
+                "Waiting messages: none (1 ran out of time and will not be sent; 1 was not \
+                 confirmed in time and may have arrived)."
+            )
+        );
+    }
+
     /// Cutoff pack CP.7: the clock words, one line each.
     #[test]
     fn clock_words_one_line_each() {
@@ -12866,8 +13115,14 @@ mod send_outcome_tests {
         let sent = waiting_words(&[item("sent", now - HOUR)], now, until).unwrap();
         assert_eq!(
             sent,
-            "Waiting messages: none (1 was sent but not confirmed in time and may have arrived)."
+            "Waiting messages: none (1 was not confirmed in time and may have arrived)."
         );
+        // So may a queued one whose dial broke once it began to go out.
+        let left = OutboxItem {
+            may_have_left: true,
+            ..item("queued", now - HOUR)
+        };
+        assert_eq!(waiting_words(&[left], now, until), Some(sent));
         let mixed = [
             item("queued", now - HOUR),
             item("held", now - HOUR),
@@ -12879,8 +13134,7 @@ mod send_outcome_tests {
             waiting_words(&mixed, now, until),
             Some(format!(
                 "Waiting messages: 1 (the oldest can wait until <{}>). 2 more ran out of time \
-                 and will not be sent; 2 more were sent but not confirmed in time and may have \
-                 arrived.",
+                 and will not be sent; 2 more were not confirmed in time and may have arrived.",
                 now + 2 * HOUR
             ))
         );
@@ -13111,6 +13365,65 @@ mod send_outcome_tests {
             !line.contains("UTC"),
             "no zone without a clock time: {line}"
         );
+    }
+
+    /// An expired message says why in the list and in its status alike: it
+    /// never left this computer, friends held it, or it may have arrived (a
+    /// carrier wrote it, or may have), never "never left" then; nothing
+    /// from an older raven-node that says none of that, nor for a row that
+    /// did not expire.
+    #[test]
+    fn an_expired_message_that_may_have_arrived_says_so() {
+        use raven_core::ipc::OutboxItem;
+        let now = 1_792_492_500_000;
+        let expired = |f: fn(&mut OutboxItem)| {
+            let mut item = OutboxItem {
+                message_id_hex: "ab".repeat(16),
+                peer_pub_hex: "cd".repeat(32),
+                kind: "message".into(),
+                state: "expired".into(),
+                expires_at_ms: now - 60_000,
+                ..OutboxItem::default()
+            };
+            f(&mut item);
+            item
+        };
+        let left = expired(|i| i.may_have_left = true);
+        assert_eq!(
+            expired_why("Bob", &left, now),
+            Some(ran_out_may_have_arrived_text("Bob"))
+        );
+        assert_eq!(
+            ran_out_may_have_arrived_text("Bob"),
+            "time ran out before Bob confirmed it, and it may have arrived"
+        );
+        let never = expired(|i| i.never_sent = true);
+        assert_eq!(
+            expired_why("Bob", &never, now),
+            Some(time_ran_out_text("Bob"))
+        );
+        let held = expired(|i| {
+            i.may_have_left = true;
+            i.in_custody = 1;
+        });
+        assert_eq!(
+            expired_why("Bob", &held, now),
+            Some(custody_expired_text("Bob", &held, now))
+        );
+        assert_eq!(expired_why("Bob", &expired(|_| {}), now), None);
+        let queued = expired(|i| {
+            i.state = "queued".into();
+            i.may_have_left = true;
+        });
+        assert_eq!(expired_why("Bob", &queued, now), None);
+        // The list's row says it, with no "ran out" time made up for it.
+        let dir = tempfile::tempdir().unwrap();
+        let line = plain(&outbox_row_line(dir.path(), &left, now));
+        assert!(line.contains(", and it may have arrived"), "{line}");
+        assert!(!line.contains("never left"), "{line}");
+        let line = plain(&outbox_row_line(dir.path(), &expired(|_| {}), now));
+        assert!(line.contains("ran out"), "{line}");
+        assert!(!line.contains("may have arrived"), "{line}");
     }
 
     /// An expired message that never left this computer says so.
@@ -14466,6 +14779,95 @@ mod send_outcome_tests {
         assert!(
             today.contains("when Bob is back. The Ravens of Carol and Dave hold it"),
             "{today}"
+        );
+    }
+
+    /// A queued message whose own dial broke once its frames began to go
+    /// out: its words start with the mark the apps read (before the
+    /// message's text and the friend's name, so neither can pass for it),
+    /// never say the friend did not answer, say not to retype it, and name
+    /// a mail friend's copy as the queued words do.
+    #[test]
+    fn a_message_that_may_have_arrived_is_said_so_from_its_start() {
+        assert!(MAY_HAVE_ARRIVED.starts_with(QUEUED_PREFIX));
+        let raw = "ipc LAN_DIAL: lan write timeout; the frames may have been delivered";
+        let text = may_have_arrived_text(&bob(), raw, "\"hi\"", &background());
+        assert!(
+            text.starts_with(&format!(
+                "{MAY_HAVE_ARRIVED} Bob's computer: your message \"hi\" may have begun to go out, \
+                 and the send stopped before Bob's Raven confirmed it. Do not retype it: \
+                 {BACKGROUND_RETRY} in the background until Bob confirms it or until "
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("After that it is not sent again, though it may have arrived."),
+            "{text}"
+        );
+        assert!(!text.contains("`raven outbox list` says"), "{text}");
+        assert!(!text.contains("did not answer"), "{text}");
+        assert!(!text.contains("can't be reached now"), "{text}");
+        assert!(!text.contains("stopped answering"), "{text}");
+        assert!(text.ends_with(&format!("(technical: {raw})")), "{text}");
+        // raven-node stopped, or did not answer in time, while it held the
+        // dial (ash's IPC client marks it): it says so, and that the message
+        // goes on once it is back. Not for an answer it gave that could not
+        // be read: it did answer.
+        for stopped in [
+            "ipc LAN_DIAL: the local raven-node service stopped during the request (the \
+             connection closed before it answered); the frames may have been delivered",
+            "ipc ONION_DIAL: raven-node did not answer in time: it is busy or stuck; try again in \
+             a moment, or run `ash doctor` (timed out); the frames may have been delivered",
+        ] {
+            assert!(node_stopped_answering(stopped), "{stopped}");
+            let text = may_have_arrived_text(&bob(), stopped, "\"hi\"", &background());
+            assert!(
+                text.contains(
+                    "Raven confirmed it. RAVEN's background service (raven-node) on this \
+                     computer stopped answering during the send, and it goes on once raven-node \
+                     answers again (`ash doctor` shows why it stopped). Do not retype it: "
+                ),
+                "{text}"
+            );
+        }
+        let garbled = "ipc LAN_DIAL: IPC_FRAME; the frames may have been delivered";
+        assert_eq!(classify_cause(garbled), Cause::ServiceDown);
+        assert!(!node_stopped_answering(garbled));
+        let text = may_have_arrived_text(&bob(), garbled, "\"hi\"", &background());
+        assert!(!text.contains("stopped answering"), "{text}");
+        let carried = may_have_arrived_text(
+            &bob(),
+            raw,
+            "\"hi\"",
+            &RetryNote {
+                custodians: vec!["Carol".into()],
+                ..background()
+            },
+        );
+        assert!(
+            carried.contains(
+                "If Bob can't be reached, raven-node also leaves a sealed copy with Carol"
+            ),
+            "{carried}"
+        );
+        assert!(!carried.contains("can't be reached now"), "{carried}");
+        let queued = queued_text(&bob(), raw, "\"hi\"", &background());
+        assert!(!queued.starts_with(MAY_HAVE_ARRIVED), "{queued}");
+        let queued_with = queued_text(
+            &bob(),
+            raw,
+            "\"hi\"",
+            &RetryNote {
+                custodians: vec!["Carol".into()],
+                ..background()
+            },
+        );
+        assert!(
+            queued_with.contains(
+                "Bob can't be reached now: raven-node keeps trying and leaves a sealed copy with \
+                 Carol"
+            ),
+            "{queued_with}"
         );
     }
 

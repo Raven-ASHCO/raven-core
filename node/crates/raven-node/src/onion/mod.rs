@@ -2192,7 +2192,10 @@ async fn dial_on(
 /// before any reply (or, with the hedge gate open, stays silent past the
 /// batch hedge's wait, M5) gives way to a fresh link with the same frames,
 /// its progress begun again (`again`: its reply waits and meta); with the
-/// hedge gate open that link's connect goes fresh first (M5, W4).
+/// hedge gate open that link's connect goes fresh first (M5, W4). When the
+/// kept link took the frames, or may have, the fresh link's failure and the
+/// dial's deadline say they may have gone
+/// ([`DialProgress::earlier_link_wrote`]).
 #[allow(clippy::too_many_arguments)]
 async fn warm_dial(
     pool: &'static warm::WarmPool,
@@ -2209,14 +2212,15 @@ async fn warm_dial(
         match warm::ride(lease, expected, frames, progress).await {
             Ok(()) => return Ok(()),
             Err(warm::Rode::Refused(e)) => return Err(e),
-            Err(warm::Rode::Dead) => {
+            Err(warm::Rode::Dead { wrote }) => {
                 pool.link_failed(hs_id);
                 *progress = onion_progress(again.0, again.1);
+                progress.earlier_link_wrote = wrote;
             }
         }
     }
     let flags = pool.connect_flags(&hs_id);
-    let mut open = internet_direct::open_link(
+    let opened = internet_direct::open_link(
         ONION_LINK,
         data_dir,
         || connect_via_helper(helper.clone(), token, hs_id, flags),
@@ -2225,9 +2229,11 @@ async fn warm_dial(
         None,
         progress,
     )
-    .await?;
+    .await;
+    let mut open = opened.map_err(|e| progress.told(e))?;
     let mut io = internet_direct::DialIo::stream(&mut open.stream);
-    internet_direct::run_batch_on(&mut io, &mut open.state, frames, progress).await?;
+    let ran = internet_direct::run_batch_on(&mut io, &mut open.state, frames, progress).await;
+    ran.map_err(|e| progress.told(e))?;
     let (spent, written) = (io.spent(), io.written());
     if !spent && (frames.is_empty() || progress.collector.all_answered()) {
         // Its round trip, from its frames written to their first reply (the

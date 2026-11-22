@@ -707,8 +707,11 @@ pub(crate) enum Rode {
     /// The link failed before any reply came, or (the batch hedge, hedge
     /// gate only) no reply came within the hedge's wait: the batch goes on
     /// a fresh link (the contact takes a copy of what it holds as the same
-    /// message, with the same ACK).
-    Dead,
+    /// message, with the same ACK). `wrote`: a frame of the batch's own
+    /// went out on this link, or may have, so the contact may hold it
+    /// whatever the fresh link says
+    /// ([`crate::netutil::DialProgress::earlier_link_wrote`]).
+    Dead { wrote: bool },
 }
 
 /// How a batch on a kept link ended ([`WarmPool::end`]).
@@ -760,8 +763,8 @@ struct Job {
     /// The terminal replies it waits for (one per frame that gets a reply,
     /// [`crate::netutil::expects_reply`]).
     expected: usize,
-    /// Its frames were written, or why not.
-    written: oneshot::Sender<Result<(), String>>,
+    /// Its frames were written, or why not ([`write_batch`]).
+    written: oneshot::Sender<Result<(), (String, bool)>>,
     /// Its replies in the order they came; the channel ends after its last
     /// terminal reply, and with the link.
     replies: mpsc::UnboundedSender<ReplyWait>,
@@ -796,7 +799,7 @@ async fn pipe(
                     break PEER_CLOSED.to_string();
                 };
                 let wrote = write_batch(&mut halves, &mut state, &job.frames).await;
-                let failed = wrote.as_ref().err().cloned();
+                let failed = wrote.as_ref().err().map(|(why, _)| why.clone());
                 let _ = job.written.send(wrote);
                 if let Some(why) = failed {
                     break why;
@@ -822,20 +825,33 @@ async fn pipe(
 
 /// A batch's frames on a kept link: our route hints and HAVE first when
 /// due, as `internet_direct`'s batch on a link's own stream writes them.
+/// A failed write says why, and whether a frame of the batch's own began
+/// to go out (from the first one on, as on a link's own stream: the
+/// contact may have read some).
 async fn write_batch(
     halves: &mut WarmHalves,
     state: &mut LinkState,
     frames: &[Vec<u8>],
-) -> Result<(), String> {
+) -> Result<(), (String, bool)> {
+    let before = |why: String| (why, false);
     if let Some(ours) = state.hints.outgoing().await {
-        halves.send(&mut state.cipher, &ours).await?;
+        halves
+            .send(&mut state.cipher, &ours)
+            .await
+            .map_err(before)?;
         state.hints.written();
     }
     if let Some(have) = state.hints.update().outgoing().await {
-        halves.send(&mut state.cipher, &have).await?;
+        halves
+            .send(&mut state.cipher, &have)
+            .await
+            .map_err(before)?;
     }
     for frame in frames {
-        halves.send(&mut state.cipher, frame).await?;
+        halves
+            .send(&mut state.cipher, frame)
+            .await
+            .map_err(|why| (why, true))?;
     }
     Ok(())
 }
@@ -944,8 +960,20 @@ pub(crate) async fn ride(
         written,
         replies: replies_to,
     };
-    if lease.jobs.send(job).is_err() || !matches!(wrote.await, Ok(Ok(()))) {
-        return Err(Rode::Dead);
+    if lease.jobs.send(job).is_err() {
+        // The link's task had ended: nothing of the batch went out.
+        return Err(Rode::Dead { wrote: false });
+    }
+    match wrote.await {
+        Ok(Ok(())) => {}
+        // Its write failed: before its own frames, or once they began.
+        Ok(Err((_, began))) => return Err(Rode::Dead { wrote: began }),
+        // The link's task ended before it said: the pool dropped the link
+        // (another batch on it failed), which ends the task at once, maybe
+        // in the middle of this batch's frames; or the batch still waited
+        // behind another one when the link ended, and none of it went out.
+        // This cannot tell the two apart: taken for one that may have gone.
+        Err(_) => return Err(Rode::Dead { wrote: true }),
     }
     progress.frames_sent = true;
     progress.collector.mark_frames_sent();
@@ -960,8 +988,9 @@ pub(crate) async fn ride(
     let got = next_reply(&mut replies, hedge.unwrap_or(first_wait)).await;
     if hedge.is_some() && matches!(got, ReplyWait::Idle) {
         // The batch hedge: a silent link (its circuit may have died with
-        // no word); the batch goes again on a fresh link.
-        return Err(Rode::Dead);
+        // no word); the batch goes again on a fresh link. Its frames were
+        // written: the contact may hold them.
+        return Err(Rode::Dead { wrote: true });
     }
     let mut clean = matches!(got, ReplyWait::Frame(_));
     let mut more = match progress.collector.first(got) {
@@ -1056,14 +1085,15 @@ async fn chunks_ride(
     answered
 }
 
-/// A batch on a kept link failed with `e`, as one on a link's own stream
-/// ends: before any reply it goes again on a fresh link ([`Rode::Dead`]),
-/// after one `e` is the dial's error.
+/// A batch on a kept link failed with `e` after its frames were written,
+/// as one on a link's own stream ends: before any reply it goes again on a
+/// fresh link ([`Rode::Dead`], the contact may hold it), after one `e` is
+/// the dial's error.
 fn failed(progress: &DialProgress, e: String) -> Rode {
     if progress.collector.answered_any() {
         Rode::Refused(e)
     } else {
-        Rode::Dead
+        Rode::Dead { wrote: true }
     }
 }
 

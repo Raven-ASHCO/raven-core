@@ -143,7 +143,11 @@ impl Outcome {
             SendResult::Failed(text) => match errors::explain_send(text, who) {
                 (OutcomeKind::Waiting { background }, plain) => Outcome::Waiting {
                     background,
-                    connect: connect_cause(bridge::classify_cause(&plain.technical)),
+                    // Not one whose own dial broke once its frames began
+                    // to go out: its raw failure reads like a dial that
+                    // reached nobody.
+                    connect: !errors::may_have_arrived(text)
+                        && connect_cause(bridge::classify_cause(&plain.technical)),
                     plain,
                 },
                 (OutcomeKind::Sent, plain) => Outcome::Sent(plain),
@@ -231,13 +235,16 @@ pub(super) fn evidence(outcome: Option<&Outcome>, written: bool) -> WriteEvidenc
     }
 }
 
-/// Whether an outbox item shows its message was written once: listed as
-/// `sent` (written, no ACK yet). Attempts and a carrier alone say nothing:
-/// raven-node counts a dial that failed as an attempt on its carrier
+/// Whether an outbox item shows its message was written once, or may have
+/// been: listed as `sent` (written, no ACK yet), or said to have perhaps
+/// left this computer whatever its state (`may_have_left`: a later attempt
+/// of raven-node's broke once its frames began to go out, or a friend
+/// holds a copy). Attempts and a carrier alone say nothing: raven-node
+/// counts a dial that failed as an attempt on its carrier
 /// (raven-node/src/outbox.rs, `apply_outcome` for `Unreachable`), and the
 /// message stays `queued`.
 pub(super) fn outbox_wrote(item: &OutboxItem) -> bool {
-    item.state == "sent"
+    item.state == "sent" || item.may_have_left
 }
 
 /// Binds sends to the history rows that are theirs, after a history load:
@@ -834,6 +841,105 @@ mod tests {
         }
     }
 
+    /// A queued message whose own dial broke once its frames began to go
+    /// out (the CLI's `may_have_arrived_text`): its raw failure, a write that
+    /// ran out of time, reads like a dial that reached nobody, and it was
+    /// taken for one that never left (a stop said it cannot arrive, a retry
+    /// that it is safe). It may have been written; the same raw failure in
+    /// the plain queued words is a connect-type wait, as before.
+    #[test]
+    fn a_message_whose_dial_broke_on_its_way_may_have_been_written() {
+        let dir = tempfile::tempdir().expect("a profile");
+        let ctx = ctx(dir.path());
+        let note = bridge::RetryNote {
+            expires_at_ms: 1_760_086_400_000,
+            copy_expires_at_ms: 0,
+            background: true,
+            custodians: Vec::new(),
+            carry_first: None,
+        };
+        const BROKE: &str = "ipc LAN_DIAL: lan write timeout; the frames may have been delivered";
+        let of = |text: String| Outcome::of(&SendResult::Failed(text), WHO);
+
+        let broke = of(bridge::may_have_arrived_text(&ctx, BROKE, "hi", &note));
+        match &broke {
+            Outcome::Waiting {
+                background: true,
+                connect: false,
+                plain,
+            } => assert!(plain.headline.contains("may already be on"), "{plain:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(evidence(Some(&broke), false), WriteEvidence::MaybeWritten);
+
+        let queued = of(bridge::queued_text(&ctx, BROKE, "hi", &note));
+        assert!(
+            matches!(queued, Outcome::Waiting { connect: true, .. }),
+            "{queued:?}"
+        );
+        assert_eq!(evidence(Some(&queued), false), WriteEvidence::NeverWritten);
+    }
+
+    /// A message `raven send` did not put on the wire because a link closed
+    /// after earlier frames went out, with no second try through: an earlier
+    /// link of its dial, or an earlier message's link before it, told as a
+    /// lost link. Its raw failure keeps raven-node's words for the close,
+    /// which were read as the friend's refusal: it may have arrived, and the
+    /// friend should add you. It never left, and the friend refused nothing.
+    #[test]
+    fn a_message_after_a_lost_link_never_left() {
+        let dir = tempfile::tempdir().expect("a profile");
+        let ctx = ctx(dir.path());
+        let note = bridge::RetryNote {
+            expires_at_ms: 1_760_086_400_000,
+            copy_expires_at_ms: 0,
+            background: true,
+            custodians: Vec::new(),
+            carry_first: None,
+        };
+        let of = |text: String| Outcome::of(&SendResult::Failed(text), WHO);
+        const CLOSED: &str = "LAN_DIAL_PEER_CLOSED: the peer closed the connection without \
+                              replying; the frames were sent, delivery is unconfirmed and a \
+                              retry is safe";
+        for lost in [
+            // Over Tor with the mark of the send's Tor check, as `raven
+            // send` tells it.
+            format!(
+                "ONION_CHECKED_THEN_LOST: ipc ONION_DIAL: {}",
+                CLOSED.replace("LAN_DIAL_PEER_CLOSED", "ONION_DIAL_LINK_LOST")
+            ),
+            format!(
+                "ipc LAN_DIAL: {} (an earlier link of this send; the frames after it did not go out)",
+                CLOSED.replace("_DIAL_PEER_CLOSED", "_DIAL_LINK_LOST")
+            ),
+        ] {
+            let queued = of(bridge::queued_text(&ctx, &lost, "hi", &note));
+            match &queued {
+                Outcome::Waiting {
+                    connect: true,
+                    plain,
+                    ..
+                } => {
+                    assert!(plain.headline.contains("couldn't be reached"), "{plain:?}");
+                    assert!(!plain.next.contains("invite"), "{plain:?}");
+                }
+                other => panic!("{lost}: {other:?}"),
+            }
+            assert_eq!(evidence(Some(&queued), false), WriteEvidence::NeverWritten);
+        }
+        // The close itself, from raven-node, is still the friend's refusal.
+        let refused = of(bridge::queued_text(
+            &ctx,
+            &format!("ipc LAN_DIAL: {CLOSED}"),
+            "hi",
+            &note,
+        ));
+        assert!(
+            matches!(refused, Outcome::Waiting { connect: false, .. }),
+            "{refused:?}"
+        );
+    }
+
     #[test]
     fn write_evidence_follows_the_outcome_and_what_was_seen_since() {
         use WriteEvidence::{MaybeWritten, NeverWritten, Unknown};
@@ -872,6 +978,17 @@ mod tests {
         assert!(!outbox_wrote(&tried));
         assert!(!outbox_wrote(&item("queued")));
         assert!(!outbox_wrote(&item("held")));
+        // A later attempt that may have written it, still queued or held.
+        for state in ["queued", "held", "expired"] {
+            let maybe = OutboxItem {
+                may_have_left: true,
+                ..tried.clone()
+            };
+            assert!(outbox_wrote(&OutboxItem {
+                state: state.into(),
+                ..maybe
+            }));
+        }
         // ext.rs's cancel, when the message was written once.
         assert!(
             "cancelled: raven-node stops trying to deliver your message \"hi\" to Bob. It was \

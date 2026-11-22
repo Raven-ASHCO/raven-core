@@ -1335,7 +1335,7 @@ async fn handle_lan_dial(data_dir: &Path, req: IpcRequest) -> IpcResponse {
         Err(_) => IpcResponse::Error {
             v,
             code: "LAN_DIAL_TIMEOUT".into(),
-            message: "lan dial exceeded 45s".into(),
+            message: send_dial_exceeded("lan", LAN_DIAL_TIMEOUT, &frames),
         },
     }
 }
@@ -1498,7 +1498,7 @@ async fn handle_internet_dial(data_dir: &Path, req: IpcRequest) -> IpcResponse {
         Err(_) => IpcResponse::Error {
             v,
             code: "INTERNET_DIAL_TIMEOUT".into(),
-            message: "internet dial exceeded 45s".into(),
+            message: send_dial_exceeded("internet", INTERNET_DIAL_TIMEOUT, &frames),
         },
     }
 }
@@ -1558,7 +1558,7 @@ async fn handle_p2p_dial(data_dir: &Path, req: IpcRequest) -> IpcResponse {
         Err(_) => IpcResponse::Error {
             v,
             code: "P2P_DIAL_TIMEOUT".into(),
-            message: "p2p dial exceeded 45s".into(),
+            message: send_dial_exceeded("p2p", INTERNET_DIAL_TIMEOUT, &frames),
         },
     }
 }
@@ -1631,7 +1631,7 @@ async fn handle_onion_dial(data_dir: &Path, req: IpcRequest) -> IpcResponse {
         Err(_) => IpcResponse::Error {
             v,
             code: "ONION_DIAL_TIMEOUT".into(),
-            message: format!("onion dial exceeded {}s", within.as_secs()),
+            message: send_dial_exceeded("onion", within, &frames),
         },
     }
 }
@@ -1726,8 +1726,24 @@ async fn handle_nearby_dial(data_dir: &Path, req: IpcRequest) -> IpcResponse {
         Err(_) => IpcResponse::Error {
             v,
             code: "NEARBY_DIAL_TIMEOUT".into(),
-            message: "nearby dial exceeded 45s".into(),
+            message: send_dial_exceeded("nearby", INTERNET_DIAL_TIMEOUT, &frames),
         },
+    }
+}
+
+/// What a `raven send` dial that its handler's outer bound (`within`) ended
+/// says. The carrier's own deadline, which says whether the frames went out
+/// (`DialProgress::on_deadline`), did not end it first, so with frames it
+/// says they may have gone ([`crate::netutil::with_frames_may_have_gone`]):
+/// `raven send` then never calls a message the contact may hold one that
+/// never left this computer. It errs on the safe side, as the worker's bound
+/// does (`outbox::dial_exceeded`). A send's check carries no frames.
+fn send_dial_exceeded(carrier: &str, within: Duration, frames: &[Vec<u8>]) -> String {
+    let exceeded = format!("{carrier} dial exceeded {}s", within.as_secs());
+    if frames.is_empty() {
+        exceeded
+    } else {
+        crate::netutil::with_frames_may_have_gone(exceeded)
     }
 }
 
@@ -2371,6 +2387,21 @@ mod tests {
         ] {
             assert!(!silent_failure(e), "{e}");
         }
+    }
+
+    /// A send's dial that its handler's outer bound ended, with frames, says
+    /// they may have gone (`raven send` reads that word, never calling such
+    /// a message one that never left this computer); a send's check, which
+    /// carries none, does not.
+    #[test]
+    fn a_send_dial_the_outer_bound_ended_says_its_frames_may_have_gone() {
+        let within = Duration::from_secs(45);
+        let with = send_dial_exceeded("lan", within, &[vec![0x5a; 64]]);
+        assert!(with.starts_with("lan dial exceeded 45s"), "{with}");
+        assert!(crate::netutil::frames_may_have_gone(&with), "{with}");
+        let without = send_dial_exceeded("onion", Duration::from_secs(80), &[]);
+        assert_eq!(without, "onion dial exceeded 80s");
+        assert!(!crate::netutil::frames_may_have_gone(&without));
     }
 
     /// T17 (Tor messaging audit 2026-11): "Tor is not ready on this computer"

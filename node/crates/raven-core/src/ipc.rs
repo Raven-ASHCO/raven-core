@@ -1491,6 +1491,16 @@ pub struct OutboxItem {
     /// attempts). Empty from an older raven-node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<AttemptCount>,
+    /// It may have left this computer, whatever its state: a carrier wrote
+    /// it, or may have (a dial that failed once its frames began to go
+    /// out), or a friend holds a copy, as raven-node's outbox knows it (the
+    /// opposite of [`never_sent`](Self::never_sent), which it keeps only
+    /// once time ran out). A message whose send said it never reached the
+    /// contact may be on their computer since: the apps never call it one
+    /// that never left. Absent (false) from an older raven-node: the apps
+    /// go by its state and its send, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_have_left: bool,
 }
 
 /// How many attempts of one outbox object ended one way
@@ -3335,6 +3345,7 @@ mod tests {
             custody_forwarded: false,
             tried: Vec::new(),
             outcomes: Vec::new(),
+            may_have_left: false,
         };
         let resp = IpcResponse::OutboxStatusResult {
             v: IPC_VERSION,
@@ -5099,6 +5110,46 @@ mod tests {
             .any(|bad| "never_sent".contains(bad)));
     }
 
+    /// A waiting message a dial wrote, or may have, says so whatever its
+    /// state; the field is absent when false and from an older raven-node,
+    /// which the apps read as before.
+    #[test]
+    fn may_have_left_round_trip_and_old_json() {
+        let item = OutboxItem {
+            message_id_hex: "ab".repeat(16),
+            peer_pub_hex: "cd".repeat(32),
+            kind: "message".into(),
+            state: "queued".into(),
+            attempts: 1,
+            last_error_code: "NOT_REACHABLE".into(),
+            may_have_left: true,
+            ..OutboxItem::default()
+        };
+        let resp = IpcResponse::OutboxStatusResult {
+            v: IPC_VERSION,
+            item: item.clone(),
+        };
+        let f = encode_response(&resp).unwrap();
+        let json = std::str::from_utf8(&f[4..]).unwrap();
+        assert!(json.contains(r#""may_have_left":true"#), "{json}");
+        assert_json_has_no_secret_tokens(json);
+        assert_eq!(decode_response(&f).unwrap(), resp);
+        let never = serde_json::to_string(&OutboxItem {
+            may_have_left: false,
+            ..item
+        })
+        .unwrap();
+        assert!(!never.contains("may_have_left"), "{never}");
+        let old: OutboxItem = serde_json::from_str(
+            r#"{"message_id_hex":"ab","peer_pub_hex":"cd","kind":"message","state":"queued","carrier":"","attempts":1,"next_attempt_ms":0,"last_error_code":"NOT_REACHABLE","expires_at_ms":0}"#,
+        )
+        .unwrap();
+        assert!(!old.may_have_left);
+        assert!(!FORBIDDEN_FIELD_TOKENS
+            .iter()
+            .any(|bad| "may_have_left".contains(bad)));
+    }
+
     /// Phase 2 (P2.21): the new fields carry counts, labels and a contact's
     /// public device key only: no secret token in the JSON, and no new field
     /// name holds a token the IPC refuses.
@@ -5997,6 +6048,7 @@ mod tests {
             custody_forwarded: false,
             tried: Vec::new(),
             outcomes: Vec::new(),
+            may_have_left: false,
         };
         let reqs = [
             IpcRequest::OutboxKick {
