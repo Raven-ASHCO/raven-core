@@ -180,8 +180,10 @@ impl RequestTime {
     /// and keeps the rest for the answer. It keeps at least
     /// [`BUSY_ANSWER_FLOOR`] (or all of a shorter timeout). A request that
     /// got a place with little time left would often give up while still in
-    /// the queue, and the node would still run it. A dial tries once here:
-    /// [`connect_with_retry`] tries it again within the dial's own budget.
+    /// the queue, and fail: raven-node runs only a few kinds of request
+    /// whose program hung up first (its `served_when_its_program_hung_up`).
+    /// A dial tries once here: [`connect_with_retry`] tries it again within
+    /// the dial's own budget.
     fn busy_until(&self) -> Instant {
         if !self.single_shot {
             return self.start;
