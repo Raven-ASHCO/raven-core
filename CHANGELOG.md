@@ -236,6 +236,15 @@ Fixes from our own testing after 0.1.0, the engine for the iPhone app, and a Lin
 - Every message says when it came and how (for example "via Tor" or "from a keeper").
 - The unread count reads as a badge, a send shows "Connecting" before "Sending", and pressing Enter
   right after typing fast sends the message.
+- A message to one friend no longer waits until a send to another friend has ended. Before, one
+  friend who was hard to reach held up the messages to everybody else (over Tor for up to 40
+  seconds), and they read "Waiting to send" all that time.
+- Messages written quickly one after another to the same friend over Tor go together, up to three
+  at once, as the apps send them. They arrive in the order they were written.
+- Two names that differ only by an invisible joining character count as one name, as in the apps:
+  a second friend cannot be saved under a name that looks exactly like a verified friend's.
+- The line at the bottom of the screen said "via via Tor" for a message delivered over Tor. It says
+  "via Tor".
 
 ### Tor
 
