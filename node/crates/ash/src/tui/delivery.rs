@@ -281,7 +281,7 @@ pub(super) fn bind(
 /// Where a message's own send job is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JobState {
-    /// Behind another job of the send worker.
+    /// Behind another job of its friend's send line.
     Queued,
     Running,
     /// Answered, or none of this session's.
@@ -350,9 +350,9 @@ pub(super) enum Waiting {
 /// 4. On hold: the outbox holds it;
 /// 5. while its own send runs, Connecting until its row is written, then
 ///    Sending (the row says queued then: the send is working on it); behind
-///    another send, Waiting to send. Field test E3: the two came the other
-///    way round ("Sending…" for half a second, then "Connecting…" while the
-///    message itself went);
+///    another send to the same friend, Waiting to send. Field test E3: the
+///    two came the other way round ("Sending…" for half a second, then
+///    "Connecting…" while the message itself went);
 /// 6. Waiting: the outbox or the history says queued, or the send did;
 /// 7. Not sent: the send said so and no row is its own.
 ///

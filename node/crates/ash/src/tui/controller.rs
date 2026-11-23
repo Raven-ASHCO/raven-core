@@ -418,7 +418,7 @@ pub(super) struct MemberLine {
     pub(super) relayed: bool,
 }
 
-/// A change to a group, run on the send worker: each makes copies (a
+/// A change to a group, run in the groups' send line: each makes copies (a
 /// roster, a leave) that raven-node sends. Keys are identity keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GroupChange {
@@ -3301,7 +3301,7 @@ mod tests {
             testkit::screen_text(&testkit::render(app, 100, 30))
         }
 
-        /// The send job `cmds` hand the send worker, run here as the worker
+        /// The send job `cmds` hand the send lines, run here as a line
         /// runs it.
         fn send_as_the_worker(controller: &Controller, cmds: &[Cmd]) -> JobResult {
             let job = cmds.iter().find_map(|cmd| match cmd {

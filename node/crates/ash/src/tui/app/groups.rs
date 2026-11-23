@@ -18,7 +18,8 @@
 //!   starts, when a group opens, when the chat history changed (a copy's
 //!   receipt) and once a minute; a plain read writes nothing, so the store
 //!   settles.
-//! - **Sends and changes** run on the send worker, as chat sends do
+//! - **Sends and changes** run in the groups' send line, one after
+//!   another, beside the friends' chat sends
 //!   ([`SendJob::GroupSend`], [`SendJob::GroupChange`]): each copy is parked
 //!   for raven-node, which is then asked to send them (started first when
 //!   none runs, as a chat send starts it). A message shows at once with
@@ -748,8 +749,8 @@ impl App {
     }
 
     /// Enter in the group composer: the draft goes to the open group as a
-    /// new message, shown at once, its job behind any before it on the send
-    /// worker. Nothing for an empty draft or one that can't go as it is
+    /// new message, shown at once, its job behind any before it in the
+    /// groups' send line. Nothing for an empty draft or one that can't go as it is
     /// (the hint says why).
     fn group_enter(&mut self) {
         let Some(open) = self.groups.open.filter(|id| self.group_active(id)) else {

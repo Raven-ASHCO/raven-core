@@ -1910,8 +1910,36 @@ impl StoreJob {
     }
 }
 
-/// Work for the send worker, first in first out. `peer` and `pub_hex` are
-/// the friend's key in lower case.
+/// One of the send lines ([`SendJob`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum SendLine {
+    /// A friend's: the key, lower case.
+    Friend(String),
+    /// The groups' sends and changes (lab).
+    Groups,
+}
+
+impl SendLine {
+    /// The line of the friend with key `pub_hex`.
+    pub(super) fn friend(pub_hex: &str) -> SendLine {
+        SendLine::Friend(pub_hex.trim().to_ascii_lowercase())
+    }
+}
+
+/// A job of the send lines, as the App keeps it until it is answered and
+/// as a panic's answer names it: its line, and a friend send's number
+/// (None for a retry, a cancel or a group's job).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SendTicket {
+    pub(super) line: SendLine,
+    pub(super) send: Option<u64>,
+}
+
+/// Work for the send lines (workers.rs's `SendLines`): a friend's jobs run
+/// one after another, in the order they were asked for, beside every other
+/// friend's, so a send to a friend who is hard to reach holds up nobody
+/// else's; the groups' jobs share one line. `peer` and `pub_hex` are the
+/// friend's key in lower case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SendJob {
     /// The send of message `local_id`.
@@ -1944,6 +1972,27 @@ impl SendJob {
             SendJob::Cancel { .. } => JobName::Cancel,
             SendJob::GroupSend { .. } => JobName::GroupSend,
             SendJob::GroupChange(_) => JobName::GroupChange,
+        }
+    }
+
+    /// The line the job waits in.
+    pub(super) fn line(&self) -> SendLine {
+        match self {
+            SendJob::Send { pub_hex, .. } => SendLine::friend(pub_hex),
+            SendJob::Retry { peer, .. } | SendJob::Cancel { peer, .. } => SendLine::friend(peer),
+            SendJob::GroupSend { .. } | SendJob::GroupChange(_) => SendLine::Groups,
+        }
+    }
+
+    /// What names the job: its line, and its number when it is a friend's
+    /// send (a group's send has a number of the groups' own).
+    pub(super) fn ticket(&self) -> SendTicket {
+        SendTicket {
+            line: self.line(),
+            send: match self {
+                SendJob::Send { local_id, .. } => Some(*local_id),
+                _ => None,
+            },
         }
     }
 }
@@ -2371,10 +2420,13 @@ pub(super) enum JobResult {
         change: GroupChange,
         done: GroupDone<raven_core::group::GroupId>,
     },
-    /// The job panicked.
+    /// The job panicked. `ticket`: which job of the send lines it was (they
+    /// answer beside each other, so the answer says whose it is); None for
+    /// every other job.
     Failed {
         job: JobName,
         plain: Plain,
+        ticket: Option<SendTicket>,
     },
 }
 
@@ -2429,6 +2481,19 @@ impl JobResult {
             JobResult::GroupSent { .. } => JobName::GroupSend,
             JobResult::GroupChanged { .. } => JobName::GroupChange,
             JobResult::Failed { job, .. } => *job,
+        }
+    }
+
+    /// The send line this answers a job of; None for a friend send's own
+    /// answer, which names its send, and for every other job.
+    fn send_line(&self) -> Option<SendLine> {
+        match self {
+            JobResult::Retried { peer, .. } | JobResult::Cancelled { peer, .. } => {
+                Some(SendLine::friend(peer))
+            }
+            JobResult::GroupSent { .. } | JobResult::GroupChanged { .. } => Some(SendLine::Groups),
+            JobResult::Failed { ticket, .. } => ticket.as_ref().map(|job| job.line.clone()),
+            _ => None,
         }
     }
 }
@@ -3333,9 +3398,9 @@ pub(super) struct App {
     pending: Vec<PendingSend>,
     /// The next send's number.
     next_send: u64,
-    /// The send worker's jobs not answered yet, in its order: a send's
-    /// number, or None for a retry or a cancel. The first one runs.
-    send_queue: VecDeque<Option<u64>>,
+    /// The send lines' jobs not answered yet, in the order they were asked
+    /// for. The first one of each line runs.
+    send_queue: Vec<SendTicket>,
     /// raven-node's outbox items by message id (lower case), as last listed.
     outbox: HashMap<String, OutboxItem>,
     /// How messages came and went, by message id (lower case), as
@@ -3503,7 +3568,7 @@ impl App {
             expanded: HashSet::new(),
             pending: Vec::new(),
             next_send: 1,
-            send_queue: VecDeque::new(),
+            send_queue: Vec::new(),
             outbox: HashMap::new(),
             paths: node::Paths::default(),
             written: HashSet::new(),
@@ -4058,21 +4123,34 @@ impl App {
         })
     }
 
-    /// Where the send job of `pending` is: the send worker's first job runs.
+    /// Where the send job of `pending` is: the first job of each send line
+    /// runs, so it waits only for the jobs asked for before it in its own
+    /// friend's line.
     fn job_state(&self, pending: Option<&PendingSend>) -> JobState {
         match pending {
-            Some(send) if send.outcome.is_none() => {
-                let mine = Some(send.local_id);
-                if self.send_queue.front() == Some(&mine) {
-                    JobState::Running
-                } else if self.send_queue.contains(&mine) {
-                    JobState::Queued
-                } else {
-                    JobState::Done
-                }
-            }
+            Some(send) if send.outcome.is_none() => match self.asked_send(send.local_id) {
+                Some(at) if self.first_of_its_line(at) => JobState::Running,
+                Some(_) => JobState::Queued,
+                None => JobState::Done,
+            },
             _ => JobState::Done,
         }
+    }
+
+    /// Whether the job at `at` of those asked for is the first one of its
+    /// send line: that one runs.
+    fn first_of_its_line(&self, at: usize) -> bool {
+        let line = &self.send_queue[at].line;
+        !self.send_queue[..at]
+            .iter()
+            .any(|asked| asked.line == *line)
+    }
+
+    /// Where friend send `local_id` is among the jobs asked for and not
+    /// answered yet.
+    fn asked_send(&self, local_id: u64) -> Option<usize> {
+        let mine = Some(local_id);
+        self.send_queue.iter().position(|asked| asked.send == mine)
     }
 
     /// The message `key` in the conversation with `peer`.
@@ -4402,12 +4480,17 @@ impl App {
         })
     }
 
-    /// The friend (a key, lower case) whose send the send worker runs now.
+    /// The friend (a key, lower case) whose send runs now: of the sends
+    /// that run beside each other, the one asked for first.
     pub(super) fn sending_to(&self) -> Option<&str> {
-        let running = (*self.send_queue.front()?)?;
-        self.pending
-            .iter()
-            .find(|send| send.local_id == running && send.outcome.is_none())
+        (0..self.send_queue.len())
+            .filter(|at| self.first_of_its_line(*at))
+            .filter_map(|at| self.send_queue[at].send)
+            .find_map(|running| {
+                self.pending
+                    .iter()
+                    .find(|send| send.local_id == running && send.outcome.is_none())
+            })
             .map(|send| send.peer.as_str())
     }
 
@@ -4818,12 +4901,7 @@ impl App {
         if result.name().tracked() {
             self.jobs_in_flight.finish(kind);
         }
-        // The send worker answers in its order: this is its first job's.
-        let send = if kind == JobKind::Send {
-            self.send_queue.pop_front().flatten()
-        } else {
-            None
-        };
+        let send = self.send_answered(&result);
         self.ticks_stale = true;
         let before = self.node.clone();
         match result {
@@ -4940,7 +5018,7 @@ impl App {
             JobResult::GroupMarked { result, .. } => self.group_marked(result),
             JobResult::GroupSent { local_id, done } => self.group_sent(local_id, done),
             JobResult::GroupChanged { change, done } => self.group_changed(change, done),
-            JobResult::Failed { job, plain } => self.job_failed(job, plain, send),
+            JobResult::Failed { job, plain, .. } => self.job_failed(job, plain, send),
         }
         self.node_changed(&before);
     }
@@ -5359,7 +5437,7 @@ impl App {
     }
 
     /// A job panicked: what waited for it stops waiting, and a toast says so.
-    /// `send`: the send it was, for the send worker's.
+    /// `send`: the friend send it was, when it was one.
     fn job_failed(&mut self, job: JobName, plain: Plain, send: Option<u64>) {
         self.push_toast(&plain.headline);
         if let Some(pending) =
@@ -5482,8 +5560,8 @@ impl App {
     // ── Sending ─────────────────────────────────────────────────────────────
 
     /// Sends `body` to the friend `peer` as a new message: it shows at once,
-    /// at the bottom of their conversation, and its job goes to the send
-    /// worker behind any before it. The ids of the friend's rows of yours
+    /// at the bottom of their conversation, and its job goes to the friend's
+    /// send line, behind any of theirs before it. The ids of the friend's rows of yours
     /// now are its snapshot: none of them is its own. Nothing while sending
     /// to them is paused (P6.31): a toast says how to resume.
     fn start_send(&mut self, peer: &str, body: String) {
@@ -5511,18 +5589,17 @@ impl App {
             self.now,
             self.now_ms,
         ));
-        self.send_queue.push_back(Some(local_id));
         self.scroll = 0;
         if self.chosen.is_some() {
             self.chosen = Some(0);
         }
         self.ticks_stale = true;
         self.dirty = true;
-        self.job(Cmd::Send(SendJob::Send {
+        self.queue_send_job(SendJob::Send {
             local_id,
             pub_hex: key,
             text: body,
-        }));
+        });
     }
 
     /// A send's answer, in errors.rs's words. One that waits or was sent has
@@ -5817,10 +5894,32 @@ impl App {
         ))
     }
 
-    /// A retry or a cancel for the send worker, behind the jobs before it.
+    /// A job for its send line, behind the line's jobs before it: kept as
+    /// asked for until its answer comes.
     fn queue_send_job(&mut self, job: SendJob) {
-        self.send_queue.push_back(None);
+        self.send_queue.push(job.ticket());
         self.job(Cmd::Send(job));
+    }
+
+    /// Takes the job `result` answers out of the send lines' jobs asked
+    /// for, and gives a friend send's number: the send the answer names
+    /// (its own answer, or a panic's ticket), else the first job of the
+    /// answer's line (each line answers in its order). None for an answer
+    /// that is not a send line's.
+    fn send_answered(&mut self, result: &JobResult) -> Option<u64> {
+        let named = match result {
+            JobResult::Sent { local_id, .. } => Some(*local_id),
+            JobResult::Failed { ticket, .. } => ticket.as_ref().and_then(|job| job.send),
+            _ => None,
+        };
+        let at = match named {
+            Some(local_id) => self.asked_send(local_id),
+            None => {
+                let line = result.send_line()?;
+                self.send_queue.iter().position(|asked| asked.line == line)
+            }
+        }?;
+        self.send_queue.remove(at).send
     }
 
     /// Asks for a start by itself (OD-3), once the vault check has answered.
@@ -12018,6 +12117,7 @@ mod tests {
             JobResult::Failed {
                 job: JobName::NodeEnsure,
                 plain: errors::explain_panic("boom", ""),
+                ticket: None,
             },
         );
         assert!(matches!(app.node().state, NodeState::StartFailed(_)));
@@ -12615,6 +12715,7 @@ mod tests {
             JobResult::Failed {
                 job: JobName::CheckVault,
                 plain: errors::explain_panic("boom", ""),
+                ticket: None,
             },
         );
         assert_eq!(
@@ -12848,6 +12949,7 @@ mod tests {
             Msg::Job(JobResult::Failed {
                 job: JobName::LoadHistory,
                 plain: errors::explain_panic("boom", ""),
+                ticket: None,
             }),
         );
         assert_eq!(app.history_error(), Some("panic: boom"));
@@ -13009,6 +13111,7 @@ mod tests {
             JobResult::Failed {
                 job: JobName::LoadReadMarks,
                 plain: errors::explain_panic("boom", ""),
+                ticket: None,
             },
         );
         assert_eq!(changed(&mut app), [Cmd::Store(StoreJob::LoadReadMarks)]);
@@ -13333,6 +13436,7 @@ mod tests {
             JobResult::Failed {
                 job: JobName::LoadHorizons,
                 plain: errors::explain_panic("boom", ""),
+                ticket: None,
             },
         );
         assert_eq!(app.horizon(&key_of(2)), None);
@@ -13561,17 +13665,292 @@ mod tests {
         assert!(testkit::press(&mut app, KeyCode::Char('r')).is_empty());
         // A send job that panicked: not sent, so R sends it again.
         let mut app = composing(&[]);
-        testkit::type_and_send(&mut app, "hi").expect("a send");
+        let (panicked, _) = testkit::type_and_send(&mut app, "hi").expect("a send");
         testkit::send(
             &mut app,
             Msg::Job(JobResult::Failed {
                 job: JobName::Send,
                 plain: errors::explain_panic("boom", ""),
+                ticket: Some(SendTicket {
+                    line: SendLine::friend(&key_of(1)),
+                    send: Some(panicked),
+                }),
             }),
         );
         assert_eq!(newest(&app), Some(Tick::NotSent));
         assert!(app.jobs_in_flight().idle());
         assert_eq!(newest_view(&app).0, WriteEvidence::NeverWritten);
+    }
+
+    /// The ticks of friend `n`'s messages of yours, oldest first.
+    fn ticks_of(app: &App, n: u8) -> Vec<Tick> {
+        app.bubbles(&key_of(n))
+            .into_iter()
+            .filter_map(|bubble| app.tick_view(bubble).map(|view| view.tick))
+            .collect()
+    }
+
+    /// A job of the send lines as the App keeps it until it is answered.
+    fn send_asked(line: &SendLine, send: Option<u64>) -> SendTicket {
+        SendTicket {
+            line: line.clone(),
+            send,
+        }
+    }
+
+    /// From friend 1's open chat to friend 2's.
+    fn to_friend_2(app: &mut App) {
+        for key in [KeyCode::Esc, KeyCode::Down, KeyCode::Enter] {
+            testkit::press(app, key);
+        }
+        assert_eq!(app.open_friend(), Some(key_of(2).as_str()));
+    }
+
+    #[test]
+    fn a_send_waits_only_for_its_own_friends_sends() {
+        let mut app = composing(&[]);
+        testkit::send(&mut app, testkit::node_up());
+        // Two to friend 1: the second waits for the first.
+        let (one, _) = testkit::type_and_send(&mut app, "one").expect("a send");
+        let (two, _) = testkit::type_and_send(&mut app, "two").expect("a send");
+        assert_eq!(ticks_of(&app, 1), [Tick::Connecting, Tick::WaitingToSend]);
+        // One to friend 2 runs beside them: it waits for neither.
+        to_friend_2(&mut app);
+        let (three, _) = testkit::type_and_send(&mut app, "three").expect("a send");
+        assert_eq!(ticks_of(&app, 2), [Tick::Connecting]);
+        assert_eq!(ticks_of(&app, 1), [Tick::Connecting, Tick::WaitingToSend]);
+        // The ticker names the send asked for first.
+        assert_eq!(app.sending_to(), Some(key_of(1).as_str()));
+        // Friend 2's is answered first: friend 1's stay as they were.
+        testkit::send(
+            &mut app,
+            testkit::sent(three, testkit::delivered_to("192.168.1.12:7420")),
+        );
+        assert_eq!(ticks_of(&app, 2), [Tick::Delivered]);
+        assert_eq!(ticks_of(&app, 1), [Tick::Connecting, Tick::WaitingToSend]);
+        assert_eq!(app.sending_to(), Some(key_of(1).as_str()));
+        // Friend 1's first is answered: their second runs.
+        testkit::send(
+            &mut app,
+            testkit::sent(one, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        assert_eq!(ticks_of(&app, 1), [Tick::Delivered, Tick::Connecting]);
+        assert_eq!(app.sending_to(), Some(key_of(1).as_str()));
+        testkit::send(
+            &mut app,
+            testkit::sent(two, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        assert_eq!(ticks_of(&app, 1), [Tick::Delivered, Tick::Delivered]);
+        assert_eq!(app.sending_to(), None);
+        assert!(app.send_queue.is_empty());
+        assert_eq!(app.jobs_in_flight.send, 0);
+    }
+
+    #[test]
+    fn the_ticker_names_a_send_that_runs_behind_no_send_asked_for_before_it() {
+        let mut app = composing(&[]);
+        testkit::send(&mut app, testkit::node_up());
+        // Friend 2's send is asked for first and still runs.
+        to_friend_2(&mut app);
+        let (two, _) = testkit::type_and_send(&mut app, "to two").expect("a send");
+        // Friend 1's is asked for after it and answered first.
+        for key in [KeyCode::Esc, KeyCode::Up, KeyCode::Enter] {
+            testkit::press(&mut app, key);
+        }
+        assert_eq!(app.open_friend(), Some(key_of(1).as_str()));
+        let (one, _) = testkit::type_and_send(&mut app, "to one").expect("a send");
+        let (next, _) = testkit::type_and_send(&mut app, "to one too").expect("a send");
+        assert_eq!(app.sending_to(), Some(key_of(2).as_str()));
+        testkit::send(
+            &mut app,
+            testkit::sent(two, testkit::delivered_to("192.168.1.12:7420")),
+        );
+        // Friend 2's is done: friend 1's first, which runs, is named, not
+        // their second, which waits.
+        assert_eq!(app.sending_to(), Some(key_of(1).as_str()));
+        assert_eq!(ticks_of(&app, 1), [Tick::Connecting, Tick::WaitingToSend]);
+        testkit::send(
+            &mut app,
+            testkit::sent(one, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        testkit::send(
+            &mut app,
+            testkit::sent(next, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        assert_eq!(app.sending_to(), None);
+        assert!(app.send_queue.is_empty());
+    }
+
+    #[test]
+    fn a_job_that_panicked_ends_only_the_send_of_its_own_line() {
+        let mut app = composing(&[]);
+        testkit::send(&mut app, testkit::node_up());
+        let (one, _) = testkit::type_and_send(&mut app, "one").expect("a send");
+        to_friend_2(&mut app);
+        let (two, _) = testkit::type_and_send(&mut app, "two").expect("a send");
+        let (three, _) = testkit::type_and_send(&mut app, "three").expect("a send");
+        // Friend 2's first send panicked: it is not sent, their next one
+        // runs, and friend 1's still runs.
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Failed {
+                job: JobName::Send,
+                plain: errors::explain_panic("boom", ""),
+                ticket: Some(SendTicket {
+                    line: SendLine::friend(&key_of(2)),
+                    send: Some(two),
+                }),
+            }),
+        );
+        assert_eq!(ticks_of(&app, 2), [Tick::NotSent, Tick::Connecting]);
+        assert_eq!(ticks_of(&app, 1), [Tick::Connecting]);
+        for (id, n) in [(one, 1), (three, 2)] {
+            let dial = format!("192.168.1.1{n}:7420");
+            testkit::send(&mut app, testkit::sent(id, testkit::delivered_to(&dial)));
+        }
+        assert_eq!(ticks_of(&app, 1), [Tick::Delivered]);
+        assert_eq!(ticks_of(&app, 2), [Tick::NotSent, Tick::Delivered]);
+        assert!(app.send_queue.is_empty());
+        // A panic that names no line takes no send's place.
+        let (four, _) = testkit::type_and_send(&mut app, "four").expect("a send");
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Failed {
+                job: JobName::LoadHorizons,
+                plain: errors::explain_panic("boom", ""),
+                ticket: None,
+            }),
+        );
+        assert_eq!(ticks_of(&app, 2).last(), Some(&Tick::Connecting));
+        let friend_2 = SendLine::friend(&key_of(2));
+        assert_eq!(app.send_queue, [send_asked(&friend_2, Some(four))]);
+        // A panic that names its send ends that one, not the line's first.
+        let (five, _) = testkit::type_and_send(&mut app, "five").expect("a send");
+        assert_eq!(
+            ticks_of(&app, 2)[2..],
+            [Tick::Connecting, Tick::WaitingToSend]
+        );
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Failed {
+                job: JobName::Send,
+                plain: errors::explain_panic("boom", ""),
+                ticket: Some(send_asked(&friend_2, Some(five))),
+            }),
+        );
+        assert_eq!(ticks_of(&app, 2)[2..], [Tick::Connecting, Tick::NotSent]);
+        assert_eq!(app.send_queue, [send_asked(&friend_2, Some(four))]);
+        testkit::send(
+            &mut app,
+            testkit::sent(four, testkit::delivered_to("192.168.1.12:7420")),
+        );
+        // One that names no send (a retry's) takes its line's first job,
+        // and ends no send.
+        app.queue_send_job(SendJob::Retry {
+            mid: format!("{:032x}", 9),
+            peer: key_of(2),
+        });
+        let (six, _) = testkit::type_and_send(&mut app, "six").expect("a send");
+        assert_eq!(ticks_of(&app, 2).last(), Some(&Tick::WaitingToSend));
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Failed {
+                job: JobName::Retry,
+                plain: errors::explain_panic("boom", ""),
+                ticket: Some(send_asked(&friend_2, None)),
+            }),
+        );
+        assert_eq!(ticks_of(&app, 2).last(), Some(&Tick::Connecting));
+        assert_eq!(app.send_queue, [send_asked(&friend_2, Some(six))]);
+    }
+
+    #[test]
+    fn a_retry_a_cancel_and_a_groups_job_wait_in_their_own_lines() {
+        let mut app = composing(&[]);
+        testkit::send(&mut app, testkit::node_up());
+        let mid = format!("{:032x}", 7);
+        let (retry, cancel) = (
+            SendJob::Retry {
+                mid: mid.clone(),
+                peer: key_of(1),
+            },
+            SendJob::Cancel {
+                mid: mid.clone(),
+                peer: key_of(1).to_ascii_uppercase(),
+            },
+        );
+        let leave = GroupChange::Leave { group: [7; 16] };
+        // What names each job: its line, and only a friend's send has a
+        // number (a group's send counts in the groups' own numbers).
+        let friend_1 = SendLine::friend(&key_of(1));
+        assert_eq!(retry.ticket(), send_asked(&friend_1, None));
+        assert_eq!(cancel.ticket(), send_asked(&friend_1, None));
+        let text = SendJob::Send {
+            local_id: 5,
+            pub_hex: key_of(1),
+            text: "hi".into(),
+        };
+        assert_eq!(text.ticket(), send_asked(&friend_1, Some(5)));
+        let to_group = SendJob::GroupSend {
+            local_id: 5,
+            group: [7; 16],
+            text: "hi".into(),
+        };
+        assert_eq!(to_group.ticket(), send_asked(&SendLine::Groups, None));
+        app.queue_send_job(retry);
+        app.queue_send_job(SendJob::GroupChange(leave.clone()));
+        app.queue_send_job(cancel);
+        // A send to friend 1 waits for their retry and their cancel; one to
+        // friend 2 waits for nothing, the groups' job neither.
+        let (one, _) = testkit::type_and_send(&mut app, "one").expect("a send");
+        to_friend_2(&mut app);
+        let (two, _) = testkit::type_and_send(&mut app, "two").expect("a send");
+        assert_eq!(ticks_of(&app, 1), [Tick::WaitingToSend]);
+        assert_eq!(ticks_of(&app, 2), [Tick::Connecting]);
+        assert_eq!(app.sending_to(), Some(key_of(2).as_str()));
+        // The groups' answer takes the groups' job, and no friend's.
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::GroupChanged {
+                change: leave,
+                done: GroupDone {
+                    result: Err("no such group".into()),
+                    kicked: false,
+                },
+            }),
+        );
+        assert_eq!(
+            app.send_queue,
+            [
+                send_asked(&friend_1, None),
+                send_asked(&friend_1, None),
+                send_asked(&friend_1, Some(one)),
+                send_asked(&SendLine::friend(&key_of(2)), Some(two)),
+            ]
+        );
+        // The retry's answer, then the cancel's: the send runs after both.
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Retried {
+                mid: mid.clone(),
+                peer: key_of(1),
+                result: Ok(()),
+                captured: String::new(),
+            }),
+        );
+        assert_eq!(ticks_of(&app, 1), [Tick::WaitingToSend]);
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Cancelled {
+                mid,
+                peer: key_of(1),
+                result: Err("no such message".into()),
+                captured: String::new(),
+            }),
+        );
+        assert_eq!(ticks_of(&app, 1), [Tick::Connecting]);
+        assert_eq!(ticks_of(&app, 2), [Tick::Connecting]);
+        assert_eq!(app.send_queue.len(), 2);
     }
 
     #[test]
@@ -16077,6 +16456,7 @@ mod tests {
             JobResult::Failed {
                 job: JobName::ChangeFriend(FriendChange::Add),
                 plain: errors::explain_panic("boom", ""),
+                ticket: None,
             },
         );
         assert!(matches!(vf(&app).step, VerifyStep::Failed(_)));

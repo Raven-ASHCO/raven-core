@@ -7,9 +7,12 @@
 //!   sync sentinels ([`sync_stderr`]) and passes the rest on;
 //! - signal: SIGTERM and SIGHUP (Windows: the console closing, Ctrl+Break),
 //!   for the whole process;
-//! - the store, send and node workers ([`Hub`]): each runs its jobs one at a
+//! - the store and node workers ([`Hub`]): each runs its jobs one at a
 //!   time, in order, inside `catch_unwind` and a `JobCapture`. Every write to
 //!   contacts.json is a store job, so the app never races itself on it;
+//! - the send lines ([`SendLines`]): a friend's sends, retries and cancels
+//!   run one at a time, in order, beside every other friend's, each job on
+//!   a thread of its own, inside `catch_unwind` and a `JobCapture` too;
 //! - the poller: watches the profile's files and asks raven-node for its
 //!   Status and outbox ([`Cadence`]). It never sends OutboxKick. It also
 //!   tells the App when to read the friends' horizons again (the store
@@ -19,7 +22,7 @@
 //! Each holds a [`ThreadGuard`], so the UI hears when one ends that should
 //! have kept running.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -34,7 +37,7 @@ use raven_core::ipc::{IpcRequest, IpcResponse, OutboxItem};
 
 use super::app::{
     self, Cmd, FriendChange, JobName, JobResult, Key, LockSettingsView, Masked, Msg, NewIdentity,
-    NodeJob, PasteVia, SendJob, StoreJob,
+    NodeJob, PasteVia, SendJob, SendLine, SendTicket, StoreJob,
 };
 use super::controller::{Captured, Controller, Created};
 #[cfg(all(test, unix))]
@@ -1077,6 +1080,7 @@ pub(super) fn run_job(name: JobName, job: impl FnOnce() -> JobResult) -> JobResu
     ran.unwrap_or_else(|panic| JobResult::Failed {
         job: name,
         plain: errors::explain_panic(&panic_text(&*panic), &captured),
+        ticket: None,
     })
 }
 
@@ -1089,13 +1093,202 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic without a message".to_owned())
 }
 
-/// The workers and the poller, and the jobs the UI thread hands them.
+/// A job waiting in a send line, and the name its result goes by if it
+/// panics.
+struct LineJob {
+    name: JobName,
+    /// A friend send's number: a panic's answer names it.
+    send: Option<u64>,
+    run: Box<dyn FnOnce() -> JobResult + Send>,
+}
+
+/// A send line that has a job. One with none left is forgotten.
+#[derive(Default)]
+struct Line {
+    /// A job of the line runs now.
+    running: bool,
+    /// The jobs behind it, oldest first.
+    waiting: VecDeque<LineJob>,
+}
+
+/// Starts the thread one job of a send line runs on.
+type StartThread = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// What the send lines' threads share.
+struct LinesShared {
+    tx: Sender<Msg>,
+    lines: Mutex<HashMap<SendLine, Line>>,
+    /// Told whenever a line has no job left.
+    line_ended: Condvar,
+    /// [`start_send_thread`] (tests inject one that fails).
+    start_thread: StartThread,
+}
+
+/// A thread for one job of a send line.
+fn start_send_thread(turn: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    thread::Builder::new()
+        .name(format!("raven-tui-{}", SEND_THREAD.replace(' ', "-")))
+        .spawn(turn)
+        .map(drop)
+}
+
+/// The send jobs, in lines ([`SendLine`]): a line's jobs run one at a time,
+/// in the order they were handed in, beside every other line's. A friend's
+/// sends, retries and cancels are one line, so a friend gets the messages
+/// in the order they were written; the groups' jobs are another.
+///
+/// Until 2026-11-23 one worker ran every send job, first in first out: a
+/// message to one friend waited until a send to another had ended, up to
+/// the 40 s a send waits for an answer over Tor. The app engine has sent
+/// this way since the owner's four-device test of 2026-11-01 (raven-client
+/// messages.rs, `enqueue_send`); the friend's send lock is per friend too
+/// (raven-core `PeerSendLock`).
+///
+/// Each job runs on a thread of its own, through [`run_job`], and its
+/// result goes to the UI as `Msg::Job` before the line's next job starts.
+/// A panic's answer names its job ([`SendTicket`]).
+pub(super) struct SendLines {
+    shared: Arc<LinesShared>,
+}
+
+impl SendLines {
+    /// The lines, with no job and no thread yet.
+    pub(super) fn new(tx: Sender<Msg>) -> SendLines {
+        SendLines::starting_threads_with(tx, start_send_thread)
+    }
+
+    fn starting_threads_with(tx: Sender<Msg>, start_thread: StartThread) -> SendLines {
+        SendLines {
+            shared: Arc::new(LinesShared {
+                tx,
+                lines: Mutex::new(HashMap::new()),
+                line_ended: Condvar::new(),
+                start_thread,
+            }),
+        }
+    }
+
+    /// Hands the job `ticket` names to its line: it runs after every job
+    /// handed to that line before it, and waits for no other line's.
+    pub(super) fn submit(
+        &self,
+        ticket: SendTicket,
+        name: JobName,
+        job: impl FnOnce() -> JobResult + Send + 'static,
+    ) {
+        let SendTicket { line, send } = ticket;
+        let mut lines = lock(&self.shared.lines);
+        lines
+            .entry(line.clone())
+            .or_default()
+            .waiting
+            .push_back(LineJob {
+                name,
+                send,
+                run: Box::new(job),
+            });
+        start_next(&self.shared, &mut lines, &line);
+    }
+
+    /// Takes no more jobs, and waits until those handed in are done.
+    pub(super) fn join(self) {
+        let mut lines = lock(&self.shared.lines);
+        while !lines.is_empty() {
+            lines = self
+                .shared
+                .line_ended
+                .wait(lines)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Starts `line`'s oldest waiting job on a thread of its own, unless a job
+/// of the line runs; a line with nothing left is forgotten. A job whose
+/// thread can't be started is answered as failed, and the one behind it is
+/// tried.
+fn start_next(shared: &Arc<LinesShared>, lines: &mut HashMap<SendLine, Line>, line: &SendLine) {
+    loop {
+        let Some(entry) = lines.get_mut(line) else {
+            return;
+        };
+        if entry.running {
+            return;
+        }
+        let Some(job) = entry.waiting.pop_front() else {
+            lines.remove(line);
+            shared.line_ended.notify_all();
+            return;
+        };
+        entry.running = true;
+        let (name, send) = (job.name, job.send);
+        // Nothing the thread's closure holds may take the lines' lock when
+        // it is dropped: a start that fails drops it here, under that lock.
+        let (theirs, their_line) = (Arc::clone(shared), line.clone());
+        let turn = Box::new(move || run_turn(&theirs, &their_line, job));
+        let Err(why) = (shared.start_thread)(turn) else {
+            return;
+        };
+        entry.running = false;
+        let _ = shared.tx.send(Msg::Job(JobResult::Failed {
+            job: name,
+            plain: errors::Plain {
+                technical: format!("a send's thread could not be started: {why}"),
+                ..errors::explain_panic("", "")
+            },
+            ticket: Some(SendTicket {
+                line: line.clone(),
+                send,
+            }),
+        }));
+    }
+}
+
+/// One job of `line`, on its own thread: its result goes to the UI, then
+/// the line's next job starts.
+fn run_turn(shared: &Arc<LinesShared>, line: &SendLine, job: LineJob) {
+    // However this thread ends, the line goes on.
+    let _turn = TurnEnd { shared, line };
+    let send = job.send;
+    let mut result = run_job(job.name, job.run);
+    if let JobResult::Failed { ticket, .. } = &mut result {
+        *ticket = Some(SendTicket {
+            line: line.clone(),
+            send,
+        });
+    }
+    if shared.tx.send(Msg::Job(result)).is_err() {
+        // The UI has gone: nobody wants the rest.
+        for other in lock(&shared.lines).values_mut() {
+            other.waiting.clear();
+        }
+    }
+}
+
+/// Ends a job's turn when it is dropped: its line's next job starts.
+struct TurnEnd<'a> {
+    shared: &'a Arc<LinesShared>,
+    line: &'a SendLine,
+}
+
+impl Drop for TurnEnd<'_> {
+    fn drop(&mut self) {
+        let mut lines = lock(&self.shared.lines);
+        if let Some(entry) = lines.get_mut(self.line) {
+            entry.running = false;
+        }
+        start_next(self.shared, &mut lines, self.line);
+    }
+}
+
+/// The workers, the send lines and the poller, and the jobs the UI thread
+/// hands them.
 pub(super) struct Hub {
     controller: Arc<Controller>,
     /// Identity, contacts and settings: every write to contacts.json.
     store: Worker,
-    /// Sends, retries and cancels.
-    send: Worker,
+    /// Sends, retries and cancels, and the groups' sends and changes.
+    send: SendLines,
     /// Starting, checking and stopping raven-node.
     node: Worker,
     poller: Poller,
@@ -1107,7 +1300,7 @@ impl Hub {
     pub(super) fn start(controller: Arc<Controller>, tx: &Sender<Msg>) -> io::Result<Hub> {
         Ok(Hub {
             store: Worker::spawn(STORE_THREAD, tx.clone())?,
-            send: Worker::spawn(SEND_THREAD, tx.clone())?,
+            send: SendLines::new(tx.clone()),
             node: Worker::spawn(NODE_THREAD, tx.clone())?,
             poller: Poller::spawn(controller.data_dir().to_path_buf(), tx.clone())?,
             controller,
@@ -1124,7 +1317,7 @@ impl Hub {
                 .submit(job.name(), move || store_job(&controller, job)),
             Cmd::Send(job) => self
                 .send
-                .submit(job.name(), move || send_job(&controller, job)),
+                .submit(job.ticket(), job.name(), move || send_job(&controller, job)),
             Cmd::Node(job) => self
                 .node
                 .submit(job.name(), move || node_job(&controller, job)),
@@ -1143,9 +1336,10 @@ impl Hub {
     /// were given: before the classic menu takes over the terminal.
     pub(super) fn shut_down(self) {
         self.poller.stop();
-        for worker in [self.store, self.send, self.node] {
+        for worker in [self.store, self.node] {
             worker.join();
         }
+        self.send.join();
     }
 }
 
@@ -1318,7 +1512,7 @@ fn changed(change: FriendChange, pub_hex: &str, done: Captured<()>) -> JobResult
     }
 }
 
-/// A send worker job, run (the e2e test runs the App's sends through it too).
+/// A send line's job, run (the e2e test runs the App's sends through it too).
 pub(super) fn send_job(controller: &Controller, job: SendJob) -> JobResult {
     match job {
         SendJob::Send {
@@ -2779,6 +2973,7 @@ mod tests {
             Msg::Job(JobResult::Failed {
                 job: JobName::NodeEnsure,
                 plain,
+                ticket: None,
             }) => {
                 assert_eq!(plain.headline, "Something went wrong inside Raven.");
                 assert!(plain.technical.contains("a job panics"), "{plain:?}");
@@ -2790,6 +2985,193 @@ mod tests {
             results[4],
             Msg::Job(JobResult::Vault(node::Vault::default()))
         );
+    }
+
+    /// A send line's job that says `word` when it runs.
+    fn saying(
+        said: &Arc<Mutex<Vec<&'static str>>>,
+        word: &'static str,
+    ) -> impl FnOnce() -> JobResult + Send + 'static {
+        let said = Arc::clone(said);
+        move || {
+            lock(&said).push(word);
+            JobResult::Managed(None)
+        }
+    }
+
+    /// Friend send `n`, in `line`.
+    fn send_in(line: &SendLine, n: u64) -> SendTicket {
+        SendTicket {
+            line: line.clone(),
+            send: Some(n),
+        }
+    }
+
+    /// A retry, a cancel or a group's job in `line`: it has no number.
+    fn job_in(line: &SendLine) -> SendTicket {
+        SendTicket {
+            line: line.clone(),
+            send: None,
+        }
+    }
+
+    #[test]
+    fn a_send_line_keeps_its_order_and_waits_for_no_other_line() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        let (alice, bob) = (SendLine::friend("AA"), SendLine::friend("bb"));
+        let said = Arc::new(Mutex::new(Vec::new()));
+        // Alice's first job runs until it is let go: a send to a friend
+        // who is hard to reach.
+        let (let_go, held) = mpsc::channel::<()>();
+        let first = saying(&said, "alice 1");
+        lines.submit(send_in(&alice, 1), JobName::Send, move || {
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            first()
+        });
+        // The key's case makes no other line.
+        let same = SendLine::friend("aa");
+        lines.submit(send_in(&same, 2), JobName::Send, saying(&said, "alice 2"));
+        lines.submit(send_in(&bob, 3), JobName::Send, saying(&said, "bob 1"));
+        // Bob's is answered while Alice's first still runs, and Alice's
+        // second waits for her first.
+        let answer = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(answer, Ok(Msg::Job(JobResult::Managed(None))));
+        assert_eq!(*lock(&said), ["bob 1"]);
+        assert_eq!(rx.recv_timeout(ms(50)), Err(RecvTimeoutError::Timeout));
+        let_go.send(()).expect("alice's first job waits");
+        lines.join();
+        assert_eq!(*lock(&said), ["bob 1", "alice 1", "alice 2"]);
+        assert_eq!(rx.try_iter().count(), 2);
+        // A line with nothing left is forgotten: its next job starts anew.
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        lines.submit(send_in(&alice, 4), JobName::Send, saying(&said, "alice 3"));
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !lock(&lines.shared.lines).is_empty() {
+            assert!(Instant::now() < until, "the line was never forgotten");
+            thread::sleep(ms(1));
+        }
+        lines.submit(send_in(&alice, 5), JobName::Send, saying(&said, "alice 4"));
+        lines.join();
+        assert_eq!(lock(&said)[3..], ["alice 3", "alice 4"]);
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn a_send_lines_panic_names_its_job_and_the_line_goes_on() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        let (alice, groups) = (SendLine::friend("aa"), SendLine::Groups);
+        let said = Arc::new(Mutex::new(Vec::new()));
+        lines.submit(job_in(&alice), JobName::Retry, || {
+            panic!("a job panics (expected in this test)")
+        });
+        lines.submit(job_in(&alice), JobName::Cancel, saying(&said, "after it"));
+        // A friend's send says which send it was.
+        lines.submit(send_in(&alice, 7), JobName::Send, || {
+            panic!("a job panics (expected in this test)")
+        });
+        lines.join();
+        lines_answer(&rx, &job_in(&alice), JobName::Retry, "a job panics");
+        assert_eq!(rx.try_recv(), Ok(Msg::Job(JobResult::Managed(None))));
+        lines_answer(&rx, &send_in(&alice, 7), JobName::Send, "a job panics");
+        assert_eq!(*lock(&said), ["after it"]);
+        // The groups' line says so too.
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        lines.submit(job_in(&groups), JobName::GroupSend, || {
+            panic!("a job panics (expected in this test)")
+        });
+        lines.join();
+        lines_answer(&rx, &job_in(&groups), JobName::GroupSend, "a job panics");
+        assert!(rx.try_recv().is_err(), "no other answer");
+    }
+
+    #[test]
+    fn the_send_lines_run_no_more_jobs_once_the_ui_has_gone() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        drop(rx);
+        let alice = SendLine::friend("aa");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        // The job that runs finds nobody to answer: the one behind it is
+        // dropped, and the line ends.
+        let (let_go, held) = mpsc::channel::<()>();
+        let first = saying(&said, "ran already");
+        lines.submit(send_in(&alice, 1), JobName::Send, move || {
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            first()
+        });
+        lines.submit(
+            send_in(&alice, 2),
+            JobName::Send,
+            saying(&said, "never runs"),
+        );
+        let_go.send(()).expect("the first job waits");
+        lines.join();
+        assert_eq!(*lock(&said), ["ran already"]);
+    }
+
+    /// The next answer is a failure of the job `ticket` names, with `why`
+    /// in its details.
+    fn lines_answer(rx: &Receiver<Msg>, ticket: &SendTicket, job: JobName, why: &str) {
+        match rx.try_recv() {
+            Ok(Msg::Job(JobResult::Failed {
+                job: failed,
+                plain,
+                ticket: named,
+            })) => {
+                assert_eq!((failed, named.as_ref()), (job, Some(ticket)));
+                assert_eq!(plain.headline, "Something went wrong inside Raven.");
+                assert!(plain.technical.contains(why), "{plain:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// How many threads [`one_thread_fails`] was asked for.
+    static THREADS_ASKED: AtomicUsize = AtomicUsize::new(0);
+
+    /// No thread the first time, as when the system has none left.
+    fn one_thread_fails(turn: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        if THREADS_ASKED.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(io::Error::other("no thread left (expected in this test)"));
+        }
+        start_send_thread(turn)
+    }
+
+    #[test]
+    fn a_send_job_with_no_thread_is_answered_and_the_one_behind_it_runs() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::starting_threads_with(tx, one_thread_fails);
+        let alice = SendLine::friend("aa");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        {
+            // Both are in the line before either starts.
+            let mut held = lock(&lines.shared.lines);
+            let line = held.entry(alice.clone()).or_default();
+            for (n, word) in [(7, "never runs"), (8, "runs")] {
+                line.waiting.push_back(LineJob {
+                    name: JobName::Send,
+                    send: Some(n),
+                    run: Box::new(saying(&said, word)),
+                });
+            }
+            start_next(&lines.shared, &mut held, &alice);
+        }
+        lines.join();
+        lines_answer(
+            &rx,
+            &send_in(&alice, 7),
+            JobName::Send,
+            "could not be started",
+        );
+        assert_eq!(rx.try_recv(), Ok(Msg::Job(JobResult::Managed(None))));
+        assert!(rx.try_recv().is_err(), "no other answer");
+        assert_eq!(*lock(&said), ["runs"]);
+        assert_eq!(THREADS_ASKED.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(unix)]
