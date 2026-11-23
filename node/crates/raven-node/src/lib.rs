@@ -1162,9 +1162,10 @@ pub(crate) mod netutil {
         }
 
         /// The dial counts from its own `clock` ([`DialClock`]: begun before
-        /// this progress, at the start of a nearby or p2p dial, so the time
-        /// its checks, its wait for a pipe and its name lookups took counts
-        /// in [`Self::elapsed`] too). Its timing still counts from this
+        /// this progress, at the start of a nearby, p2p, Internet direct or
+        /// onion dial, so the time its checks, a nearby dial's wait for a
+        /// pipe, a p2p dial's name lookups and an onion dial's wait for Tor
+        /// took counts in [`Self::elapsed`] too). Its timing still counts from this
         /// progress ([`Self::timing`]: learning connectivity's samples of
         /// the link itself).
         pub(crate) fn counted_from(&mut self, clock: DialClock) {
@@ -1269,11 +1270,12 @@ pub(crate) mod netutil {
 
     /// A carrier dial's own deadline, counted from the start of the dial:
     /// what the dial does before its link (a contact book read, a nearby
-    /// dial's wait for its pipe, a p2p dial's name lookups) comes out of it
-    /// too. So the dial ends on its own deadline, which keeps what came back
-    /// and says whether the frames went out ([`DialProgress::on_deadline`]),
-    /// before a longer bound around it ends it from outside and loses all
-    /// of that (the outbox worker's and the IPC's 45 s, a custody dial's).
+    /// dial's wait for its pipe, a p2p dial's name lookups, an onion dial's
+    /// wait for Tor) comes out of it too. So the dial ends on its own
+    /// deadline, which keeps what came back and says whether the frames went
+    /// out ([`DialProgress::on_deadline`]), before a longer bound around it
+    /// ends it from outside and loses all of that (the outbox worker's and
+    /// the IPC's 45 s, over Tor 80 s, a custody dial's).
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct DialClock {
         began: tokio::time::Instant,

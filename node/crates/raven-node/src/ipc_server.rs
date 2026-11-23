@@ -45,14 +45,15 @@ const LAN_DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 /// (protocol/RAVEN_ERROR_CODES_V1.md).
 const LAN_OFF: &str = "LAN_OFF";
 /// The same backstop for a program's Internet direct, p2p and nearby dials:
-/// a nearby and a p2p dial count their own 40 s from the start of the dial,
-/// a nearby dial's wait for its pipe and a p2p dial's name lookups included
-/// ([`crate::netutil::DialClock`]).
+/// each counts its own 40 s from the start of the dial, its contact checks
+/// included, and a nearby dial's wait for its pipe and a p2p dial's name
+/// lookups too ([`crate::netutil::DialClock`]).
 const INTERNET_DIAL_TIMEOUT: Duration = Duration::from_secs(45);
-// Those two deadlines end a program's dial before this cut does, a p2p
-// dial's reason for a failure included.
+// Those deadlines end a program's dial before this cut does, a p2p dial's
+// reason for a failure included.
 const _: () = assert!(
     crate::nearby::DIAL_DEADLINE.as_millis() < INTERNET_DIAL_TIMEOUT.as_millis()
+        && crate::internet_direct::DIAL_DEADLINE.as_millis() < INTERNET_DIAL_TIMEOUT.as_millis()
         && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
             < INTERNET_DIAL_TIMEOUT.as_millis()
 );

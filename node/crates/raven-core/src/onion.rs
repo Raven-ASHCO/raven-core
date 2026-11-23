@@ -51,8 +51,9 @@ pub const ONION_HEAD_START: std::time::Duration = std::time::Duration::from_mill
 /// typically 10-30 s.
 pub const ONION_CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// The whole onion dial: connect, the Raven handshake over Tor, the frames
-/// and their receipts.
+/// The whole onion dial, counted from its start: the node's check of the
+/// contact and its wait for Tor, then connect, the Raven handshake over
+/// Tor, the frames and their receipts.
 pub const ONION_DIAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// The wait between two replies on an onion link (a Tor round trip is

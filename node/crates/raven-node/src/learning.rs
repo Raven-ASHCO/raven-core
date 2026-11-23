@@ -66,8 +66,8 @@
 //!     over the first planned route of one carrier, within that carrier's
 //!     connect wait plus [`PROBE_SLACK`] (counted from the start of the
 //!     dial). Its link (or failure) reaches the model through the carriers'
-//!     hook like any dial's; a p2p probe whose check left it less than its
-//!     connect wait ends before dialling, unobserved.
+//!     hook like any dial's; a p2p or Internet direct probe whose checks left
+//!     it less than its connect wait ends before dialling, unobserved.
 //!   - A worker batch of owed ACKs with no message may put that carrier
 //!     first ([`explore_ack_order`]) when its failures are cheap
 //!     ([`ACK_EXPLORE_FAIL_MS`]). A batch with any message keeps the
@@ -204,7 +204,8 @@ pub(crate) const PROBE_BURST: u64 = 2;
 /// Nothing is explored this soon after a network change.
 pub(crate) const SETTLE_MS: u64 = 2 * 60_000;
 /// A probe waits this much longer than its carrier's connect wait, counted
-/// from the start of its dial (a p2p dial's check comes out of it).
+/// from the start of its dial (its contact checks come out of it, a p2p
+/// dial's name lookups too).
 pub(crate) const PROBE_SLACK: Duration = Duration::from_secs(5);
 /// An owed-ACK batch explores an arm only when its failures cost at most
 /// this (ms).
@@ -228,8 +229,9 @@ pub(crate) struct DialMeta {
     /// the carrier gives up after it (or its own deadline, if shorter), so
     /// the probe's failure still reaches learning through the carrier's
     /// hook instead of being dropped with the dial (review learning-8).
-    /// Counted from the start of the dial: a p2p probe whose check left it
-    /// less than its connect wait ends before dialling, unobserved.
+    /// Counted from the start of the dial: a p2p or Internet direct probe
+    /// whose checks left it less than its connect wait ends before dialling,
+    /// unobserved.
     pub within: Option<Duration>,
     /// The outbox race this dial is in ([`crate::onion::race`], the Tor
     /// carrier's "happy eyeballs"): it claims the attempt when its link

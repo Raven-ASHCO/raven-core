@@ -121,10 +121,12 @@ const PASS_BUSY: Duration = Duration::from_secs(2);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3_600);
 /// One follow-up dial's deadline.
 const DIAL_DEADLINE: Duration = Duration::from_secs(45);
-// The nearby and p2p carriers' own deadlines end a follow-up dial before
-// this bound does, a p2p dial's reason for a failure included.
+// The nearby, p2p and Internet direct carriers' own deadlines end a
+// follow-up dial before this bound does, a p2p dial's reason for a failure
+// included.
 const _: () = assert!(
     crate::nearby::DIAL_DEADLINE.as_millis() < DIAL_DEADLINE.as_millis()
+        && crate::internet_direct::DIAL_DEADLINE.as_millis() < DIAL_DEADLINE.as_millis()
         && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
             < DIAL_DEADLINE.as_millis()
 );

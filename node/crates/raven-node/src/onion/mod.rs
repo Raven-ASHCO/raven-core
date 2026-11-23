@@ -89,7 +89,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::internet_direct::{self, ONION_LINK};
 use crate::learning::DialMeta;
-use crate::netutil::{self, Admission, DialProgress, LogLimiter, ReplyWaits};
+use crate::netutil::{self, Admission, DialClock, DialProgress, LogLimiter, ReplyWaits};
 use proto::{ConnectReply, Event, ServiceState};
 use watch::{Blame, End, Life, Outages, Restarts, SelfChecks, ServiceNews, ServiceWatch, Via};
 
@@ -2087,7 +2087,11 @@ fn onion_progress(waits: ReplyWaits, meta: DialMeta) -> DialProgress {
 /// of chat messages (`meta.warm`, [`warm::rides_warm`], in no outbox race)
 /// goes by [`warm_dial`]; anything else dials as before. With the hedge
 /// gate open its connect asks the helper for a hedge, or fresh first after
-/// a failed link ([`warm::WarmPool::connect_flags`], speed design M5).
+/// a failed link ([`warm::WarmPool::connect_flags`], speed design M5). The
+/// dial's own deadline ([`ONION_DIAL_DEADLINE`]) counts from its start, its
+/// check of the contact and its wait for Tor too ([`DialClock`]), so it ends
+/// the dial before the bounds of 80 s around it (the outbox worker's, the
+/// IPC's, a custody dial's).
 async fn dial_on(
     pool: &'static warm::WarmPool,
     waits: ReplyWaits,
@@ -2097,13 +2101,18 @@ async fn dial_on(
     frames: &[Vec<u8>],
     meta: DialMeta,
 ) -> Result<Vec<Vec<u8>>, String> {
+    let clock = DialClock::start(meta.deadline(ONION_DIAL_DEADLINE));
     ONION_LINK.require_live()?;
     let expected = internet_direct::parse_pub_hex(expected_pub_hex)?;
     {
         let dd = data_dir.to_path_buf();
-        let pinned =
-            internet_direct::blocking(move || raven_core::contact_is_pinned(&dd, &expected))
-                .await?;
+        let pinned = clock
+            .before_link(
+                "onion",
+                "checking the contact",
+                internet_direct::blocking(move || raven_core::contact_is_pinned(&dd, &expected)),
+            )
+            .await?;
         if !raven_core::carrier_allowed_for_contact(OutboxCarrier::Onion, pinned) {
             return Err(format!(
                 "{}: Tor delivery needs a verified contact (fingerprint pinned); nothing was \
@@ -2113,20 +2122,20 @@ async fn dial_on(
         }
     }
     let hs_id = raven_core::onion::dial_hs_id(dial).ok_or(ONION_BAD_ROUTE)?;
-    let deadline = meta.deadline(ONION_DIAL_DEADLINE);
-    let began = Instant::now();
-    let (helper, token) = ready_connect_within(READY_WAIT.min(deadline))
+    let (helper, token) = ready_connect_within(READY_WAIT.min(clock.left()))
         .await
         .ok_or(ONION_NOT_READY)?;
-    let deadline = deadline.saturating_sub(began.elapsed());
     // Counted as running until it ends, however it ends (E2 r40: a send
     // whose friend Tor is still dialling need not wait for Tor again).
     let _running = crate::delivery_paths::onion_dial_started(&expected);
     let mut progress = onion_progress(waits, meta);
+    // The on-link budget of an offer's chunks counts from the dial's start
+    // too, on a fresh link after a kept one died as well ([`warm_dial`]).
+    progress.counted_from(clock);
     // W1: decided once per dial; the pool asks the gate again at checkout.
     let warm = (meta.warm && meta.race.is_none() && warm::rides_warm(frames) && pool.live())
         .then(|| warm::WarmKey::new(data_dir, expected, hs_id, token));
-    let outcome = tokio::time::timeout(deadline, async {
+    let outcome = tokio::time::timeout_at(clock.ends_at(), async {
         match &warm {
             None => {
                 let flags = pool.connect_flags(&hs_id);
@@ -2146,7 +2155,7 @@ async fn dial_on(
                 warm_dial(
                     pool,
                     key,
-                    (waits, meta),
+                    (waits, meta, clock),
                     data_dir,
                     route,
                     &expected,
@@ -2161,19 +2170,22 @@ async fn dial_on(
     // M5 (W4): a dial that met a dead or silent circuit (no link, or a
     // batch left unanswered, or out of time) makes the next connect to this
     // onion service fresh first; one that went well ends that. Neither
-    // after a refusal on an authenticated link (blocked, a race lost) or
-    // with Tor not ready here.
+    // after a refusal on an authenticated link (blocked, a race lost), with
+    // Tor not ready here, or out of time before it connected: what came
+    // before (its check of the contact, its wait for Tor, its load of this
+    // node's identity) took the dial's time, and no circuit was tried.
     let unanswered = progress.expired().reply;
     match &outcome {
         Ok(Ok(())) if !unanswered => pool.link_worked(&hs_id),
         Ok(Err(e)) if progress.collector.linked() || e.starts_with(ONION_NOT_READY) => {}
+        Err(_) if !progress.connecting_began() => {}
         _ => pool.link_failed(hs_id),
     }
     let replies = match outcome {
         Ok(Ok(())) => Ok(progress.collector.into_replies()),
         Ok(Err(e)) => Err(e),
         // Never the onion address in the text: "a contact's onion service".
-        Err(_) => progress.on_deadline("onion", "a contact's onion service", deadline),
+        Err(_) => progress.on_deadline("onion", "a contact's onion service", clock.deadline()),
     };
     crate::clock_notes::dialled(&expected, frames, &replies);
     let replies = replies?;
@@ -2197,7 +2209,7 @@ async fn dial_on(
 async fn warm_dial(
     pool: &'static warm::WarmPool,
     key: &warm::WarmKey,
-    again: (ReplyWaits, DialMeta),
+    again: (ReplyWaits, DialMeta, DialClock),
     data_dir: &Path,
     (helper, token, hs_id): (Route, [u8; proto::TOKEN_LEN], [u8; 32]),
     expected: &[u8; 32],
@@ -2215,6 +2227,10 @@ async fn warm_dial(
             }
         }
     }
+    // Begun again or not, the fresh link's progress counts from the dial's
+    // start (`again`'s clock): its offer's chunks keep within the dial's own
+    // deadline ([`crate::attachments::on_link_budget`]).
+    progress.counted_from(again.2);
     let flags = pool.connect_flags(&hs_id);
     let mut open = internet_direct::open_link(
         ONION_LINK,

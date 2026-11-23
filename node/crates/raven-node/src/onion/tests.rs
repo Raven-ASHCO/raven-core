@@ -1035,6 +1035,200 @@ async fn a_dial_waits_for_a_starting_tor_only_within_its_deadline() {
     );
 }
 
+/// An onion dial's own deadline counts from the start of the dial, its
+/// check of the contact too ([`ONION_DIAL_DEADLINE`]; here a bound of 1 s):
+/// a check that outlasts it (its contact book read waits behind a blocking
+/// pool held until the dial has ended) ends the dial at that deadline,
+/// saying nothing was dialled. Its clock began after the check, so the dial
+/// waited for it and only then had its deadline, and the bounds of 80 s
+/// around it could end it first: here it never ends, and the guard of 20 s
+/// fails the test.
+#[test]
+fn a_slow_check_comes_out_of_the_dials_own_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = hex::encode(Identity::from_seed(&[0x6E; 32]).public_key_bytes());
+    let route = raven_core::onion::dial_for(&[0x6E; 32]);
+    let meta = DialMeta {
+        within: Some(Duration::from_secs(1)),
+        ..DialMeta::default()
+    };
+    // Made after `dir`, so it ends (and its blocking thread with it) first.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt.block_on(async {
+        // The only blocking thread is held until the dial has ended.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let frames = [vec![0x5a; 64]];
+        let dial = dial_with_meta(dir.path(), &route, &expected, &frames, meta);
+        let err = tokio::time::timeout(Duration::from_secs(20), dial)
+            .await
+            .expect("the dial ends on its own deadline, not after its check")
+            .unwrap_err();
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        err
+    });
+    drop(rt);
+    if !raven_core::onion_live_enabled() {
+        assert_eq!(err, raven_core::ONION_HOLD);
+        return;
+    }
+    assert_eq!(
+        err,
+        "onion dial to the contact timed out after 1s while checking the contact; nothing was \
+         dialled"
+    );
+    assert!(!netutil::frames_may_have_gone(&err), "{err}");
+    // As an onion dial's time-out on its link (`dial_error_code`).
+    assert_eq!(
+        crate::outbox::dial_error_code(&err),
+        crate::outbox::code::ONION_UNREACHABLE
+    );
+}
+
+/// The link gets what is left of the dial's own deadline: here the check of
+/// the contact takes 70 s of the dial's 75 s ([`ONION_DIAL_DEADLINE`]; its
+/// contact book read waits behind a busy blocking pool while the clock moves
+/// on), and Bob's side answers nothing in time (each chunk arrives ten
+/// minutes late), so the dial ends 5 s later, at its deadline, which its
+/// error names. Before, its 75 s began after the check: the dial went on
+/// past the bounds of 80 s around it. (On tokio's paused clock: `join!`
+/// polls the dial first, so its check is queued before the 70 s go by, and
+/// a blocking task in flight holds back the clock's own moves, so only
+/// `advance` moves it while the check waits.)
+#[test]
+fn the_link_gets_what_is_left_of_the_dials_deadline() {
+    // A current thread on the paused clock (Bob's side in memory), with one
+    // blocking thread to hold.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _one_at_a_time = LAB_ONION.lock().await;
+        let Some(f) = Friends::with(loopback::Knobs {
+            memory: true,
+            latency: Duration::from_secs(600),
+            ..loopback::Knobs::default()
+        })
+        .await
+        else {
+            return;
+        };
+        let sealed = seal(f.a.path(), &f.alice, &f.key_ab, "written late");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let began = tokio::time::Instant::now();
+        let (outcome, ()) = tokio::join!(f.alice_redials_bob(&sealed), async {
+            // The check waits behind the held thread while 70 s go by.
+            tokio::time::advance(Duration::from_secs(70)).await;
+            release.send(()).unwrap();
+        });
+        let took = began.elapsed();
+        busy.await.unwrap();
+        let err = outcome.unwrap_err();
+        assert!(
+            took >= Duration::from_secs(75) && took < Duration::from_millis(75_050),
+            "{took:?}: {err}"
+        );
+        assert!(err.contains("timed out after 75s"), "{err}");
+        // The link's deadline, not the check's (whose text names the
+        // contact, not its onion service).
+        assert!(err.contains("a contact's onion service"), "{err}");
+    });
+}
+
+/// M5 (W4): a dial whose time ran out before it connected tried no
+/// circuit, so the next connect to the friend's onion service stays as it
+/// was (a hedge, not fresh first). Here the check of the contact ends in
+/// time, and then the link's load of this node's identity waits behind a
+/// busy blocking pool until the dial's 75 s are up
+/// ([`ONION_DIAL_DEADLINE`]). Before, any dial out of time marked its
+/// circuit failed.
+#[test]
+fn a_dial_out_of_time_before_it_connected_tried_no_circuit() {
+    // A current thread on the paused clock (Bob's side in memory), with one
+    // blocking thread to hold.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _one_at_a_time = LAB_ONION.lock().await;
+        let Some(f) = Friends::with(loopback::Knobs {
+            memory: true,
+            ..loopback::Knobs::default()
+        })
+        .await
+        else {
+            return;
+        };
+        let (pool, _gate, hedge) = test_pool_with_hedge(warm::LIMITS);
+        hedge.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hs_id = f.side_b.hs_id;
+        assert_eq!(pool.connect_flags(&hs_id), proto::CONNECT_HEDGE);
+        let frames = [seal(f.a.path(), &f.alice, &f.key_ab, "never dialled")];
+        let (route, expected) = (raven_core::onion::dial_for(&hs_id), hex::encode(f.bob_pub));
+        // The one blocking thread, held: the dial's check queues behind it.
+        let (first, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let dial = dial_with_pool(
+            pool,
+            ONION_WAITS,
+            f.a.path(),
+            &route,
+            &expected,
+            &frames,
+            DialMeta::default(),
+        );
+        let (outcome, (second, busy2)) = tokio::join!(biased; dial, async {
+            // The dial is polled first, every time (`biased`): its check is
+            // queued by now. A second hold queues after it and runs once the
+            // check is done, so the link's load of the identity waits behind
+            // it while the dial's time runs out (a millisecond past its 75 s:
+            // timers fire on whole milliseconds).
+            let (second, held) = std::sync::mpsc::channel::<()>();
+            let (running, ran) = tokio::sync::oneshot::channel::<()>();
+            let busy2 = tokio::task::spawn_blocking(move || {
+                let _ = running.send(());
+                let _ = held.recv();
+            });
+            first.send(()).unwrap();
+            ran.await.unwrap();
+            tokio::time::advance(ONION_DIAL_DEADLINE + Duration::from_millis(1)).await;
+            (second, busy2)
+        });
+        second.send(()).unwrap();
+        busy.await.unwrap();
+        busy2.await.unwrap();
+        // The identity load was queued before this (one thread, in order):
+        // it has ended before Alice's profile goes.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let err = outcome.unwrap_err();
+        assert_eq!(
+            err,
+            "onion dial to a contact's onion service timed out after 75s while loading the \
+             local identity"
+        );
+        assert_eq!(pool.connect_flags(&hs_id), proto::CONNECT_HEDGE, "{err}");
+    });
+}
+
 /// The helper's token comes before any admission slot: 40 bare local
 /// connections without it (more than the pre-token cap) do not keep a
 /// friend out.

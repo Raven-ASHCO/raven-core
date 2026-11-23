@@ -150,24 +150,23 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 const LOCK_BUSY_RETRY: Duration = Duration::from_secs(5);
 /// Hard bound on one dial. The carriers' own deadlines (40 s; an onion
 /// dial's is Tor's, [`default_deadline`]) end a dial first, keeping what
-/// came back and saying whether its frames went out: a nearby and a p2p
-/// dial count theirs from the start of the dial, so their contact check, a
-/// nearby dial's wait for its pipe and a p2p dial's name lookups come out of
-/// it ([`crate::netutil::DialClock`]), and a LAN or Internet direct dial
-/// makes at most its contact checks (book reads) before its own. This bound
-/// ends a dial only when its carrier did not end in time ([`dial_exceeded`]).
+/// came back and saying whether its frames went out: each counts from the
+/// start of the dial ([`crate::netutil::DialClock`]; a LAN dial's time-out
+/// wraps all of it), so what comes before the link (the contact checks, a
+/// nearby dial's wait for its pipe, a p2p dial's name lookups, an onion
+/// dial's wait for Tor) comes out of it. This bound ends a dial only when
+/// its carrier did not end in time ([`dial_exceeded`]).
 const DIAL_DEADLINE: Duration = Duration::from_secs(45);
 /// An exploration probe's carrier gives up at the probe's deadline
 /// ([`DialMeta::within`]); the worker's bound on it is this much later, for
 /// what the carrier does after that (its error, learning's hook, a p2p
-/// dial's reason for a failure: [`crate::p2p::REASON_GRACE`] at most) and
-/// for the contact checks an Internet direct dial makes before its clock
-/// starts.
+/// dial's reason for a failure: [`crate::p2p::REASON_GRACE`] at most).
 const PROBE_OUTER_SLACK: Duration = Duration::from_secs(5);
-// The nearby and p2p carriers' own deadlines end a dial before the
-// worker's bounds do, a p2p dial's reason for a failure included.
+// The nearby, p2p and Internet direct carriers' own deadlines end a dial
+// before the worker's bounds do, a p2p dial's reason for a failure included.
 const _: () = assert!(
     crate::nearby::DIAL_DEADLINE.as_millis() < DIAL_DEADLINE.as_millis()
+        && crate::internet_direct::DIAL_DEADLINE.as_millis() < DIAL_DEADLINE.as_millis()
         && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
             < DIAL_DEADLINE.as_millis()
         && crate::p2p::REASON_GRACE.as_millis() < PROBE_OUTER_SLACK.as_millis()
@@ -2909,9 +2908,9 @@ pub(crate) trait Dialer: Send + Sync {
     /// a user message. The deadline is the carrier's own
     /// ([`DialMeta::within`], counted from the start of the dial), so a
     /// probe that runs out of time still reaches learning through the
-    /// carrier's hook; a p2p probe whose check left it less than its connect
-    /// wait ends before dialling, unobserved. Test dialers need not override
-    /// it.
+    /// carrier's hook; a p2p or Internet direct probe whose checks left it
+    /// less than its connect wait ends before dialling, unobserved. Test
+    /// dialers need not override it.
     fn probe_within(
         &self,
         data_dir: &Path,
@@ -3136,9 +3135,8 @@ impl Dialer for NetDialer {
     /// The carrier itself gives up at `deadline` ([`DialMeta::within`]), so
     /// its hook still tells learning how the probe ended; the worker's own
     /// bound is [`PROBE_OUTER_SLACK`] later, for what the carrier does after
-    /// that and an Internet direct dial's checks before its clock starts
-    /// (review learning-8: cut from outside, a probe that ran out of time
-    /// taught nothing).
+    /// that (review learning-8: cut from outside, a probe that ran out of
+    /// time taught nothing).
     fn probe_within(
         &self,
         data_dir: &Path,
@@ -3335,6 +3333,10 @@ pub(crate) fn dial_error_code(detail: &str) -> &'static str {
     } else if has(&["onion_not_ready"]) {
         code::ONION_NOT_READY
     } else if has(&["onion_unreachable", "onion dial to"]) {
+        // An onion dial's own time-out, before its link too (its check of
+        // the contact took the dial's time and nothing was dialled:
+        // `DialClock::ran_out`): Tor's kind of NOT_REACHABLE, so ash gives
+        // no LAN advice for a send whose one way was Tor.
         code::ONION_UNREACHABLE
     } else if has(&["contact_not_verified", "lan_verified_only"]) {
         // `raven lan verified-only on` (P3.C2): the contact needs verifying.
