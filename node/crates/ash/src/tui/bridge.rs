@@ -99,6 +99,27 @@ pub(super) fn outbox_kick(data_dir: &Path) -> bool {
     super::super::pair_init_lab::outbox_kick(data_dir, None)
 }
 
+/// What [`note_on_its_way`] gives back: held until the send has ended.
+pub(super) struct OnItsWay(#[allow(dead_code)] super::super::pair_init_lab::OnItsWayGuard);
+
+/// The next send of this thread tells `note` once, on this thread, when its
+/// own message is sealed and staged and its dial begins with the friend's
+/// send lock let go; `true` when it goes over Tor. From then on another
+/// send to the same friend may be sealed behind it, and over Tor raven-node
+/// carries both on one kept link (pair_init_lab.rs's `OnItsWayNote`; the
+/// app engine asks the same way, `engine_bridge::note_on_its_way`). A send
+/// that never dials its own message never tells it: its end says the same.
+pub(super) fn note_on_its_way(note: Box<dyn FnOnce(bool)>) -> OnItsWay {
+    OnItsWay(super::super::pair_init_lab::OnItsWayGuard::set(note))
+}
+
+/// What a send says when its message is on its way ([`note_on_its_way`]),
+/// said by a test's own job.
+#[cfg(test)]
+pub(super) fn say_on_its_way(over_tor: bool) {
+    super::super::pair_init_lab::tell_on_its_way_for_tests(over_tor);
+}
+
 /// The classic line menu (cli.rs's `interactive`): what a no-argument run
 /// opens when the gate says Classic, or when the user leaves the full screen
 /// for it.

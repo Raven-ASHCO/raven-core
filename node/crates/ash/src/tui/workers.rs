@@ -1097,18 +1097,56 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// panics.
 struct LineJob {
     name: JobName,
-    /// A friend send's number: a panic's answer names it.
+    /// A friend's send, by its number: it may start beside the line's sends
+    /// that are on their way over Tor, and a panic's answer names it. Every
+    /// other job runs alone.
     send: Option<u64>,
     run: Box<dyn FnOnce() -> JobResult + Send>,
 }
 
+/// Sends to one friend that may be on their way at once: as many batches
+/// as raven-node carries on one kept Tor link at once (its `onion/warm.rs`
+/// `PIPELINE_DEPTH`; the app engine's `SENDS_ON_THEIR_WAY`).
+pub(super) const SENDS_ON_THEIR_WAY: usize = 3;
+
 /// A send line that has a job. One with none left is forgotten.
 #[derive(Default)]
 struct Line {
-    /// A job of the line runs now.
-    running: bool,
-    /// The jobs behind it, oldest first.
+    /// How many of the line's jobs run now.
+    running: usize,
+    /// The turn of the send started last, until it says that it is on its
+    /// way over Tor, or ends: the line's next job waits for it, so the
+    /// friend's messages are sealed in the order they were written.
+    sealing: Option<u64>,
+    /// The job that runs is one that runs alone.
+    alone: bool,
+    /// The jobs behind them, oldest first.
     waiting: VecDeque<LineJob>,
+}
+
+impl Line {
+    /// Whether the line's oldest waiting job, `next`, may start now: always
+    /// when no job of the line runs; else only a friend's send, beside
+    /// sends that are all on their way over Tor, up to
+    /// [`SENDS_ON_THEIR_WAY`] at once.
+    fn turn_has_come(&self, next: &LineJob) -> bool {
+        self.running == 0
+            || (next.send.is_some()
+                && !self.alone
+                && self.sealing.is_none()
+                && self.running < SENDS_ON_THEIR_WAY)
+    }
+
+    /// The job of `turn` runs no more (`alone`: it ran alone).
+    fn end_turn(&mut self, turn: u64, alone: bool) {
+        self.running = self.running.saturating_sub(1);
+        if self.sealing == Some(turn) {
+            self.sealing = None;
+        }
+        if alone {
+            self.alone = false;
+        }
+    }
 }
 
 /// Starts the thread one job of a send line runs on.
@@ -1120,6 +1158,8 @@ struct LinesShared {
     lines: Mutex<HashMap<SendLine, Line>>,
     /// Told whenever a line has no job left.
     line_ended: Condvar,
+    /// Numbers the jobs' turns.
+    next_turn: AtomicU64,
     /// [`start_send_thread`] (tests inject one that fails).
     start_thread: StartThread,
 }
@@ -1132,10 +1172,10 @@ fn start_send_thread(turn: Box<dyn FnOnce() + Send>) -> io::Result<()> {
         .map(drop)
 }
 
-/// The send jobs, in lines ([`SendLine`]): a line's jobs run one at a time,
-/// in the order they were handed in, beside every other line's. A friend's
-/// sends, retries and cancels are one line, so a friend gets the messages
-/// in the order they were written; the groups' jobs are another.
+/// The send jobs, in lines ([`SendLine`]): a line's jobs start in the order
+/// they were handed in, beside every other line's. A friend's sends,
+/// retries and cancels are one line, so a friend gets the messages in the
+/// order they were written; the groups' jobs are another.
 ///
 /// Until 2026-11-23 one worker ran every send job, first in first out: a
 /// message to one friend waited until a send to another had ended, up to
@@ -1144,9 +1184,24 @@ fn start_send_thread(turn: Box<dyn FnOnce() + Send>) -> io::Result<()> {
 /// messages.rs, `enqueue_send`); the friend's send lock is per friend too
 /// (raven-core `PeerSendLock`).
 ///
+/// A friend's send starts once the send before it has ended, or earlier:
+/// once that one is sealed and on its way over Tor (ash says so on the
+/// send's own thread, `bridge::note_on_its_way`), up to
+/// [`SENDS_ON_THEIR_WAY`] at once. raven-node carries that many batches on
+/// one kept Tor link and answers each by itself, so each text of a burst
+/// is answered about one round trip after it was written, where it used to
+/// wait for the answer of every text before it. A send that starts while
+/// an earlier message has no answer yet takes that message along, before
+/// its own (ash `send_indexed_text`): whichever link reaches the friend
+/// brings the messages in the order they were written. The app engine has
+/// sent a burst this way since 2026-11-16 (raven-client
+/// `start_sends_locked`). Over any other way a send waits for the end of
+/// the one before it, and a retry, a cancel or a group's job runs alone.
+///
 /// Each job runs on a thread of its own, through [`run_job`], and its
-/// result goes to the UI as `Msg::Job` before the line's next job starts.
-/// A panic's answer names its job ([`SendTicket`]).
+/// result goes to the UI as `Msg::Job`. A send that starts beside another
+/// is told first (`Msg::SendStarted`), and a panic's answer names its job
+/// ([`SendTicket`]).
 pub(super) struct SendLines {
     shared: Arc<LinesShared>,
 }
@@ -1163,12 +1218,13 @@ impl SendLines {
                 tx,
                 lines: Mutex::new(HashMap::new()),
                 line_ended: Condvar::new(),
+                next_turn: AtomicU64::new(0),
                 start_thread,
             }),
         }
     }
 
-    /// Hands the job `ticket` names to its line: it runs after every job
+    /// Hands the job `ticket` names to its line: it starts after every job
     /// handed to that line before it, and waits for no other line's.
     pub(super) fn submit(
         &self,
@@ -1203,33 +1259,50 @@ impl SendLines {
     }
 }
 
-/// Starts `line`'s oldest waiting job on a thread of its own, unless a job
-/// of the line runs; a line with nothing left is forgotten. A job whose
-/// thread can't be started is answered as failed, and the one behind it is
-/// tried.
+/// Starts `line`'s oldest waiting job on a thread of its own when its turn
+/// has come ([`Line::turn_has_come`]); a line with nothing left is
+/// forgotten. A job whose thread can't be started is answered as failed,
+/// and the one behind it is tried.
 fn start_next(shared: &Arc<LinesShared>, lines: &mut HashMap<SendLine, Line>, line: &SendLine) {
     loop {
         let Some(entry) = lines.get_mut(line) else {
             return;
         };
-        if entry.running {
+        let Some(next) = entry.waiting.front() else {
+            if entry.running == 0 {
+                lines.remove(line);
+                shared.line_ended.notify_all();
+            }
+            return;
+        };
+        if !entry.turn_has_come(next) {
             return;
         }
         let Some(job) = entry.waiting.pop_front() else {
-            lines.remove(line);
-            shared.line_ended.notify_all();
             return;
         };
-        entry.running = true;
         let (name, send) = (job.name, job.send);
+        let turn = shared.next_turn.fetch_add(1, Ordering::Relaxed);
+        if let (true, Some(local_id)) = (entry.running > 0, send) {
+            // It starts beside another send of the friend's: the UI hears
+            // so before its answer can come.
+            let _ = shared.tx.send(Msg::SendStarted(local_id));
+        }
+        entry.running += 1;
+        match send {
+            Some(_) => entry.sealing = Some(turn),
+            None => entry.alone = true,
+        }
         // Nothing the thread's closure holds may take the lines' lock when
         // it is dropped: a start that fails drops it here, under that lock.
         let (theirs, their_line) = (Arc::clone(shared), line.clone());
-        let turn = Box::new(move || run_turn(&theirs, &their_line, job));
-        let Err(why) = (shared.start_thread)(turn) else {
+        let thread = Box::new(move || run_turn(&theirs, &their_line, turn, job));
+        let Err(why) = (shared.start_thread)(thread) else {
+            // A send that started holds the next one back until it is on
+            // its way; a job that runs alone, until it has ended.
             return;
         };
-        entry.running = false;
+        entry.end_turn(turn, send.is_none());
         let _ = shared.tx.send(Msg::Job(JobResult::Failed {
             job: name,
             plain: errors::Plain {
@@ -1244,12 +1317,28 @@ fn start_next(shared: &Arc<LinesShared>, lines: &mut HashMap<SendLine, Line>, li
     }
 }
 
-/// One job of `line`, on its own thread: its result goes to the UI, then
-/// the line's next job starts.
-fn run_turn(shared: &Arc<LinesShared>, line: &SendLine, job: LineJob) {
-    // However this thread ends, the line goes on.
-    let _turn = TurnEnd { shared, line };
+/// One job of `line`, on its own thread: its result goes to the UI, and
+/// the line goes on when it has ended, or, for a friend's send, as soon as
+/// it says that its message is on its way over Tor.
+fn run_turn(shared: &Arc<LinesShared>, line: &SendLine, turn: u64, job: LineJob) {
     let send = job.send;
+    // However this thread ends, the line goes on.
+    let _turn = TurnEnd {
+        shared,
+        line,
+        turn,
+        alone: send.is_none(),
+    };
+    // Dropped before the turn ends: a note the send never called goes
+    // with it.
+    let _on_its_way = send.map(|_| {
+        let (theirs, their_line) = (Arc::clone(shared), line.clone());
+        bridge::note_on_its_way(Box::new(move |over_tor| {
+            if over_tor {
+                on_its_way(&theirs, &their_line, turn);
+            }
+        }))
+    });
     let mut result = run_job(job.name, job.run);
     if let JobResult::Failed { ticket, .. } = &mut result {
         *ticket = Some(SendTicket {
@@ -1265,17 +1354,31 @@ fn run_turn(shared: &Arc<LinesShared>, line: &SendLine, job: LineJob) {
     }
 }
 
-/// Ends a job's turn when it is dropped: its line's next job starts.
+/// The send of `turn` is sealed and on its way over Tor: `line`'s next
+/// send may start beside it.
+fn on_its_way(shared: &Arc<LinesShared>, line: &SendLine, turn: u64) {
+    let mut lines = lock(&shared.lines);
+    match lines.get_mut(line) {
+        Some(entry) if entry.sealing == Some(turn) => entry.sealing = None,
+        _ => return,
+    }
+    start_next(shared, &mut lines, line);
+}
+
+/// Ends a job's turn when it is dropped: its line goes on.
 struct TurnEnd<'a> {
     shared: &'a Arc<LinesShared>,
     line: &'a SendLine,
+    turn: u64,
+    /// The job ran alone.
+    alone: bool,
 }
 
 impl Drop for TurnEnd<'_> {
     fn drop(&mut self) {
         let mut lines = lock(&self.shared.lines);
         if let Some(entry) = lines.get_mut(self.line) {
-            entry.running = false;
+            entry.end_turn(self.turn, self.alone);
         }
         start_next(self.shared, &mut lines, self.line);
     }
@@ -3112,6 +3215,206 @@ mod tests {
         let_go.send(()).expect("the first job waits");
         lines.join();
         assert_eq!(*lock(&said), ["ran already"]);
+    }
+
+    /// What the sends of a test said, in the order they said it.
+    type Said = Arc<Mutex<Vec<String>>>;
+
+    /// A friend's send that goes on step by step, each time its sender is
+    /// told: it starts, says that it is on its way (`over_tor`: over Tor),
+    /// and ends. It writes each step down.
+    fn stepping(
+        said: &Said,
+        name: &'static str,
+        over_tor: bool,
+    ) -> (Sender<()>, impl FnOnce() -> JobResult + Send + 'static) {
+        let (step, steps) = mpsc::channel::<()>();
+        let said = Arc::clone(said);
+        let job = move || {
+            let wait = Duration::from_secs(20);
+            lock(&said).push(format!("{name} starts"));
+            let _ = steps.recv_timeout(wait);
+            bridge::say_on_its_way(over_tor);
+            lock(&said).push(format!("{name} on its way"));
+            let _ = steps.recv_timeout(wait);
+            lock(&said).push(format!("{name} ends"));
+            JobResult::Managed(None)
+        };
+        (step, job)
+    }
+
+    /// Waits until a send has said `word`.
+    fn said_soon(said: &Said, word: &str) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !lock(said).iter().any(|w| w == word) {
+            assert!(Instant::now() < until, "never: {word}; {:?}", lock(said));
+            thread::sleep(ms(1));
+        }
+    }
+
+    /// After a while in which it could have, no send has said `word`.
+    fn not_said(said: &Said, word: &str) {
+        thread::sleep(ms(60));
+        assert!(!lock(said).iter().any(|w| w == word), "{:?}", lock(said));
+    }
+
+    /// The sends the UI was told started beside another, in that order.
+    fn started_beside(msgs: &[Msg]) -> Vec<u64> {
+        msgs.iter()
+            .filter_map(|msg| match msg {
+                Msg::SendStarted(local_id) => Some(*local_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_friends_next_send_starts_once_the_one_before_it_is_on_its_way_over_tor() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        let alice = SendLine::friend("aa");
+        let said: Said = Arc::default();
+        let mut step = Vec::new();
+        for (n, name) in [(1, "s1"), (2, "s2"), (3, "s3"), (4, "s4")] {
+            let (go, job) = stepping(&said, name, true);
+            lines.submit(send_in(&alice, n), JobName::Send, job);
+            step.push(go);
+        }
+        // A retry behind them runs alone, and a send behind the retry
+        // waits for it.
+        let (retry_go, retry) = stepping(&said, "retry", true);
+        lines.submit(job_in(&alice), JobName::Retry, retry);
+        let (s5_go, s5) = stepping(&said, "s5", true);
+        lines.submit(send_in(&alice, 5), JobName::Send, s5);
+        let go = |send: usize| step[send - 1].send(()).expect("the send waits");
+
+        // Sealed and on its way over Tor: the next one starts beside it,
+        // and not before.
+        said_soon(&said, "s1 starts");
+        not_said(&said, "s2 starts");
+        go(1);
+        said_soon(&said, "s2 starts");
+        // The second is not on its way yet: the third waits for that.
+        not_said(&said, "s3 starts");
+        go(2);
+        said_soon(&said, "s3 starts");
+        // Three are on their way: the fourth waits until one has ended.
+        go(3);
+        said_soon(&said, "s3 on its way");
+        assert_eq!(SENDS_ON_THEIR_WAY, 3);
+        not_said(&said, "s4 starts");
+        go(1);
+        said_soon(&said, "s4 starts");
+        // The retry starts beside nothing: only once every send has ended.
+        go(4);
+        said_soon(&said, "s4 on its way");
+        go(2);
+        go(3);
+        said_soon(&said, "s3 ends");
+        not_said(&said, "retry starts");
+        go(4);
+        said_soon(&said, "retry starts");
+        // And nothing starts beside the retry: not when another send is
+        // asked for while it runs, and whatever the retry says.
+        let (s6_go, s6) = stepping(&said, "s6", true);
+        lines.submit(send_in(&alice, 6), JobName::Send, s6);
+        not_said(&said, "s5 starts");
+        retry_go.send(()).expect("the retry waits");
+        said_soon(&said, "retry on its way");
+        not_said(&said, "s5 starts");
+        retry_go.send(()).expect("the retry waits");
+        said_soon(&said, "s5 starts");
+        // After the retry a send starts beside a send again.
+        not_said(&said, "s6 starts");
+        s5_go.send(()).expect("the send waits");
+        said_soon(&said, "s6 starts");
+        for go in [&s5_go, &s6_go, &s6_go] {
+            go.send(()).expect("the send waits");
+        }
+        lines.join();
+
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        // The UI heard of each send that started beside another, before
+        // any answer of that send: not of the first, the retry, or the
+        // send that started with nothing running.
+        assert_eq!(started_beside(&msgs), [2, 3, 4, 6]);
+        let answers = msgs
+            .iter()
+            .filter(|msg| matches!(msg, Msg::Job(JobResult::Managed(None))))
+            .count();
+        assert_eq!((answers, msgs.len()), (7, 11), "{msgs:?}");
+        let order: Vec<String> = lock(&said)
+            .iter()
+            .filter(|word| word.ends_with("starts"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "s1 starts",
+                "s2 starts",
+                "s3 starts",
+                "s4 starts",
+                "retry starts",
+                "s5 starts",
+                "s6 starts"
+            ]
+        );
+    }
+
+    #[test]
+    fn over_any_other_way_a_send_waits_for_the_end_of_the_one_before_it() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        let alice = SendLine::friend("aa");
+        let said: Said = Arc::default();
+        let (s1_go, s1) = stepping(&said, "s1", false);
+        let (s2_go, s2) = stepping(&said, "s2", false);
+        lines.submit(send_in(&alice, 1), JobName::Send, s1);
+        lines.submit(send_in(&alice, 2), JobName::Send, s2);
+        // On its way, but not over Tor: each dial is a link of its own.
+        s1_go.send(()).expect("the send waits");
+        said_soon(&said, "s1 on its way");
+        not_said(&said, "s2 starts");
+        s1_go.send(()).expect("the send waits");
+        said_soon(&said, "s2 starts");
+        s2_go.send(()).expect("the send waits");
+        s2_go.send(()).expect("the send waits");
+        lines.join();
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(started_beside(&msgs), [0u64; 0]);
+        assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn a_send_that_panics_beside_another_names_itself_and_lets_the_next_start() {
+        let (tx, rx) = mpsc::channel();
+        let lines = SendLines::new(tx);
+        let alice = SendLine::friend("aa");
+        let said: Said = Arc::default();
+        let (s1_go, s1) = stepping(&said, "s1", true);
+        lines.submit(send_in(&alice, 1), JobName::Send, s1);
+        // The second panics before it is on its way: the third need not
+        // wait for a word that never comes.
+        lines.submit(send_in(&alice, 2), JobName::Send, || {
+            panic!("a job panics (expected in this test)")
+        });
+        let (s3_go, s3) = stepping(&said, "s3", true);
+        lines.submit(send_in(&alice, 3), JobName::Send, s3);
+        s1_go.send(()).expect("the send waits");
+        said_soon(&said, "s3 starts");
+        assert!(!lock(&said).iter().any(|w| w == "s1 ends"));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Msg::SendStarted(2))
+        );
+        lines_answer(&rx, &send_in(&alice, 2), JobName::Send, "a job panics");
+        assert_eq!(rx.try_recv(), Ok(Msg::SendStarted(3)));
+        for go in [&s1_go, &s3_go, &s3_go] {
+            go.send(()).expect("the send waits");
+        }
+        lines.join();
+        assert_eq!(rx.try_iter().count(), 2);
     }
 
     /// The next answer is a failure of the job `ticket` names, with `why`

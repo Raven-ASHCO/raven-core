@@ -454,12 +454,12 @@ fn tell_own_id(mid: &[u8; 16]) {
     }
 }
 
-/// What the app engine asks to be told once, on this thread: this send's
-/// own message is sealed and staged, the friend's send lock is let go, and
-/// the message's dial begins ([`SendLockHold::around`]); `true` when it goes
-/// over Tor. From this word on the engine's next send to the same friend
-/// may be sealed behind it: over Tor raven-node carries both on one kept
-/// link, each answered about one round trip after it was written
+/// What the app engine and the terminal app ask to be told once, on this
+/// thread: this send's own message is sealed and staged, the friend's send
+/// lock is let go, and the message's dial begins ([`SendLockHold::around`]);
+/// `true` when it goes over Tor. From this word on their next send to the
+/// same friend may be sealed behind it: over Tor raven-node carries both on
+/// one kept link, each answered about one round trip after it was written
 /// (raven-node `onion/warm.rs`, pipelining), where a burst used to cost one
 /// round trip more for every message before it. The next send takes this
 /// message along, before its own, as it takes every earlier message of the
@@ -474,18 +474,17 @@ pub(super) type OnItsWayNote = Box<dyn FnOnce(bool)>;
 
 thread_local! {
     /// Per thread, as a send runs on its caller's thread. No terminal
-    /// command sets one.
+    /// command sets one; the terminal app does, for a friend's send
+    /// (tui/workers.rs, `SendLines`).
     static ON_ITS_WAY_NOTE: std::cell::RefCell<Option<OnItsWayNote>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Holds this thread's note for one send (the engine,
-/// `engine_bridge::note_on_its_way`): a note the send never called goes with
-/// it.
-#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+/// `engine_bridge::note_on_its_way`; the terminal app, tui/bridge.rs's):
+/// a note the send never called goes with it.
 pub(super) struct OnItsWayGuard(());
 
-#[cfg_attr(not(feature = "engine"), allow(dead_code))]
 impl OnItsWayGuard {
     pub(super) fn set(note: OnItsWayNote) -> Self {
         ON_ITS_WAY_NOTE.with(|slot| *slot.borrow_mut() = Some(note));
@@ -507,6 +506,13 @@ fn tell_on_its_way(over_tor: bool) {
     if let Some(note) = note {
         note(over_tor);
     }
+}
+
+/// [`tell_on_its_way`], as a send says it: for the tests of what the
+/// terminal app does with the word (tui/workers.rs).
+#[cfg(test)]
+pub(super) fn tell_on_its_way_for_tests(over_tor: bool) {
+    tell_on_its_way(over_tor);
 }
 
 thread_local! {

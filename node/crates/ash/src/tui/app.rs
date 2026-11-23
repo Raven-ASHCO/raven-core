@@ -2934,6 +2934,10 @@ pub(super) enum Msg {
     Stderr(String),
     /// A worker finished a job.
     Job(JobResult),
+    /// The friend send with this number started beside another send to the
+    /// same friend that is on its way over Tor (workers.rs's `SendLines`):
+    /// it runs from now on, though it is not the first of its line.
+    SendStarted(u64),
     /// What the poller found.
     Poll(PollUpdate),
     /// SIGTERM or SIGHUP (Windows: the console closing, Ctrl+Break).
@@ -3401,6 +3405,10 @@ pub(super) struct App {
     /// The send lines' jobs not answered yet, in the order they were asked
     /// for. The first one of each line runs.
     send_queue: Vec<SendTicket>,
+    /// The friend sends among them that run though they are not the first
+    /// of their line (`Msg::SendStarted`): up to three of a friend's
+    /// messages are on their way over Tor at once.
+    sends_beside: HashSet<u64>,
     /// raven-node's outbox items by message id (lower case), as last listed.
     outbox: HashMap<String, OutboxItem>,
     /// How messages came and went, by message id (lower case), as
@@ -3569,6 +3577,7 @@ impl App {
             pending: Vec::new(),
             next_send: 1,
             send_queue: Vec::new(),
+            sends_beside: HashSet::new(),
             outbox: HashMap::new(),
             paths: node::Paths::default(),
             written: HashSet::new(),
@@ -4124,12 +4133,12 @@ impl App {
     }
 
     /// Where the send job of `pending` is: the first job of each send line
-    /// runs, so it waits only for the jobs asked for before it in its own
-    /// friend's line.
+    /// runs, and a friend's send that started beside it, so a send waits
+    /// only for jobs asked for before it in its own friend's line.
     fn job_state(&self, pending: Option<&PendingSend>) -> JobState {
         match pending {
             Some(send) if send.outcome.is_none() => match self.asked_send(send.local_id) {
-                Some(at) if self.first_of_its_line(at) => JobState::Running,
+                Some(at) if self.runs(at) => JobState::Running,
                 Some(_) => JobState::Queued,
                 None => JobState::Done,
             },
@@ -4144,6 +4153,24 @@ impl App {
         !self.send_queue[..at]
             .iter()
             .any(|asked| asked.line == *line)
+    }
+
+    /// Whether the job at `at` of those asked for runs now: the first one
+    /// of its line, or a friend's send that started beside it.
+    fn runs(&self, at: usize) -> bool {
+        self.first_of_its_line(at)
+            || self.send_queue[at]
+                .send
+                .is_some_and(|local_id| self.sends_beside.contains(&local_id))
+    }
+
+    /// Friend send `local_id` started beside another send to the same
+    /// friend: it reads Connecting from now on, not Waiting to send.
+    fn send_started(&mut self, local_id: u64) {
+        if self.asked_send(local_id).is_some() && self.sends_beside.insert(local_id) {
+            self.ticks_stale = true;
+            self.dirty = true;
+        }
     }
 
     /// Where friend send `local_id` is among the jobs asked for and not
@@ -4481,7 +4508,8 @@ impl App {
     }
 
     /// The friend (a key, lower case) whose send runs now: of the sends
-    /// that run beside each other, the one asked for first.
+    /// that run beside each other, the one asked for first (a send that
+    /// started beside another always has that one before it).
     pub(super) fn sending_to(&self) -> Option<&str> {
         (0..self.send_queue.len())
             .filter(|at| self.first_of_its_line(*at))
@@ -4562,6 +4590,10 @@ impl App {
             }
             Msg::Job(result) => {
                 self.on_job(result);
+                Vec::new()
+            }
+            Msg::SendStarted(local_id) => {
+                self.send_started(local_id);
                 Vec::new()
             }
             Msg::Poll(update) => {
@@ -5919,7 +5951,11 @@ impl App {
                 self.send_queue.iter().position(|asked| asked.line == line)
             }
         }?;
-        self.send_queue.remove(at).send
+        let send = self.send_queue.remove(at).send;
+        if let Some(local_id) = send {
+            self.sends_beside.remove(&local_id);
+        }
+        send
     }
 
     /// Asks for a start by itself (OD-3), once the vault check has answered.
@@ -13862,6 +13898,78 @@ mod tests {
         );
         assert_eq!(ticks_of(&app, 2).last(), Some(&Tick::Connecting));
         assert_eq!(app.send_queue, [send_asked(&friend_2, Some(six))]);
+    }
+
+    #[test]
+    fn a_send_that_started_beside_another_runs_and_any_of_them_answers_first() {
+        let mut app = composing(&[]);
+        testkit::send(&mut app, testkit::node_up());
+        let (one, _) = testkit::type_and_send(&mut app, "one").expect("a send");
+        let (two, _) = testkit::type_and_send(&mut app, "two").expect("a send");
+        let (three, _) = testkit::type_and_send(&mut app, "three").expect("a send");
+        let waits = Tick::WaitingToSend;
+        assert_eq!(
+            ticks_of(&app, 1),
+            [Tick::Connecting, waits.clone(), waits.clone()]
+        );
+        // The first is on its way over Tor: the second started beside it.
+        app.take_dirty();
+        testkit::send(&mut app, Msg::SendStarted(two));
+        assert_eq!(
+            ticks_of(&app, 1),
+            [Tick::Connecting, Tick::Connecting, waits.clone()]
+        );
+        assert!(app.take_dirty(), "the screen follows");
+        // Said twice, or of a send this app never asked for: nothing.
+        testkit::send(&mut app, Msg::SendStarted(two));
+        testkit::send(&mut app, Msg::SendStarted(two + 100));
+        assert!(!app.take_dirty());
+        assert_eq!(app.sends_beside, HashSet::from([two]));
+        // The second is answered before the first: the first still runs,
+        // and the third still waits for its turn.
+        testkit::send(
+            &mut app,
+            testkit::sent(two, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        assert_eq!(
+            ticks_of(&app, 1),
+            [Tick::Connecting, Tick::Delivered, waits.clone()]
+        );
+        assert!(app.sends_beside.is_empty());
+        assert_eq!(app.sending_to(), Some(key_of(1).as_str()));
+        // A word that comes after its send's answer changes nothing.
+        testkit::send(&mut app, Msg::SendStarted(two));
+        assert!(app.sends_beside.is_empty());
+        testkit::send(&mut app, Msg::SendStarted(three));
+        testkit::send(
+            &mut app,
+            testkit::sent(one, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        assert_eq!(
+            ticks_of(&app, 1),
+            [Tick::Delivered, Tick::Delivered, Tick::Connecting]
+        );
+        // A send that ran beside another and panicked is the one not sent.
+        let (four, _) = testkit::type_and_send(&mut app, "four").expect("a send");
+        testkit::send(&mut app, Msg::SendStarted(four));
+        testkit::send(
+            &mut app,
+            Msg::Job(JobResult::Failed {
+                job: JobName::Send,
+                plain: errors::explain_panic("boom", ""),
+                ticket: Some(send_asked(&SendLine::friend(&key_of(1)), Some(four))),
+            }),
+        );
+        assert_eq!(ticks_of(&app, 1)[2..], [Tick::Connecting, Tick::NotSent]);
+        // The third, told of while it waited, is kept until its answer.
+        assert_eq!(app.sends_beside, HashSet::from([three]));
+        testkit::send(
+            &mut app,
+            testkit::sent(three, testkit::delivered_to("192.168.1.11:7420")),
+        );
+        assert!(app.sends_beside.is_empty());
+        assert!(app.send_queue.is_empty());
+        assert_eq!(app.jobs_in_flight.send, 0);
     }
 
     #[test]
