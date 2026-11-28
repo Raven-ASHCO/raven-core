@@ -16194,8 +16194,18 @@ fn learned_lan_port(p: &Profile, other: &Profile) -> Option<u64> {
 /// one-machine lab's network, told under `RAVEN_LAB_LAN_ADDR_LOOPBACK=1`),
 /// which the other keeps, marked as told by
 /// the friend's own authenticated link, because it is on one of its own
-/// networks (the marking: learned_routes' unit tests). The next message
-/// each way goes LAN direct, not over Tor.
+/// networks (the marking: learned_routes' unit tests).
+///
+/// A's next message dials that address at once, in a race with Tor: an
+/// address that was only told gives Tor no later start (frozen §9 of the
+/// onion carrier: B was on no LAN link here yet), so the message goes the
+/// way that answers first. That is LAN direct, or the Tor link A's send
+/// kept a moment ago, whose check is answered at once (a kept link carries
+/// the next batch within `onion::warm::WARM_IDLE` of its last one; speed
+/// first: the message leaves at once). The race's LAN check is an
+/// authenticated LAN link, so each has now seen the other on the LAN: A's
+/// messages after that one, and B's own first message, go LAN direct, not
+/// over Tor.
 #[test]
 #[ignore = "multi-process harness: cargo build -p ash first, then run with --ignored"]
 fn c94_friends_reached_only_over_tor_move_to_lan_direct_after_the_hint() {
@@ -16268,8 +16278,37 @@ fn c94_friends_reached_only_over_tor_move_to_lan_direct_after_the_hint() {
             logs()
         );
     }
+    // A's first message after the hint: delivered once, by one of the two
+    // ways the race allows (the doc above says why both are right), and the
+    // address B told was dialled in that race whichever way won.
+    let text = "c94 a to b after the hint";
+    let first = verbose_send(&a, "bob", text);
+    assert_delivered("tg to bob after the hint", &first.out);
+    assert!(
+        matches!(first.carrier.as_str(), "lan_dial" | "onion_dial"),
+        "{text}: neither LAN direct nor the kept Tor link:\n{}\n{}",
+        first.out.all(),
+        logs()
+    );
+    assert!(
+        first
+            .out
+            .all()
+            .contains(&format!("lan_dial {} started ", b_svc.lan_dial)),
+        "{text}: the LAN address b told was not dialled:\n{}\n{}",
+        first.out.all(),
+        logs()
+    );
+    assert_eq!(b.inbox().matches(text).count(), 1, "exactly once");
+    eprintln!(
+        "C94: the first message after the hint went by {} in {:?}",
+        first.carrier, first.took
+    );
+    // From the next message on, and for B's own first message: LAN direct.
     for (from, to, tag, text) in [
-        (&a, &b, "bob", "c94 a to b on the lan"),
+        (&a, &b, "bob", "c94 a to b on the lan, message 2"),
+        (&a, &b, "bob", "c94 a to b on the lan, message 3"),
+        (&a, &b, "bob", "c94 a to b on the lan, message 4"),
         (&b, &a, "alice", "c94 b to a on the lan"),
     ] {
         let sent = from.raven_with(
