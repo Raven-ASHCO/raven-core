@@ -2769,6 +2769,55 @@ async fn a_batch_riding_when_the_route_hints_are_forgotten_finishes_once_on_its_
     crate::hints::forget_told(f._b.path());
 }
 
+/// Review L4 of d97be07: a batch's dial reads what this profile holds of
+/// the friend's route hints (a file loaded, unsealed and parsed off the
+/// runtime) only when a link is kept for the friend, and a fresh link reads
+/// it only when its hello read none and none came on it. A first send
+/// reads it once (its message, which finds the check's link kept: the
+/// check's hello asked, and Bob told), a warm send twice (its check and its
+/// message, as before), a message on a fresh link with the hints held at
+/// its hello not at all. Before: three, two and two.
+#[tokio::test(start_paused = true)]
+async fn a_dial_reads_the_friends_route_hints_only_for_a_kept_link() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let (pool, _gate) = test_pool(warm::LIMITS);
+    let reads = super::hint_reads_for_test;
+    let before = reads();
+    assert_eq!(f.program_sends(pool, "first").await.0, 1);
+    assert_eq!(reads() - before, 1, "a first send");
+    assert_eq!((f.connects(), pool.len()), (1, 1));
+    let before = reads();
+    assert_eq!(f.program_sends(pool, "warm").await.0, 1);
+    assert_eq!(reads() - before, 2, "a warm send");
+    assert_eq!((f.connects(), pool.len()), (1, 1));
+    pool.flush();
+    let sealed = seal_as(f.a.path(), &f.alice, &f.key_ab, "alone", true);
+    let before = reads();
+    let replies = f
+        .program_dials(pool, ONION_WAITS, std::slice::from_ref(&sealed))
+        .await
+        .expect("delivered");
+    assert_eq!(f.acked(&replies), [message_id(&sealed)]);
+    assert_eq!(reads() - before, 0, "a message on a fresh link");
+    assert_eq!((f.connects(), pool.len()), (2, 1), "kept");
+    assert_eq!(inbox(f._b.path()), ["first", "warm", "alone"]);
+    pool.flush();
+    crate::hints::forget_told(f.a.path());
+    crate::hints::forget_told(f._b.path());
+}
+
 /// A batch whose reply wait ran out never leaves its link kept: not a fresh
 /// link (its read may have stopped part way through a frame), nor a kept
 /// one (its reply may still come, and would be taken for the next batch's).

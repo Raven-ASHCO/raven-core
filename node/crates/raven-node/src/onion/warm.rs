@@ -406,6 +406,16 @@ impl WarmPool {
         self.lock().failed.retain(|(id, _)| id != hs_id);
     }
 
+    /// Is a link kept for `key` that [`Self::checkout`] would look at (one
+    /// not marked forgotten)? A batch's dial reads what this profile holds
+    /// of the friend's route hints, a file read, only then.
+    pub(crate) fn keeps(&self, key: &WarmKey) -> bool {
+        self.lock()
+            .links
+            .iter()
+            .any(|l| l.key == *key && !l.hints_forgotten)
+    }
+
     /// A share of `key`'s kept link for a batch of `more` frames, when one
     /// more may ride it now ([`Lease`]; the link stays in the pool). `None`:
     /// none is kept, or it takes no batch now: busy with

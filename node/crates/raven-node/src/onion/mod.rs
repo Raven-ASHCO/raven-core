@@ -2225,8 +2225,15 @@ async fn warm_dial(
     progress: &mut DialProgress,
 ) -> Result<(), String> {
     let began = tokio::time::Instant::now();
-    let held = holds_hints(data_dir, expected).await;
-    if let Some(lease) = pool.checkout(key, frames.len(), held) {
+    // What this profile holds of the friend's route hints is read for a
+    // link kept for it alone: a fresh link's hello reads it itself.
+    let lease = if pool.keeps(key) {
+        let held = holds_hints(data_dir, expected).await;
+        pool.checkout(key, frames.len(), held)
+    } else {
+        None
+    };
+    if let Some(lease) = lease {
         match warm::ride(lease, expected, frames, progress).await {
             Ok(()) => return Ok(()),
             Err(warm::Rode::Refused(e)) => return Err(e),
@@ -2285,10 +2292,25 @@ async fn warm_dial(
 /// ([`crate::hints::holds_no_hints`]: one file read, off the runtime)? A
 /// read that could not run says none.
 async fn holds_hints(data_dir: &Path, contact: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    HINT_READS.with(|n| n.set(n.get() + 1));
     let (dd, contact) = (data_dir.to_path_buf(), *contact);
     internet_direct::blocking(move || Ok(!crate::hints::holds_no_hints(&dd, &contact)))
         .await
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`holds_hints`] calls on this thread (a `#[tokio::test]` on the
+    /// paused clock runs its dials on it).
+    static HINT_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How often [`holds_hints`] ran on this thread.
+#[cfg(test)]
+fn hint_reads_for_test() -> u32 {
+    HINT_READS.with(std::cell::Cell::get)
 }
 
 /// The warm gate is shut: nothing is probed or warmed (speed design M2, M3).
