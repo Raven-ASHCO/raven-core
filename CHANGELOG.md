@@ -115,6 +115,26 @@ independent review.
   only Tor reaches could wait a minute, or up to 30 minutes after the last check there.
 - On the iPhone, the short mail check when the app opens no longer cuts the node's own fetch: mail
   that needs a new Tor connection arrives when that fetch ends, not a minute or more later.
+- When Raven pauses or stops while a mail check still waits for a mail friend that does not answer
+  (the iPhone app pausing it, for one), the stop now ends that wait and the engine stops cleanly.
+  Before, the wait went on after the stop and failed inside the engine (a panic the engine caught;
+  a build that ends the program on a panic would have closed the app). The stop is not taken for
+  the friend's failure: the next start asks again at once, and a send, photo, update notice or
+  session renewal that the stop cut short is tried again without an extra wait.
+- A message left with a mail friend is no longer taken for one that never left this computer when
+  the friend took it but no answer came back (the connection closed or broke first, or the answer
+  came too late): the friend may hold it. The next try leaves it with the friend again, and if she
+  kept it, her answer says so. Before, cancelling it did not say the contact may have it anyway,
+  and when its time ran out Raven said it never left this computer.
+- A try over Bluetooth nearby, peer-to-peer, the Internet directly or Tor now counts what comes
+  before the connection against its own time (40 seconds, over Tor 75): its look in the contact
+  book, a Bluetooth try's wait for its link and a peer-to-peer try's address lookups. Before, that
+  time began only after them, so Raven's outer limit (45 seconds, over Tor 80) could end the try
+  first and lose what it knew: a message the contact or a mail friend had already taken waited for
+  the next try, and one a friend had not got was taken for one she may hold.
+- A message whose first try failed is no longer said to have never left this computer when Raven's
+  stop cut a later try while it went to the contact (the iPhone app pausing the engine, for one):
+  the contact may have it.
 - The iPhone's background refresh asks every mail friend, also one that had nothing just before the
   app went to the background.
 - A message to a friend whose Tor connection died without notice gets a new connection after 6

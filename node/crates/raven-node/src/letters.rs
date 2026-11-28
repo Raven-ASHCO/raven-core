@@ -350,6 +350,9 @@ fn redact(e: &str) -> &str {
 /// `capable` that does not hold them, without any lock but the book's;
 /// record the answers (and, for a LETTER, the route records' custodians:
 /// "left with a friend"). The messages whose letter a custodian now holds.
+/// A letter that missed its custodians waits for its next round, unless
+/// the node's stop ended an offer (service_life.rs): then it waits for no
+/// backoff.
 fn place(
     data_dir: &Path,
     peer: &[u8; 32],
@@ -372,6 +375,9 @@ fn place(
     }
     let mut answers: Vec<([u8; 32], [u8; 32], CustodyCode)> = Vec::new();
     let mut lost: Vec<[u8; 32]> = Vec::new();
+    // The node's stop ended an offer's dial or came before it
+    // (service_life.rs): no round the letters missed.
+    let mut stopped = false;
     for (custodian, offer) in capable {
         let todo: Vec<&letter_deposits::LetterDeposit> = due
             .iter()
@@ -414,6 +420,7 @@ fn place(
                     }
                 }
                 Err(e) => {
+                    stopped |= crate::service_life::is_stopped(&e);
                     if dial_error_code(&e) == crate::outbox::code::PEER_REFUSED {
                         crate::custody::strike(custodian);
                     }
@@ -440,10 +447,10 @@ fn place(
                 }
             }
             let target = keys.len().min(MAX_LETTER_CARRIERS);
-            if row.held_by.len() < target {
-                row.end_round(wall);
-            } else {
+            if row.held_by.len() >= target {
                 row.tries = 0;
+            } else if !stopped {
+                row.end_round(wall);
             }
         }
         // A letter forgotten while it was being offered (the fetcher

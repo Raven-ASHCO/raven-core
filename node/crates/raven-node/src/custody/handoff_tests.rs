@@ -114,6 +114,8 @@ struct Net {
     callers: Vec<Caller>,
     down: Mutex<HashSet<String>>,
     closing: Mutex<HashSet<String>>,
+    /// Nodes a dial to which the node's stop ends (service_life.rs).
+    stopping: Mutex<HashSet<String>>,
     /// (the data dir whose send lock is checked, its peer) per dial.
     lock_probe: Mutex<Option<(PathBuf, [u8; 32])>>,
     probed: AtomicUsize,
@@ -152,6 +154,9 @@ impl Dialer for Net {
             return Err(
                 "LAN_DIAL_PEER_CLOSED: the peer closed the connection without replying".into(),
             );
+        }
+        if self.stopping.lock().unwrap().contains(expected) {
+            return Err(crate::service_life::STOPPED.into());
         }
         let node = self
             .nodes
@@ -278,6 +283,7 @@ impl World {
                 .collect(),
             down: Mutex::new([hex::encode(keys[A]), hex::encode(keys[B])].into()),
             closing: Mutex::new(HashSet::new()),
+            stopping: Mutex::new(HashSet::new()),
             lock_probe: Mutex::new(None),
             probed: AtomicUsize::new(0),
             held_dials: AtomicUsize::new(0),
@@ -494,7 +500,7 @@ impl World {
             lan: true,
             kick: &|_| {},
         };
-        fetch_pass_with(shared, dir, &self.ids[n], at, wall, &mut io)
+        fetch_pass_with(shared, dir, &self.ids[n], at, wall, &mut io).inbox_changed
     }
 
     /// One forward pass of custodian `n` on `shared` at `at` / `wall`.
@@ -1077,6 +1083,40 @@ fn fw3_three_closed_links_park_handoff_at_the_next_hop_only() {
     lock_of(&s1).network_changed(last);
     assert_eq!(w.forward(F1, &s1, last, wall).dials, 0, "parked");
     assert_eq!(w.forward_rows(F1, wall).len(), 1, "the row waits");
+}
+
+/// The node's stop ends the forwarder's dial to the next hop
+/// (service_life.rs): no strike and no retry wait for the hop, the row
+/// waits as it was (no try counted), the pass says how many rows it keeps,
+/// and the next node's pass dials at once.
+#[test]
+fn fw10_a_dial_the_stop_ends_is_no_failure_of_the_next_hop() {
+    if !lab_backends() {
+        return;
+    }
+    let _g = Gates::on(true);
+    let (w, s1) = forwarded(0x9b);
+    let f2 = w.keys[F2];
+    w.net.stopping.lock().unwrap().insert(hex::encode(f2));
+    let (t0, wall) = (Instant::now(), now());
+    let pass = w.forward(F1, &s1, t0, wall);
+    assert!(pass.stopped);
+    assert_eq!((pass.dials, pass.handed, pass.kept), (1, 0, 1));
+    let s = lock_of(&s1);
+    assert!(s.strikes.is_empty() && s.parked.is_empty());
+    assert!(
+        !s.forward_wait.contains_key(&f2),
+        "a retry wait for the hop"
+    );
+    drop(s);
+    assert_eq!(w.forward_rows(F1, wall), [(f2, 0)], "a try counted");
+    // The next node: the row goes at once (Bob has not registered: it
+    // waits for his tag, as fw2).
+    w.net.stopping.lock().unwrap().clear();
+    let pass = w.forward(F1, &s1, t0, wall);
+    assert!(!pass.stopped);
+    assert_eq!((pass.dials, pass.kept), (1, 1));
+    assert_eq!(w.forward_rows(F1, wall + 90_000)[0].1, 1, "one try");
 }
 
 /// fw5: the handoff gate closed: no dial and no file, even with rows.

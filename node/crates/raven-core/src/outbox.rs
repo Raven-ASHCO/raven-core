@@ -395,6 +395,16 @@ pub fn send_lock_busy(err: &str) -> bool {
     err.contains("database is locked") || err.contains("database is busy")
 }
 
+/// The code of raven-node's dials once its service stops: the stop ended the
+/// dial on the way, or came before it began.
+pub const NODE_STOPPING: &str = "NODE_STOPPING";
+
+/// True when a dial's error is [`NODE_STOPPING`]: no answer of the contact's
+/// and no failure of its, only the end of this node's run.
+pub fn node_stopping(err: &str) -> bool {
+    err.contains(NODE_STOPPING)
+}
+
 // ── ACK acceptance and history ───────────────────────────────────────────────
 
 /// Start of the error [`finish_outbound_delivered`] returns when the ACK that
@@ -1073,11 +1083,14 @@ pub struct ObjectRoutes {
     /// (awaiting an ACK). Cleared by the first real write ([`set_object_unsent`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub unsent: bool,
-    /// A carrier wrote it and the contact read it, although the store still
-    /// holds it as prepared: the contact took the frames and refused them (a
-    /// clock apart, a removed or blocked contact). Never cleared: when its
-    /// time runs out it did not "never leave this computer" (review
-    /// C-time-deadlines-1). Set by [`set_object_written`].
+    /// A carrier wrote it, or may have, although the store still holds it as
+    /// prepared: the contact took the frames and refused them (a clock
+    /// apart, a removed or blocked contact), or a dial that carried it ended
+    /// with no word on it (raven-node: a friend's dial that took it and gave
+    /// no answer for it, or failed once its frames began to go out; a dial
+    /// the node's stop ended). Never cleared: when its time runs out it did
+    /// not "never leave this computer" (review C-time-deadlines-1). Set by
+    /// [`set_object_written`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub written: bool,
     /// Friend custody: custodians (hex keys) that answered STORED/DUPLICATE
@@ -1631,8 +1644,8 @@ pub fn set_object_unsent(
     })
 }
 
-/// `message_id` was written by a carrier and read by the contact, which
-/// refused it, while the store keeps it prepared (see
+/// `message_id` was written by a carrier (read by the contact, which refused
+/// it), or may have been, while the store keeps it prepared (see
 /// [`ObjectRoutes::written`]). A message without a record gets a bare one
 /// (LAN from the contact book, no routes, no custody: what no record plans);
 /// a caller that knows its send's carrier choice records that first.

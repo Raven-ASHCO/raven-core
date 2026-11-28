@@ -267,8 +267,9 @@ impl Queue {
             // round counted in the step's first lock whose PairInit was never
             // created was given back (run_renewal_step). Only a busy lock in
             // the step's own failure bookkeeping leaves its round counted:
-            // the retry then waits out the cooldown.
-            Some(Err(e)) if send_lock_busy(&e) => {
+            // the retry then waits out the cooldown. The node stopping on the
+            // way is not the contact either (service_life.rs): the same.
+            Some(Err(e)) if send_lock_busy(&e) || crate::service_life::is_stopped(&e) => {
                 self.retry(peer, now + LOCK_BUSY_RETRY);
                 return effect;
             }
@@ -438,6 +439,11 @@ pub async fn run_renewer() -> Result<(), String> {
         session_renewal_live_enabled(),
         |peer, lapsed| async move {
             let ctx = crate::outbox::attempt_ctx()?;
+            // The node is stopping (service_life.rs): no step begins; the
+            // next node's renewer steps the contact.
+            if ctx.dialer.stopping() {
+                return Some(Err(crate::service_life::STOPPED_FIRST.into()));
+            }
             Some(
                 tokio::task::spawn_blocking(move || renew_peer(&ctx, &peer, lapsed))
                     .await
@@ -895,6 +901,31 @@ mod tests {
             r.lock().started.is_empty(),
             "nothing was renewed or counted"
         );
+        task.abort();
+    }
+
+    /// The node stopped on the way (service_life.rs): the contact did not
+    /// answer, so the same quick retry as a busy lock, and the contact is
+    /// kept (not dropped as after a store error); nothing is counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_on_the_way_retries_without_counting() {
+        let stopped = [0xE3; 32];
+        let r = Arc::new(Renewer::new());
+        let (calls, task) = spawn_renewer(&r, no_kick, move |_, n, _| match n {
+            1 => Some(Err(crate::service_life::STOPPED.into())),
+            _ => Some(Ok(RenewStep::NotDue {
+                recheck_at_ms: None,
+            })),
+        })
+        .await;
+        let t0 = Instant::now();
+        r.note(&stopped);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            times(&calls, &stopped),
+            [t0 + SETTLE, t0 + SETTLE + LOCK_BUSY_RETRY]
+        );
+        assert!(r.lock().started.is_empty(), "something was counted");
         task.abort();
     }
 

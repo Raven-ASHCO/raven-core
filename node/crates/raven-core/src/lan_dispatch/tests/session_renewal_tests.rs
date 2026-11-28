@@ -170,6 +170,7 @@ impl Pair {
             before_pair_init: None,
             locks: 0,
             busy_locks: Vec::new(),
+            stop_from: None,
         }
     }
 
@@ -306,6 +307,9 @@ struct RenewLink<'a> {
     /// lock busy (an `ash send` to the contact holds it past the wait).
     locks: usize,
     busy_locks: Vec<usize>,
+    /// From this dial on (1-based), every dial ends as one the node's stop
+    /// ended (raven-node's service life).
+    stop_from: Option<usize>,
 }
 
 impl ResetIo for RenewLink<'_> {
@@ -324,6 +328,12 @@ impl ResetIo for RenewLink<'_> {
 
     fn dial(&mut self, _route: &OutboxRoute, frames: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
         self.dials.push(frames.len());
+        if self.stop_from.is_some_and(|n| self.dials.len() >= n) {
+            return Err(format!(
+                "{}: the node is stopping",
+                crate::outbox::NODE_STOPPING
+            ));
+        }
         if self.fail {
             return Err("connection refused".into());
         }
@@ -582,6 +592,7 @@ fn renewed_cert_retires_then_yields() {
         before_pair_init: None,
         locks: 0,
         busy_locks: Vec::new(),
+        stop_from: None,
     };
     let routes = lan(LOOPBACK);
     let env = RenewEnv {
@@ -917,6 +928,68 @@ fn a_busy_send_lock_is_neither_a_failure_nor_a_spent_round() {
     let state = p.renewal_state(Who::Bob);
     assert_eq!((state.failures, state.attempts_in_window), (0, 1));
     assert_eq!(state.pending_init, None);
+}
+
+/// The node stops in the middle of a step (raven-node's service life ends
+/// its dials, [`crate::outbox::NODE_STOPPING`]): the contact gave no answer,
+/// so no failure is counted and no other route or resend is tried. Stopped
+/// at the probe, the round goes back; stopped once the PairInit went out,
+/// the round stays counted and the PairInit is kept, and the next node's
+/// step finishes it. Before, either was a failed round (30 min backoff).
+#[test]
+fn a_stop_on_the_way_is_neither_a_failure_nor_a_new_round() {
+    let _gate = RenewGate::on();
+    let p = pair(0xaf, 11 * HOUR_MS);
+    let routes = lan(LOOPBACK);
+    let start = now();
+    let step = |link: &mut RenewLink<'_>, at: u64| {
+        let env = RenewEnv {
+            data_dir: p.dir(Who::Bob),
+            identity: p.id(Who::Bob),
+            peer: p.key_of(Who::Alice),
+            routes: &routes,
+            pinned: true,
+            lapsed_noticed_at_ms: None,
+            now_ms: at,
+        };
+        run_renewal_step(&env, link)
+    };
+    let counts = || {
+        let state = p.renewal_state(Who::Bob);
+        (
+            state.failures,
+            state.attempts_in_window,
+            state.last_attempt_at_ms,
+            state.pending_init.is_some(),
+        )
+    };
+    // Stopped at the probe: nothing counted, nothing kept.
+    let mut link = p.link(Who::Bob);
+    link.stop_from = Some(1);
+    let stopped = step(&mut link, start).unwrap_err();
+    assert!(crate::outbox::node_stopping(&stopped), "{stopped}");
+    assert_eq!(link.dials, [0], "the probe only");
+    assert_eq!(counts(), (0, 0, None, false));
+    // Stopped at the PairInit: no resend; the round stays, the PairInit is
+    // kept, no failure.
+    let mut link = p.link(Who::Bob);
+    link.stop_from = Some(2);
+    let stopped = step(&mut link, start + 5_000).unwrap_err();
+    assert!(crate::outbox::node_stopping(&stopped), "{stopped}");
+    assert_eq!(link.dials, [0, 1], "a resend after the stop");
+    assert_eq!(counts(), (0, 1, Some(start + 5_000), true));
+    // The next node's step finishes it with the same PairInit.
+    let mut link = p.link(Who::Bob);
+    assert_eq!(
+        step(&mut link, start + 10_000).unwrap(),
+        RenewStep::Renewed {
+            role: Role::Primary,
+            carrier: OutboxCarrier::Lan,
+            retried_pending: true,
+        }
+    );
+    let (failures, rounds, _, kept) = counts();
+    assert_eq!((failures, rounds, kept), (0, 1, false));
 }
 
 // ── Phase 6b R2 and R3 (step P6.27): the early re-key ──────────────────────

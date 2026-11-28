@@ -410,9 +410,11 @@ async fn discovery_knock_pipe_then_a_message_and_its_sealed_ack_both_ways() {
     .await;
 
     let to_bob = seal(a.path(), &alice, &key_ab, "over the air");
-    let replies = crate::nearby::dial_on(&alice_engine, a.path(), &bob_pub, &[to_bob], None)
-        .await
-        .expect("delivered over nearby");
+    let clock = || crate::netutil::DialClock::start(crate::nearby::DIAL_DEADLINE);
+    let replies =
+        crate::nearby::dial_on(&alice_engine, a.path(), &bob_pub, &[to_bob], None, clock())
+            .await
+            .expect("delivered over nearby");
     assert_eq!(
         raven_core::outbox::ack_frames(&replies).len(),
         1,
@@ -421,9 +423,16 @@ async fn discovery_knock_pipe_then_a_message_and_its_sealed_ack_both_ways() {
     assert_eq!(inbox(b.path()), ["over the air"]);
 
     let to_alice = seal(b.path(), &bob, &key_ba, "and back");
-    let replies = crate::nearby::dial_on(&bob_engine, b.path(), &alice_pub, &[to_alice], None)
-        .await
-        .expect("delivered over nearby");
+    let replies = crate::nearby::dial_on(
+        &bob_engine,
+        b.path(),
+        &alice_pub,
+        &[to_alice],
+        None,
+        clock(),
+    )
+    .await
+    .expect("delivered over nearby");
     assert_eq!(
         raven_core::outbox::ack_frames(&replies).len(),
         1,
@@ -1554,4 +1563,239 @@ async fn a_full_contact_answers_so_its_token_is_not_barred() {
     nodes[0].set_contacts(&[]);
     until("Alice's pipe at Bob", || bob.engine.has_pipe(&alice.key)).await;
     assert!(bob.status().pipes <= 4);
+}
+
+// ── The dial's own deadline ─────────────────────────────────────────────────
+
+/// A radio connection that takes every frame and never answers.
+struct Silent;
+
+impl FrameSink for Silent {
+    fn send(&mut self, _frame: &[u8]) -> Result<Sent, String> {
+        Ok(Sent::Queued)
+    }
+
+    fn disconnect(&mut self) {}
+}
+
+/// An engine handle of the test's own: no engine runs, and `asked` gets
+/// what a dial asks of it.
+fn bare_engine() -> (EngineHandle, mpsc::UnboundedReceiver<Cmd>) {
+    let (cmd, asked) = mpsc::unbounded_channel();
+    let engine = EngineHandle {
+        cmd,
+        shared: Arc::default(),
+        on_air: true,
+        me: key(0xA7),
+    };
+    (engine, asked)
+}
+
+/// Whether `took` is `want` to the timer's millisecond (paused time): at
+/// least `want`, and less than 10 ms over.
+fn near(took: Duration, want: Duration) -> bool {
+    took >= want && took - want < Duration::from_millis(10)
+}
+
+/// A dial through [`crate::nearby::dial_with_engine`] passes its gate here:
+/// the lab backends, and nearby live on this system (macOS; on Linux and
+/// Windows, the lab's switches). Otherwise the test says it is skipped.
+fn nearby_dials_here() -> bool {
+    if !crate::outbox::test_rig::lab_backends() {
+        return false;
+    }
+    if !raven_core::nearby_live_enabled() {
+        eprintln!(
+            "skipped: nearby is not live on this system (RAVEN_LAB_TEST_A=1 with \
+             RAVEN_LAB_NEARBY=1 opens it)"
+        );
+        return false;
+    }
+    true
+}
+
+/// A nearby dial's own deadline counts from the start of the dial
+/// ([`crate::nearby::DIAL_DEADLINE`]): the contact check, then a pipe that
+/// came up after most of [`crate::nearby::CONNECT_BUDGET`], then a link on
+/// it that stalls (this side's channel does not open again: the contact
+/// never ended an earlier link on the pipe). The dial ends 40 s after it
+/// began, with the carrier's own answer: where it stopped, and that no
+/// frame went out. Its clock began once the pipe was up, so it ran to 51 s,
+/// and the outbox worker's and the IPC's 45 s bounds ended it first and
+/// lost that answer (the worker then took the frames for ones that may have
+/// gone).
+#[tokio::test(start_paused = true)]
+async fn a_late_pipe_comes_out_of_the_dials_own_deadline() {
+    use crate::outbox::test_rig::contacts;
+    if !nearby_dials_here() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (me, _) = raven_core::load_or_create_identity(dir.path()).unwrap();
+    raven_core::device_cert::ensure_local_device_certificate(
+        dir.path(),
+        &me,
+        raven_core::paths::PRIMARY_DEVICE_ID,
+    )
+    .unwrap();
+    raven_core::ensure_local_prekey(dir.path(), &me).unwrap();
+    let bob = key(0xB7);
+    contacts(dir.path(), &bob, "", "", true);
+    let (engine, mut asked) = bare_engine();
+    let late = crate::nearby::CONNECT_BUDGET - Duration::from_secs(1);
+    let contact = tokio::spawn(async move {
+        let Some(Cmd::PipeFor(peer, reply)) = asked.recv().await else {
+            panic!("the dial asks for a pipe");
+        };
+        sleep(late).await;
+        let (pipe, _driver) = Pipe::start(
+            peer,
+            Role::Central,
+            512,
+            512,
+            Box::new(Silent),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let earlier = pipe.open_channel().await.unwrap();
+        assert!(reply.send(Ok(pipe.clone())).is_ok(), "the dial still waits");
+        (asked, pipe, earlier)
+    });
+    let began = Instant::now();
+    let err = crate::nearby::dial_with_engine(
+        crate::netutil::DialClock::start(crate::nearby::DIAL_DEADLINE),
+        || Some(engine.clone()),
+        dir.path(),
+        &raven_core::outbox::nearby_dial_for(&bob),
+        &hex::encode(bob),
+        &[vec![0x5a; 64]],
+        None,
+    )
+    .await
+    .unwrap_err();
+    let took = began.elapsed();
+    assert!(near(took, crate::nearby::DIAL_DEADLINE), "{took:?}: {err}");
+    assert_eq!(
+        err,
+        "nearby dial to the contact timed out after 40s while connecting and in the Noise \
+         handshake"
+    );
+    assert!(!crate::netutil::frames_may_have_gone(&err), "{err}");
+    drop(contact.await.unwrap());
+}
+
+/// The contact check comes out of the dial's own deadline too (here 1 s):
+/// a check that outlasts it (its contact book read waits behind a blocking
+/// pool held until the dial has ended) ends the dial then, saying nothing
+/// was dialled, and no pipe is asked for. Its clock began after the check,
+/// so the dial waited for the check and then had its whole deadline still:
+/// here it never ends, and the guard of 20 s fails the test.
+#[test]
+fn a_slow_check_comes_out_of_the_dials_own_deadline() {
+    use crate::outbox::test_rig::contacts;
+    if !nearby_dials_here() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bob = key(0xB9);
+    contacts(dir.path(), &bob, "", "", true);
+    let (engine, mut asked) = bare_engine();
+    // Made after `dir`, so it ends (and its blocking thread with it) first.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt.block_on(async {
+        // The only blocking thread is held until the dial has ended.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let route = raven_core::outbox::nearby_dial_for(&bob);
+        let (key, frames) = (hex::encode(bob), [vec![0x5a; 64]]);
+        let dial = crate::nearby::dial_with_engine(
+            crate::netutil::DialClock::start(Duration::from_secs(1)),
+            || Some(engine.clone()),
+            dir.path(),
+            &route,
+            &key,
+            &frames,
+            None,
+        );
+        let err = timeout(Duration::from_secs(20), dial)
+            .await
+            .expect("the dial ends on its own deadline, not after its check")
+            .unwrap_err();
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        err
+    });
+    drop(rt);
+    assert_eq!(
+        err,
+        "nearby dial to the contact timed out after 1s while checking the contact; nothing was \
+         dialled"
+    );
+    assert!(!crate::netutil::frames_may_have_gone(&err), "{err}");
+    assert!(asked.try_recv().is_err(), "no pipe was asked for");
+}
+
+/// The wait for a pipe comes out of what is left of the dial's deadline:
+/// with 2.5 s left, the dial waits that long for a pipe that never comes,
+/// not [`crate::nearby::CONNECT_BUDGET`] (its error says the wait in whole
+/// seconds, rounded up), and the contact is wanted for the frames it could
+/// not carry.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_a_pipe_comes_out_of_what_is_left() {
+    let (engine, mut asked) = bare_engine();
+    let bob = key(0xB8);
+    let left = Duration::from_millis(2_500);
+    let began = Instant::now();
+    let err = crate::nearby::dial_on(
+        &engine,
+        Path::new("unused"),
+        &bob,
+        &[vec![0x5a; 64]],
+        None,
+        crate::netutil::DialClock::start(left),
+    )
+    .await
+    .unwrap_err();
+    let took = began.elapsed();
+    assert!(near(took, left), "{took:?}: {err}");
+    assert_eq!(err, format!("{NEARBY_NOT_IN_RANGE} (no pipe within 3 s)"));
+    assert!(matches!(asked.try_recv(), Ok(Cmd::PipeFor(peer, _)) if peer == bob));
+    assert!(matches!(asked.try_recv(), Ok(Cmd::Want(peer)) if peer == bob));
+}
+
+/// Checks that took all of the dial's time leave no pipe to ask for: the
+/// dial ends as their time-out does (nothing was dialled), and the contact
+/// is still wanted for the frames it could not carry. Before, it asked for
+/// a pipe with no time to wait and said none came "within 0 s".
+#[tokio::test(start_paused = true)]
+async fn checks_that_took_all_the_time_leave_no_pipe_to_ask_for() {
+    let (engine, mut asked) = bare_engine();
+    let bob = key(0xBA);
+    let clock = crate::netutil::DialClock::start(Duration::from_secs(2));
+    sleep(Duration::from_secs(2)).await;
+    let err = crate::nearby::dial_on(
+        &engine,
+        Path::new("unused"),
+        &bob,
+        &[vec![0x5a; 64]],
+        None,
+        clock,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "nearby dial to the contact timed out after 2s while checking the contact; nothing was \
+         dialled"
+    );
+    assert!(!crate::netutil::frames_may_have_gone(&err), "{err}");
+    assert!(matches!(asked.try_recv(), Ok(Cmd::Want(peer)) if peer == bob));
+    assert!(asked.try_recv().is_err(), "no pipe was asked for");
 }

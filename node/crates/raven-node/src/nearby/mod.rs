@@ -36,7 +36,8 @@
 //!   no radio object and no operating-system Bluetooth prompt.
 //! - [`dial`]: the carrier's dial (outbox, custody, route hints, IPC
 //!   `NearbyDial`): verified contacts only, over a pipe that is up or comes
-//!   up within [`CONNECT_BUDGET`]; otherwise [`NEARBY_NOT_IN_RANGE`] at once,
+//!   up within [`CONNECT_BUDGET`] (or what is left of the dial's
+//!   [`DIAL_DEADLINE`], if less); otherwise [`NEARBY_NOT_IN_RANGE`] at once,
 //!   and the contact is wanted ([`engine::EngineHandle::want`]).
 //! - [`route_connected`] and [`available`] for the planners: a nearby route
 //!   is planned only for a contact the engine holds a pair key for, last,
@@ -63,7 +64,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::internet_direct::{self, NEARBY_LINK};
-use crate::netutil::{self, Admission, DialProgress, PRODUCTION_REPLY_WAITS};
+use crate::netutil::{self, Admission, DialClock, DialProgress, PRODUCTION_REPLY_WAITS};
 use crate::pair_seed::KeyUse;
 use engine::{EngineHandle, Host, KeyStamp};
 use radio::RadioState;
@@ -94,9 +95,13 @@ pub(crate) mod radio;
 pub(crate) mod winrt;
 
 /// How long a dial waits for a pipe to come up (a contact seen, or a knock
-/// under way).
+/// under way), at most: the wait comes out of the dial's [`DIAL_DEADLINE`].
 pub(crate) const CONNECT_BUDGET: Duration = Duration::from_secs(12);
-/// The whole dial, below the 45 s IPC cap (as Internet direct).
+/// The whole dial, counted from its start ([`netutil::DialClock`]): the
+/// contact check and the wait for a pipe come out of it, so the dial ends on
+/// its own deadline, with what came back, below the 45 s bounds of the
+/// outbox worker and the IPC. Begun once the pipe was up, it let a dial run
+/// to 52 s, and those bounds ended it first.
 pub(crate) const DIAL_DEADLINE: Duration = Duration::from_secs(40);
 /// User work (a send, an open chat) keeps a contact eligible this long
 /// (RNL1 §3); [`foreground_ttl`] is what the node uses.
@@ -838,33 +843,73 @@ pub(crate) async fn dial_raced(
     frames: &[Vec<u8>],
     race: Option<crate::onion::race::RaceTicket>,
 ) -> Result<Vec<Vec<u8>>, String> {
+    // The whole dial counts from here ([`DIAL_DEADLINE`]), its checks too.
+    let clock = DialClock::start(DIAL_DEADLINE);
+    dial_with_engine(
+        clock,
+        current,
+        data_dir,
+        nearby_dial,
+        expected_pub_hex,
+        frames,
+        race,
+    )
+    .await
+}
+
+/// [`dial_raced`] within the dial's `clock`, its checks too, on the engine
+/// `engine` gives once they passed (the service's, [`current`]).
+async fn dial_with_engine(
+    clock: DialClock,
+    engine: impl FnOnce() -> Option<EngineHandle>,
+    data_dir: &Path,
+    nearby_dial: &str,
+    expected_pub_hex: &str,
+    frames: &[Vec<u8>],
+    race: Option<crate::onion::race::RaceTicket>,
+) -> Result<Vec<Vec<u8>>, String> {
     NEARBY_LINK.require_live()?;
     let expected = internet_direct::parse_pub_hex(expected_pub_hex)?;
     if nearby_dial_peer(nearby_dial) != Some(expected) {
         return Err("nearby dial names another contact; nothing was sent".into());
     }
     let dd = data_dir.to_path_buf();
-    let pinned =
-        internet_direct::blocking(move || raven_core::contact_is_pinned(&dd, &expected)).await?;
+    let pinned = clock
+        .before_link(
+            "nearby",
+            "checking the contact",
+            internet_direct::blocking(move || raven_core::contact_is_pinned(&dd, &expected)),
+        )
+        .await?;
     if !raven_core::carrier_allowed_for_contact(OutboxCarrier::Nearby, pinned) {
         return Err(format!(
             "{}: nearby delivery needs a verified contact; nothing was sent",
             raven_core::CONTACT_NOT_VERIFIED
         ));
     }
-    let engine = current().ok_or_else(|| NEARBY_NOT_RUNNING.to_string())?;
-    dial_on(&engine, data_dir, &expected, frames, race).await
+    let engine = engine().ok_or_else(|| NEARBY_NOT_RUNNING.to_string())?;
+    dial_on(&engine, data_dir, &expected, frames, race, clock).await
 }
 
-/// [`dial_raced`] on `engine`, past the checks.
+/// [`dial_with_engine`] past the checks: on `engine`, within what is left of
+/// the dial's `clock`. The wait for a pipe comes out of it (at most
+/// [`CONNECT_BUDGET`]), and the link gets the rest. Checks that took all of
+/// it leave no pipe to ask for: the dial ends as their time-out does.
 pub(crate) async fn dial_on(
     engine: &EngineHandle,
     data_dir: &Path,
     expected: &[u8; 32],
     frames: &[Vec<u8>],
     race: Option<crate::onion::race::RaceTicket>,
+    clock: DialClock,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let pipe = match engine.pipe_for(*expected, CONNECT_BUDGET).await {
+    let left = clock.left();
+    let pipe = if left.is_zero() {
+        Err(clock.ran_out("nearby", "checking the contact"))
+    } else {
+        engine.pipe_for(*expected, CONNECT_BUDGET.min(left)).await
+    };
+    let pipe = match pipe {
         Ok(pipe) => pipe,
         Err(e) => {
             // Something is queued that nearby could not carry now: the
@@ -883,8 +928,9 @@ pub(crate) async fn dial_on(
     };
     let mut progress = DialProgress::new(NEARBY_LINK.wire, PRODUCTION_REPLY_WAITS);
     progress.collector.set_race(race);
-    let outcome = tokio::time::timeout(
-        DIAL_DEADLINE,
+    progress.counted_from(clock);
+    let outcome = tokio::time::timeout_at(
+        clock.ends_at(),
         internet_direct::dial_session_on(
             NEARBY_LINK,
             data_dir,
@@ -902,7 +948,7 @@ pub(crate) async fn dial_on(
     let replies = match outcome {
         Ok(Ok(())) => Ok(progress.collector.into_replies()),
         Ok(Err(e)) => Err(e),
-        Err(_) => progress.on_deadline("nearby", "the contact", DIAL_DEADLINE),
+        Err(_) => progress.on_deadline("nearby", "the contact", clock.deadline()),
     };
     crate::clock_notes::dialled(expected, frames, &replies);
     let replies = replies?;

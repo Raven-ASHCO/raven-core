@@ -1890,8 +1890,12 @@ async fn exchange_frames<S: AsyncRead + AsyncWrite + Unpin>(
         read_peer_frames(stream, transport, hints, progress.collector.idle_wait()).await?;
         crate::update_exchange::check_requests(frames, hints.update())?;
     }
+    // From the first frame on, a failure says the peer may have read some
+    // (also a refusal of the first one before it went out: the safe side).
     for frame in frames {
-        write_cipher(stream, transport, frame).await?;
+        write_cipher(stream, transport, frame)
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
     }
     if frames.is_empty() {
         // An announce link reads the listener's RRH1 (and answers it), and
@@ -1903,14 +1907,16 @@ async fn exchange_frames<S: AsyncRead + AsyncWrite + Unpin>(
     progress.collector.mark_frames_sent();
     progress.stage = "waiting for a reply";
     let wait = progress.collector.first_wait();
-    let mut more = progress
-        .collector
-        .first(read_reply_hints(stream, transport, wait, hints).await?)?;
+    let got = read_reply_hints(stream, transport, wait, hints)
+        .await
+        .map_err(netutil::with_frames_may_have_gone)?;
+    let mut more = progress.collector.first(got)?;
     while more {
         let wait = progress.collector.idle_wait();
-        more = progress
-            .collector
-            .next(read_reply_hints(stream, transport, wait, hints).await?)?;
+        let got = read_reply_hints(stream, transport, wait, hints)
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
+        more = progress.collector.next(got)?;
     }
     push_on_link(stream, transport, frames, hints, progress).await;
     Ok(())
@@ -4681,6 +4687,31 @@ mod tests {
         assert!(err.starts_with("LAN_DIAL_PEER_CLOSED"), "{err}");
         assert!(err.contains("frames were sent"), "{err}");
         server.await.unwrap();
+    }
+
+    /// A peer that stops reading while the frames go out: the write that
+    /// waits on it runs out of time, and the error says the frames may have
+    /// been delivered (the peer may have read the first ones), as the dial's
+    /// deadline says it then. A friend may hold what they carried.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_fails_while_the_frames_go_out_says_they_may_have_gone() {
+        let (mut dialer, mut t, peer) = noise_pair().await;
+        // More than the link's buffer (`noise_pair`), and the peer reads none.
+        let frames = vec![vec![0x5a; 60_000]; 6];
+        let (conn, peer_t) = peer.await.unwrap();
+        let mut progress = DialProgress::new("LAN", FAST);
+        progress
+            .collector
+            .begin(b"offer".to_vec(), &frames)
+            .unwrap();
+        let err = exchange_frames(&mut dialer, &mut t, &frames, &mut no_hints(), &mut progress)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("lan write timeout"), "{err}");
+        assert!(err.ends_with(netutil::FRAMES_MAY_HAVE_GONE), "{err}");
+        assert!(netutil::frames_may_have_gone(&err), "{err}");
+        assert!(!progress.frames_sent);
+        drop((conn, peer_t));
     }
 
     /// No reply within the first-reply wait is not an error: the caller sees

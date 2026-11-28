@@ -92,12 +92,15 @@ use crate::learning::DialMeta;
 use crate::link::LinkCipher;
 use crate::link_knock::{DialKnock, Ear, Knocked};
 use crate::netutil::{
-    self, AdmissionSlot, DialProgress, InboundLimits, ReplyWait, CONNECT_BUDGET, PEER_CLOSED,
+    self, AdmissionSlot, DialClock, DialProgress, InboundLimits, ReplyWait, CONNECT_BUDGET,
+    PEER_CLOSED,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-/// The whole dial, below the 45 s IPC cap (see `lan_direct`).
-const DIAL_DEADLINE: Duration = Duration::from_secs(40);
+/// The whole dial, counted from its start ([`DialClock`]), its checks of the
+/// contact too: so it ends before the 45 s bounds around it (the outbox
+/// worker's, the IPC's), keeping what came back.
+pub(crate) const DIAL_DEADLINE: Duration = Duration::from_secs(40);
 /// [`DialProgress::stage`] while the link opens and its Noise handshake runs
 /// (no answer of the contact verified yet).
 pub(crate) const STAGE_NOISE: &str = "connecting and in the Noise handshake";
@@ -1327,8 +1330,12 @@ async fn exchange_frames_on<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // RAX1 (attachments): only to a listener whose hello offered them.
     crate::attachments::check_frames(frames, hints.att())?;
+    // From the first frame on, a failure says the peer may have read some
+    // (also a refusal of the first one before it went out: the safe side).
     for frame in frames {
-        io.send(transport, frame).await?;
+        io.send(transport, frame)
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
     }
     if frames.is_empty() {
         // The listener's hello said it sends an RRH1 (or a HAVE, RUP1):
@@ -1347,22 +1354,28 @@ async fn exchange_frames_on<S: AsyncRead + AsyncWrite + Unpin>(
         // end; an RRH1 it may still send unasked is read to the end of its
         // side, as unread data at close would reset the link.
         progress.stage = "reading the listener's route hints";
-        read_peer_frames(io, transport, hints, progress.collector.idle_wait()).await?;
+        read_peer_frames(io, transport, hints, progress.collector.idle_wait())
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
         if hints.may_tell_unasked() {
-            read_to_the_end(io, transport, hints, progress).await?;
+            read_to_the_end(io, transport, hints, progress)
+                .await
+                .map_err(netutil::with_frames_may_have_gone)?;
         }
         return Ok(());
     }
     progress.stage = "waiting for a reply";
     let wait = progress.collector.first_wait();
-    let mut more = progress
-        .collector
-        .first(read_reply_hints(io, transport, wait, hints).await?)?;
+    let got = read_reply_hints(io, transport, wait, hints)
+        .await
+        .map_err(netutil::with_frames_may_have_gone)?;
+    let mut more = progress.collector.first(got)?;
     while more {
         let wait = progress.collector.idle_wait();
-        more = progress
-            .collector
-            .next(read_reply_hints(io, transport, wait, hints).await?)?;
+        let got = read_reply_hints(io, transport, wait, hints)
+            .await
+            .map_err(netutil::with_frames_may_have_gone)?;
+        more = progress.collector.next(got)?;
     }
     push_on_link(io, transport, frames, hints, progress).await;
     Ok(())
@@ -1914,10 +1927,25 @@ pub(crate) async fn dial_with_meta(
     frames: &[Vec<u8>],
     meta: DialMeta,
 ) -> Result<Vec<Vec<u8>>, String> {
+    // The whole dial counts from here ([`DIAL_DEADLINE`]), its checks too,
+    // and so does a probe's own bound (learning's exploration, `meta.within`).
+    let clock = DialClock::start(meta.deadline(DIAL_DEADLINE));
     require_live()?;
-    require_verified_contact(data_dir, expected_pub_hex).await?;
-    require_ip_shown(data_dir, expected_pub_hex).await?;
-    dial_unchecked(data_dir, internet_dial, expected_pub_hex, frames, meta).await
+    clock
+        .before_link("internet", "checking the contact", async {
+            require_verified_contact(data_dir, expected_pub_hex).await?;
+            require_ip_shown(data_dir, expected_pub_hex).await
+        })
+        .await?;
+    dial_unchecked(
+        clock,
+        data_dir,
+        internet_dial,
+        expected_pub_hex,
+        frames,
+        meta,
+    )
+    .await
 }
 
 /// An Internet direct dial to a contact this node hides its IP from (D4).
@@ -1960,7 +1988,10 @@ async fn require_verified_contact(data_dir: &Path, expected_pub_hex: &str) -> Re
     }
 }
 
+/// [`dial_with_meta`] after its checks, on the dial's `clock`: the link gets
+/// what is left of it.
 async fn dial_unchecked(
+    clock: DialClock,
     data_dir: &Path,
     internet_dial: &str,
     expected_pub_hex: &str,
@@ -1977,13 +2008,25 @@ async fn dial_unchecked(
     let expected = parse_pub_hex(expected_pub_hex)?;
     let net = crate::learning::net();
     let waits = crate::learning::waits(&expected, raven_core::OutboxCarrier::Internet);
+    // A probe measures the connect (its bound is the connect wait and a
+    // slack): one whose checks left it less than its connect wait ends here,
+    // nothing dialled and nothing observed, as when the worker's bound ended
+    // it before its own counted the checks.
+    if meta.within.is_some() && clock.left() < waits.connect {
+        return Err(format!(
+            "internet dial to the contact, a probe, timed out while checking the contact: less \
+             of its {}s was left than its connect wait; nothing was dialled",
+            clock.deadline().as_secs()
+        ));
+    }
     let mut progress = DialProgress::waiting("INTERNET", &waits);
     progress.collector.set_race(meta.race);
     progress.send_check = meta.send_check;
-    // A probe's own bound (learning's exploration): it ends here, observed.
-    let deadline = meta.deadline(DIAL_DEADLINE);
-    let outcome = tokio::time::timeout(
-        deadline,
+    progress.counted_from(clock);
+    // What is left of the dial's own deadline (a probe's own bound too): it
+    // ends here, observed.
+    let outcome = tokio::time::timeout_at(
+        clock.ends_at(),
         dial_session(data_dir, internet_dial, &expected, frames, &mut progress),
     )
     .await;
@@ -1993,7 +2036,7 @@ async fn dial_unchecked(
     let replies = match outcome {
         Ok(Ok(())) => Ok(progress.collector.into_replies()),
         Ok(Err(e)) => Err(e),
-        Err(_) => progress.on_deadline("internet", internet_dial, deadline),
+        Err(_) => progress.on_deadline("internet", internet_dial, clock.deadline()),
     };
     crate::clock_notes::dialled(&expected, frames, &replies);
     // Learning connectivity (Phase 6a, gated): Ok and Err alike, once the
@@ -2074,6 +2117,7 @@ mod tests {
     async fn bad_dial_text_names_the_internet_port() {
         let dir = tempfile::tempdir().unwrap();
         let err = dial_unchecked(
+            DialClock::start(DIAL_DEADLINE),
             dir.path(),
             "no-port",
             &"ab".repeat(32),
@@ -2084,6 +2128,161 @@ mod tests {
         .unwrap_err();
         assert!(err.contains(":7422"), "{err}");
         assert!(!err.contains("7421") && !err.contains("7420"), "{err}");
+    }
+
+    // ── The dial's own deadline ──
+
+    /// An Internet direct dial's own deadline counts from the start of the
+    /// dial, its checks too ([`DIAL_DEADLINE`]; here a probe's bound of
+    /// 1 s): a check that outlasts it (its contact book read waits behind a
+    /// blocking pool held until the dial has ended) ends the dial at that
+    /// deadline, saying nothing was dialled. Its clock began after the
+    /// checks, so the dial waited for them and only then had its deadline,
+    /// and the outbox worker's and the IPC's 45 s bounds could end it first:
+    /// here it never ends, and the guard of 20 s fails the test.
+    #[test]
+    fn a_slow_check_comes_out_of_the_dials_own_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = hex::encode(Identity::from_seed(&[0x6E; 32]).public_key_bytes());
+        let meta = DialMeta {
+            within: Some(Duration::from_secs(1)),
+            ..DialMeta::default()
+        };
+        // Made after `dir`, so it ends (and its blocking thread with it) first.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async {
+            // The only blocking thread is held until the dial has ended.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || {
+                let _ = held.recv();
+            });
+            let frames = [vec![0x5a; 64]];
+            // Never dialled: a closed port on this computer.
+            let dial = dial_with_meta(dir.path(), "127.0.0.1:9", &expected, &frames, meta);
+            let err = tokio::time::timeout(Duration::from_secs(20), dial)
+                .await
+                .expect("the dial ends on its own deadline, not after its checks")
+                .unwrap_err();
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            err
+        });
+        drop(rt);
+        if !internet_direct_live_enabled() {
+            assert_eq!(err, HOLD);
+            return;
+        }
+        assert_eq!(
+            err,
+            "internet dial to the contact timed out after 1s while checking the contact; nothing \
+             was dialled"
+        );
+        assert!(!netutil::frames_may_have_gone(&err), "{err}");
+        assert_eq!(
+            crate::outbox::dial_error_code(&err),
+            crate::outbox::code::NOT_REACHABLE
+        );
+    }
+
+    /// A probe (learning's exploration: its bound is the connect wait and a
+    /// slack) whose checks left it less than its connect wait ends after
+    /// them, nothing dialled and nothing observed: it would measure the
+    /// checks, not the connect. Here its bound is half the connect wait, as
+    /// after checks that took more than the slack. It went on to dial (here:
+    /// it found no identity of this node to dial with, and the profile's
+    /// locked-file marker ends that search before any keychain).
+    #[tokio::test]
+    async fn a_probe_whose_checks_left_less_than_its_connect_wait_dials_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bob = bob();
+        write_contacts(dir.path(), &[&bob]);
+        // An identity on record in the locked-file backend (its marker only):
+        // a dial that goes on stops at the missing identity, never asks a
+        // keychain.
+        std::fs::write(
+            dir.path().join(raven_core::BACKEND_MARKER_NAME),
+            b"locked-file\n",
+        )
+        .unwrap();
+        let bob = bob.public_key_bytes();
+        let connect = crate::learning::waits(&bob, raven_core::OutboxCarrier::Internet).connect;
+        assert!(connect >= Duration::from_secs(2), "{connect:?}");
+        let meta = DialMeta {
+            within: Some(connect / 2),
+            ..DialMeta::default()
+        };
+        let err = dial_with_meta(dir.path(), "127.0.0.1:9", &hex::encode(bob), &[], meta)
+            .await
+            .unwrap_err();
+        if !internet_direct_live_enabled() {
+            assert_eq!(err, HOLD);
+            return;
+        }
+        assert!(
+            err.starts_with(
+                "internet dial to the contact, a probe, timed out while checking the contact: \
+                 less of its"
+            ),
+            "{err}"
+        );
+        assert!(err.ends_with("nothing was dialled"), "{err}");
+        assert_eq!(
+            crate::outbox::dial_error_code(&err),
+            crate::outbox::code::NOT_REACHABLE
+        );
+    }
+
+    /// The link gets what is left of the dial's own deadline, not a deadline
+    /// of its own: here 3 s of a 5 s dial went by before the link (as its
+    /// checks may take behind a busy blocking pool), and a contact that
+    /// takes the connection and never answers ends the dial 2 s later, at
+    /// its deadline, which its error names. Before, the link had all of the
+    /// deadline after the checks.
+    #[tokio::test(start_paused = true)]
+    async fn the_link_gets_what_is_left_of_the_dials_deadline() {
+        let lab = ["RAVEN_PREKEY_BACKEND", "RAVEN_IDENTITY_BACKEND"]
+            .iter()
+            .all(|k| std::env::var(k).is_ok_and(|v| v == "locked-file"));
+        if !(cfg!(debug_assertions) && lab) {
+            eprintln!("skipped: needs a debug build and the locked-file backends");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        raven_core::load_or_create_identity(dir.path()).unwrap();
+        let bob = bob();
+        write_contacts(dir.path(), &[&bob]);
+        // A contact that takes the connection and says nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let silent = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let clock = DialClock::start(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let began = tokio::time::Instant::now();
+        let err = dial_unchecked(
+            clock,
+            dir.path(),
+            &at,
+            &hex::encode(bob.public_key_bytes()),
+            &[vec![0x5a; 64]],
+            DialMeta::default(),
+        )
+        .await
+        .unwrap_err();
+        let took = began.elapsed();
+        silent.abort();
+        assert!(
+            took >= Duration::from_secs(2) && took < Duration::from_millis(2_050),
+            "{took:?}: {err}"
+        );
+        assert!(err.contains("timed out after 5s"), "{err}");
     }
 
     #[test]
@@ -2774,6 +2973,29 @@ mod tests {
         assert!(err.ends_with("(frames were sent)"), "{err}");
         drop(dialer);
         server.abort();
+    }
+
+    /// A peer that stops reading while the frames go out (Tor, p2p and
+    /// nearby links send them here too): the write that waits on it runs
+    /// out of time, and the error says the frames may have been delivered.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_fails_while_the_frames_go_out_says_they_may_have_gone() {
+        let (mut dialer, mut t, conn, peer_t) = session_pair().await;
+        // More than the link's buffer (`session_pair`), and the peer reads
+        // none.
+        let frames = vec![vec![0x5a; 60_000]; 6];
+        let mut progress = DialProgress::new("INTERNET", FAST);
+        progress
+            .collector
+            .begin(b"offer".to_vec(), &frames)
+            .unwrap();
+        let err = exchange_frames(&mut dialer, &mut t, &frames, &mut no_hints(), &mut progress)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("internet frame write timeout"), "{err}");
+        assert!(err.ends_with(netutil::FRAMES_MAY_HAVE_GONE), "{err}");
+        assert!(!progress.frames_sent);
+        drop((conn, peer_t));
     }
 
     /// The oversized RLB1 offer itself is also bounded (no frames sent yet).

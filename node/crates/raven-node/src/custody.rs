@@ -47,6 +47,7 @@ use raven_core::outbox::{retry_delay, DeliveryPath, OutboxCarrier, OutboxRoute};
 use tokio::sync::Notify;
 
 use crate::onion::race::{RaceGuard, Side as RaceSide};
+use crate::service_life::{Life, ServiceRuntime};
 use tokio::time::Instant;
 
 /// Base fetch interval per custodian.
@@ -87,6 +88,14 @@ const INBOX_FRESH: Duration = Duration::from_secs(86_400);
 const TAG_UNKNOWN_FIRST: Duration = Duration::from_secs(60);
 const TAG_UNKNOWN_MAX: Duration = Duration::from_secs(600);
 const PER_DIAL_DEADLINE: Duration = Duration::from_secs(45);
+// The nearby, p2p and Internet direct carriers' own deadlines end a custody dial
+// before this bound does, a p2p dial's reason for a failure included.
+const _: () = assert!(
+    crate::nearby::DIAL_DEADLINE.as_millis() < PER_DIAL_DEADLINE.as_millis()
+        && crate::internet_direct::DIAL_DEADLINE.as_millis() < PER_DIAL_DEADLINE.as_millis()
+        && crate::p2p::DIAL_DEADLINE.as_millis() + crate::p2p::REASON_GRACE.as_millis()
+            < PER_DIAL_DEADLINE.as_millis()
+);
 /// A custody dial over Tor has Tor's waits (design 2026-10-tor-fallback
 /// §3.5): the onion dial's own deadline, and a little more.
 const ONION_DIAL_DEADLINE: Duration =
@@ -1140,16 +1149,17 @@ fn lab_fetch_interval() -> Option<Duration> {
 
 /// Dial one custodian route (the carriers the worker uses), and how its link
 /// travelled: LAN and Internet direct links are always `direct`, a p2p link
-/// says ([`crate::p2p::dial_with_path`]; `None`: not known).
+/// says ([`crate::p2p::dial_with_path`]; `None`: not known). The service's
+/// stop ends it ([`crate::service_life::STOPPED`]).
 pub(crate) fn dial_route_path(
-    handle: &tokio::runtime::Handle,
+    rt: &ServiceRuntime,
     data_dir: &Path,
     route: &OutboxRoute,
     expected_pub_hex: &str,
     frames: &[Vec<u8>],
 ) -> Result<(Vec<Vec<u8>>, Option<DeliveryPath>), String> {
     let direct = |replies| (replies, Some(DeliveryPath::Direct));
-    handle.block_on(async {
+    rt.block_on(async {
         let work = async {
             match route.carrier {
                 OutboxCarrier::Lan => {
@@ -1283,10 +1293,12 @@ struct PassIo<'a> {
 }
 
 /// One fetch pass over every due custodian (blocking pool), then (custody
-/// handoff) one forward pass.
-fn fetch_pass(data_dir: &Path, identity: &Identity, handle: &tokio::runtime::Handle) {
+/// handoff) one forward pass. The service's stop ends the fetch at the dial
+/// it is in, and it did not finish then: `false`. A stop that comes once
+/// the fetch's dials are over (in the forward pass, say) leaves it finished.
+fn fetch_pass(data_dir: &Path, identity: &Identity, rt: &ServiceRuntime) -> bool {
     let mut dial = |route: &OutboxRoute, expected: &str, frames: &[Vec<u8>]| {
-        dial_route_path(handle, data_dir, route, expected, frames)
+        dial_route_path(rt, data_dir, route, expected, frames)
     };
     let mut home_changed = |n: usize| {
         crate::hints::own_changed();
@@ -1305,7 +1317,7 @@ fn fetch_pass(data_dir: &Path, identity: &Identity, handle: &tokio::runtime::Han
             crate::outbox::kick(Some(peer), false, false);
         },
     };
-    let inbox_changed = fetch_pass_with(
+    let fetched = fetch_pass_with(
         shared(),
         data_dir,
         identity,
@@ -1313,12 +1325,15 @@ fn fetch_pass(data_dir: &Path, identity: &Identity, handle: &tokio::runtime::Han
         raven_core::clock::now_ms(),
         &mut io,
     );
-    if inbox_changed {
+    if fetched.inbox_changed {
         // A custodian's HANDOFF_INBOX flag changed: every contact it is
         // announced to hears it (RRH1 §4, the per-contact snapshot).
         crate::hints::own_changed();
     }
-    if handoff_live() {
+    // A stopping node forwards nothing: the next node's pass does. A stop
+    // in the forward pass leaves the fetch finished: what a mail check
+    // waits for is this node's own mail.
+    if handoff_live() && !rt.stopping() {
         let pass = forward_pass_with(
             shared(),
             data_dir,
@@ -1329,16 +1344,35 @@ fn fetch_pass(data_dir: &Path, identity: &Identity, handle: &tokio::runtime::Han
         if pass.dials > 0 || pass.dropped > 0 {
             // Counts only.
             eprintln!(
-                "raven-node custody: handed on {} kept {} refused {} dropped {}",
-                pass.handed, pass.kept, pass.refused, pass.dropped
+                "raven-node custody: handed on {} kept {} refused {} dropped {}{}",
+                pass.handed,
+                pass.kept,
+                pass.refused,
+                pass.dropped,
+                if pass.stopped {
+                    " (the node stopped)"
+                } else {
+                    ""
+                }
             );
         }
     }
+    !fetched.stopped
+}
+
+/// How a fetch pass ended ([`fetch_pass_with`]).
+#[derive(Debug, Default)]
+struct FetchEnd {
+    /// A custodian's `HANDOFF_INBOX` (TAGS OK within 24 h) came or went
+    /// (announce it).
+    inbox_changed: bool,
+    /// The node's stop ended one of its dials (service_life.rs): the pass
+    /// ended there.
+    stopped: bool,
 }
 
 /// [`fetch_pass`] on `shared` at `now` (monotonic) and `wall` (ms), through
-/// `io`. `true`: a custodian's `HANDOFF_INBOX` (TAGS OK within 24 h) came
-/// or went (announce it).
+/// `io`.
 fn fetch_pass_with(
     shared: &Mutex<Shared>,
     data_dir: &Path,
@@ -1346,7 +1380,7 @@ fn fetch_pass_with(
     now: Instant,
     wall: u64,
     io: &mut PassIo<'_>,
-) -> bool {
+) -> FetchEnd {
     let local = identity.public_key_bytes();
     let hints_live = custody_hints_live();
     // Custody handoff (P5.21): each round registers this node's inbound
@@ -1354,6 +1388,8 @@ fn fetch_pass_with(
     let handoff = handoff_live();
     let register_due = handoff && std::mem::take(&mut lock_of(shared).register_due);
     let mut inbox_changed = false;
+    // The node's stop ended a dial of the pass (service_life.rs).
+    let mut pass_stopped = false;
     // Home custodians (Phase 3): chosen again after an offer changed and at
     // least every minute; a change is announced (counts only in the log).
     if hints_live && lock_of(shared).take_home_refresh(now) {
@@ -1368,7 +1404,7 @@ fn fetch_pass_with(
         for (_, due, _) in lock_of(shared).states.values_mut() {
             *due = (*due).max(now + base);
         }
-        return false;
+        return FetchEnd::default();
     };
     let target_keys: std::collections::HashSet<[u8; 32]> =
         targets.iter().map(|(custodian, _)| *custodian).collect();
@@ -1475,18 +1511,27 @@ fn fetch_pass_with(
         let carrier = std::cell::Cell::new(None::<OutboxCarrier>);
         // Whether this fetch dialled the custodian over Tor.
         let over_tor = std::cell::Cell::new(false);
+        // The node's stop ended a dial of this fetch (service_life.rs).
+        let stopped = std::cell::Cell::new(false);
         let expected = hex::encode(custodian);
         let mut first = 0;
         let mut dial = |frames: &[Vec<u8>]| {
             dial_in_turn(&routes, &mut first, |(planned, route)| {
+                // Stopped: no other route is dialled.
+                if stopped.get() {
+                    return Err(crate::service_life::STOPPED.into());
+                }
                 if route.carrier == OutboxCarrier::Onion {
                     over_tor.set(true);
                 }
                 let got = (io.dial)(route, &expected, frames);
                 // A find that does not lead to the custodian is one no
-                // longer (§7, review A-5).
+                // longer (§7, review A-5); a dial the stop ended tells
+                // nothing about it.
                 if let Err(e) = &got {
-                    if crate::outbox::custody_find_failed(&finds, planned, e) {
+                    if crate::service_life::is_stopped(e) {
+                        stopped.set(true);
+                    } else if crate::outbox::custody_find_failed(&finds, planned, e) {
                         (io.find_failed)(&custodian, &planned.dial);
                     }
                 } else {
@@ -1572,6 +1617,15 @@ fn fetch_pass_with(
                 }
             }
         }
+        // The node's stop ended this fetch before the custodian answered:
+        // no round, as with no route. Its failures and empty rounds stay as
+        // they were, it is due at once for the next node, and the pass ends
+        // here (the custodians after it stay as they are).
+        if stopped.get() && answered.get() == 0 {
+            lock_of(shared).end_fetch(custodian, state, (now, empty), false, Instant::now());
+            pass_stopped = true;
+            break;
+        }
         let letter_dials = letters.as_ref().map_or(0, |r| r.dials);
         let mut empty = empty;
         let all_failed = (report.as_ref().is_some_and(|r| r.dials > 0) || letter_dials > 0)
@@ -1618,6 +1672,9 @@ fn fetch_pass_with(
                         empty = 0;
                         base
                     }
+                    // Cut short by the node's stop after it answered: no
+                    // empty round (it is due at once below).
+                    _ if stopped.get() => base,
                     _ => {
                         empty = empty.saturating_add(1);
                         idle_interval(empty, base)
@@ -1686,19 +1743,28 @@ fn fetch_pass_with(
             lock_of(shared).onion_fetch_at.insert(custodian, now);
         }
         let missed = routes.is_empty() || all_failed;
-        lock_of(shared).end_fetch(
-            custodian,
-            state,
-            (now + next, empty),
-            missed,
-            Instant::now(),
-        );
+        // It answered, then the stop came (a letter round, say): what it
+        // gave is kept, it is due at once for the next node (the rest of its
+        // round was not fetched), and the pass ends.
+        let due_next = if stopped.get() { now } else { now + next };
+        lock_of(shared).end_fetch(custodian, state, (due_next, empty), missed, Instant::now());
+        if stopped.get() {
+            pass_stopped = true;
+            break;
+        }
     }
     let mut s = lock_of(shared);
     s.tags = cache;
     s.register_tags = reg_cache;
     s.keep_targets(&target_keys);
-    inbox_changed
+    // The custodians the stop left out register at the next node's pass.
+    if pass_stopped && register_due {
+        s.register_due = true;
+    }
+    FetchEnd {
+        inbox_changed,
+        stopped: pass_stopped,
+    }
 }
 
 /// What a fetch round `r` at `custodian` showed about this node's tag
@@ -1793,6 +1859,9 @@ struct ForwardPass {
     dropped: usize,
     /// Rows still pending after the pass.
     kept: i64,
+    /// The node's stop ended one of its dials (service_life.rs): the pass
+    /// ended there.
+    stopped: bool,
 }
 
 /// The forwarder (handoff spec §3.2), on `shared` at `now` / `wall`: the
@@ -1950,6 +2019,17 @@ fn forward_pass_with(
             let answers = match got {
                 Ok(answers) => answers,
                 Err(e) if e == handoff_gate_closed() => return out,
+                // The node's stop ended the dial (service_life.rs): no
+                // failure of the hop's, and the pass ends; what it was
+                // asked to forward waits for the next node's pass.
+                Err(e) if crate::service_life::is_stopped(&e) => {
+                    out.stopped = true;
+                    out.kept = store.usage().map_or(0, |u| u.pending);
+                    let mut s = lock_of(shared);
+                    s.forward_all |= all;
+                    s.forward_early.extend(early);
+                    return out;
+                }
                 Err(e) => {
                     if crate::outbox::dial_error_code(&e) == crate::outbox::code::PEER_REFUSED {
                         strike_handoff_on(shared, hop, now);
@@ -2124,8 +2204,9 @@ pub(crate) fn fetcher_live() -> bool {
     CustodyGates::current().live
 }
 
-/// The supervised fetcher task.
-pub async fn run_fetcher(data_dir: PathBuf) -> Result<(), String> {
+/// The supervised fetcher task. Its passes run on the blocking pool, in the
+/// service's `life`: the service's end ends their dials (service_life.rs).
+pub(crate) async fn run_fetcher(data_dir: PathBuf, life: Arc<Life>) -> Result<(), String> {
     if !CustodyGates::current().live {
         // Closed for the life of the process (lab switches are read at
         // start): idle without touching the identity store.
@@ -2140,15 +2221,23 @@ pub async fn run_fetcher(data_dir: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("custody blocking join: {e}"))??,
     );
     loop {
+        // A stopping node starts no pass: this task is aborted next.
+        if life.stopping() {
+            std::future::pending::<()>().await;
+        }
         let base = lab_fetch_interval()
             .unwrap_or(BASE_INTERVAL)
             .max(Duration::from_millis(200));
         let (dd, id) = (data_dir.clone(), Arc::clone(&identity));
-        let handle = tokio::runtime::Handle::current();
+        let rt = ServiceRuntime::current(&life);
         let number = PASSES_BEGUN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        let pass = tokio::task::spawn_blocking(move || fetch_pass(&dd, &id, &handle)).await;
-        PASSES_DONE.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
-        pass_done().notify_waiters();
+        let pass = tokio::task::spawn_blocking(move || fetch_pass(&dd, &id, &rt)).await;
+        // A pass the node's stop ended did not finish: a mail check that
+        // waits for one goes on waiting, as for any pass whose node stopped.
+        if !matches!(pass, Ok(false)) {
+            PASSES_DONE.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+            pass_done().notify_waiters();
+        }
         pass.map_err(|e| format!("custody blocking join: {e}"))?;
         let wait = lock().next_wait(Instant::now(), base);
         tokio::select! {
@@ -3990,6 +4079,206 @@ mod tests {
             vec![vec![raven_core::friend_custody::OP_FETCH]],
             "the base round only"
         );
+    }
+
+    /// The node stopped during a pass's dial (service_life.rs): the
+    /// custodian dialled is not counted as one that failed, no beacon find
+    /// of it is dropped, it is due again at once, and the pass dials no
+    /// other route and no other custodian: it says the stop ended it. A
+    /// dial that failed by itself is counted, as before.
+    #[test]
+    fn a_pass_the_stop_ends_counts_no_failure() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _on = crate::letters::tests::LettersOn::new();
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        set_handoff_gate_for_this_thread(Some(false));
+        // Carol and Dave both hold mail for Alice.
+        let w = crate::letters::tests::World::new(0xE7, true, true);
+        // A beacon find at another port of Carol's saved host: it leads a
+        // custodian's routes, so each has two.
+        let found = {
+            let saved = custodian_routes(w.a.path(), &w.carol_pub, None, &[], |_| true)
+                .into_iter()
+                .find(|(planned, _)| planned.carrier == OutboxCarrier::Lan)
+                .map(|(planned, _)| planned.dial)
+                .expect("Carol's LAN route");
+            let mut at: std::net::SocketAddr = saved.parse().expect("an address");
+            at.set_port(9);
+            at.to_string()
+        };
+        let pass = |error: &str| {
+            let dialled = RefCell::new(Vec::<String>::new());
+            let mut dial = |_: &OutboxRoute,
+                            expected: &str,
+                            _: &[Vec<u8>]|
+             -> Result<(Vec<Vec<u8>>, Option<DeliveryPath>), String> {
+                dialled.borrow_mut().push(expected.to_owned());
+                Err(error.to_owned())
+            };
+            let finds_dropped = Cell::new(0);
+            let find_failed = |_: &[u8; 32], _: &str| finds_dropped.set(finds_dropped.get() + 1);
+            let finds = |_: &[u8; 32]| vec![found.clone()];
+            let mut home_changed = |_: usize| {};
+            let kick = |_: &[u8; 32]| {};
+            let mut io = PassIo {
+                dial: &mut dial,
+                want: &|_| {},
+                finds: &finds,
+                find_failed: &find_failed,
+                home_changed: &mut home_changed,
+                lan: true,
+                kick: &kick,
+            };
+            let shared = Mutex::<Shared>::default();
+            let now = Instant::now();
+            let end = fetch_pass_with(
+                &shared,
+                w.a.path(),
+                &w.alice,
+                now,
+                raven_core::clock::now_ms(),
+                &mut io,
+            );
+            (shared, now, dialled.into_inner(), finds_dropped.get(), end)
+        };
+
+        let (shared, now, dialled, dropped, end) = pass(crate::service_life::STOPPED);
+        assert!(end.stopped, "the pass does not say the stop ended it");
+        assert_eq!(dialled.len(), 1, "a route or a custodian after the stop");
+        assert_eq!(dropped, 0, "a find the stop cut is no failed find");
+        let s = lock_of(&shared);
+        assert!(s.failures.is_empty(), "the stop counted as a failure");
+        assert!(s.in_pass.is_none());
+        let custodian: [u8; 32] = hex::decode(&dialled[0]).unwrap().try_into().unwrap();
+        let (_, due, _) = s.states.get(&custodian).expect("its fetch state kept");
+        assert!(*due <= now, "not due at once for the next node");
+        drop(s);
+
+        let (shared, _, dialled, dropped, end) = pass("custody dial deadline");
+        set_handoff_gate_for_this_thread(None);
+        assert!(!end.stopped);
+        let custodians: HashSet<&String> = dialled.iter().collect();
+        assert_eq!(custodians.len(), 2, "not both custodians");
+        assert!(dropped > 0, "a find that did not answer is dropped");
+        let s = lock_of(&shared);
+        assert!(
+            s.failures.len() == 2
+                && s.failures.contains_key(&w.carol_pub)
+                && s.failures.contains_key(&w.dave_pub),
+            "a dial that failed by itself is not counted"
+        );
+    }
+
+    /// The mail friend answered, then the node stopped during the pass's
+    /// next dial to it (its letter round): what it gave is kept, it counts
+    /// no failure, it is due at once for the next node (the rest of its
+    /// round was not fetched), and the pass ends there, saying so.
+    #[test]
+    fn a_friend_that_answered_before_the_stop_is_due_at_once() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _on = crate::letters::tests::LettersOn::new();
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        set_handoff_gate_for_this_thread(Some(false));
+        let w = crate::letters::tests::World::new(0xE9, true, true);
+        let dialled = RefCell::new(Vec::<String>::new());
+        let mut dial = |route: &OutboxRoute,
+                        expected: &str,
+                        frames: &[Vec<u8>]|
+         -> Result<(Vec<Vec<u8>>, Option<DeliveryPath>), String> {
+            dialled.borrow_mut().push(expected.to_owned());
+            if dialled.borrow().len() > 1 {
+                return Err(crate::service_life::STOPPED.into());
+            }
+            crate::outbox::Dialer::dial(&*w.net, w.a.path(), route, expected, frames)
+                .map(|replies| (replies, Some(DeliveryPath::Direct)))
+        };
+        let mut home_changed = |_: usize| {};
+        let mut io = PassIo {
+            dial: &mut dial,
+            want: &|_| {},
+            finds: &|_| Vec::new(),
+            find_failed: &|_, _| {},
+            home_changed: &mut home_changed,
+            lan: true,
+            kick: &|_| {},
+        };
+        let shared = Mutex::<Shared>::default();
+        let now = Instant::now();
+        let end = fetch_pass_with(
+            &shared,
+            w.a.path(),
+            &w.alice,
+            now,
+            raven_core::clock::now_ms(),
+            &mut io,
+        );
+        set_handoff_gate_for_this_thread(None);
+        let dialled = dialled.into_inner();
+        assert!(end.stopped, "the stop did not end the pass");
+        assert!(
+            dialled.len() == 2 && dialled[0] == dialled[1],
+            "not two dials to the friend that answered"
+        );
+        let custodian: [u8; 32] = hex::decode(&dialled[0]).unwrap().try_into().unwrap();
+        let s = lock_of(&shared);
+        assert!(s.failures.is_empty(), "the stop counted as a failure");
+        assert!(s.in_pass.is_none());
+        let (_, due, empty) = s.states.get(&custodian).expect("its fetch state kept");
+        assert!(*due <= now, "not due at once for the next node");
+        assert_eq!(*empty, 0, "a round the stop cut short counted as empty");
+    }
+
+    /// The node stopped in a pass that registers this node's tags at its
+    /// mail friends (custody handoff): the friends it did not reach
+    /// register at the next node's pass.
+    #[test]
+    fn a_registration_the_stop_cut_off_is_due_again() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _on = crate::letters::tests::LettersOn::new();
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        set_handoff_gate_for_this_thread(Some(true));
+        let w = crate::letters::tests::World::new(0xEB, true, true);
+        let pass = |error: &str| {
+            let mut dial = |_: &OutboxRoute,
+                            _: &str,
+                            _: &[Vec<u8>]|
+             -> Result<(Vec<Vec<u8>>, Option<DeliveryPath>), String> {
+                Err(error.to_owned())
+            };
+            let mut home_changed = |_: usize| {};
+            let mut io = PassIo {
+                dial: &mut dial,
+                want: &|_| {},
+                finds: &|_| Vec::new(),
+                find_failed: &|_, _| {},
+                home_changed: &mut home_changed,
+                lan: true,
+                kick: &|_| {},
+            };
+            let shared = Mutex::<Shared>::default();
+            lock_of(&shared).register_due = true;
+            let end = fetch_pass_with(
+                &shared,
+                w.a.path(),
+                &w.alice,
+                Instant::now(),
+                raven_core::clock::now_ms(),
+                &mut io,
+            );
+            let due = lock_of(&shared).register_due;
+            (end.stopped, due)
+        };
+        let stopped = pass(crate::service_life::STOPPED);
+        let failed = pass("custody dial deadline");
+        set_handoff_gate_for_this_thread(None);
+        assert_eq!(stopped, (true, true), "the registration was spent");
+        assert_eq!(failed, (false, false), "a pass that ran spent it");
     }
 
     /// Review letters-5: the letter round gets what the base round left of

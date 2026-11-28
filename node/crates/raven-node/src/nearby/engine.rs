@@ -260,9 +260,10 @@ impl EngineHandle {
         match tokio::time::timeout(budget, rx).await {
             Ok(Ok(found)) => found,
             Ok(Err(_)) => Err(NEARBY_NOT_RUNNING.into()),
+            // In whole seconds, rounded up: a dial's last 2.5 s is "3 s".
             Err(_) => Err(format!(
                 "{NEARBY_NOT_IN_RANGE} (no pipe within {} s)",
-                budget.as_secs()
+                budget.as_secs() + u64::from(budget.subsec_nanos() > 0)
             )),
         }
     }

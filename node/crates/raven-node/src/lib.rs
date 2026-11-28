@@ -77,6 +77,7 @@ mod relay;
 mod relay_probe;
 mod renewal;
 mod security;
+mod service_life;
 mod update_exchange;
 
 #[cfg(any(unix, windows))]
@@ -135,6 +136,12 @@ const DEFAULT_CONNECTION_LIMITS: ConnectionLimits = ConnectionLimits {
 /// Longest `--timeout-secs` honoured (also keeps `Instant + Duration` from
 /// overflowing on absurd values).
 const MAX_RUN_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// How long a stopping service waits for its work on the blocking pool to
+/// leave the runtime ([`service_life::Life::drain`]). A dial in progress
+/// ends at the stop itself: this only bounds the wait.
+#[cfg(any(unix, windows))]
+const BLOCKING_DRAIN: Duration = Duration::from_secs(1);
 
 /// Limits for a connection *we* dialed (`run --peer`): it has to survive for as
 /// long as the user asked to wait, not the 10 s idle bound that protects the
@@ -1092,6 +1099,38 @@ pub(crate) mod netutil {
         }
     }
 
+    /// What a dial's error says when it failed, or ran out of time, once the
+    /// caller's frames began to go out and before their replies came: the
+    /// peer may have read them ([`with_frames_may_have_gone`],
+    /// [`DialProgress::on_deadline`]). It errs on the safe side: the
+    /// deadline says so from the start of the "sending frames" stage, which
+    /// begins with the route hints and the update exchange.
+    pub(crate) const FRAMES_MAY_HAVE_GONE: &str = "; the frames may have been delivered";
+
+    /// Whether a dial's error says its frames went out, or may have: the peer
+    /// closed the link, or answered what cannot be read, after them
+    /// (`*_DIAL_PEER_CLOSED`, `*_DIAL_BAD_REPLY`), its replies overflowed
+    /// after them (`*_DIAL_REPLY_OVERFLOW`), or it failed or ran out of time
+    /// while they went out ([`FRAMES_MAY_HAVE_GONE`]). The peer may hold
+    /// what they carried.
+    pub(crate) fn frames_may_have_gone(error: &str) -> bool {
+        error.contains("; the frames were sent")
+            || error.contains("(frames were sent)")
+            || error.contains(FRAMES_MAY_HAVE_GONE)
+    }
+
+    /// `error`, of a dial whose frames began to go out (a write that broke
+    /// between two of them, an answer to the peer's route hints that could
+    /// not be written after them), saying so ([`FRAMES_MAY_HAVE_GONE`]),
+    /// unless it does already ([`frames_may_have_gone`]).
+    pub(crate) fn with_frames_may_have_gone(error: String) -> String {
+        if frames_may_have_gone(&error) {
+            error
+        } else {
+            format!("{error}{FRAMES_MAY_HAVE_GONE}")
+        }
+    }
+
     /// What a dial has done so far, kept outside the dial future so the
     /// overall deadline can still report precisely.
     #[derive(Debug)]
@@ -1107,12 +1146,30 @@ pub(crate) mod netutil {
         pub(crate) send_check: bool,
         /// When the dial began ([`Self::timing`]).
         started: tokio::time::Instant,
+        /// The dial's own clock, begun before this progress was
+        /// ([`Self::counted_from`]).
+        clock: Option<DialClock>,
     }
 
     impl DialProgress {
-        /// How long ago the dial began.
+        /// How long ago the dial began: by its own clock when it has one
+        /// ([`Self::counted_from`]), so the attachments' chunks that ride its
+        /// link are budgeted within its deadline
+        /// ([`crate::attachments::on_link_budget`]).
         pub(crate) fn elapsed(&self) -> Duration {
-            self.started.elapsed()
+            self.clock
+                .map_or_else(|| self.started.elapsed(), |clock| clock.elapsed())
+        }
+
+        /// The dial counts from its own `clock` ([`DialClock`]: begun before
+        /// this progress, at the start of a nearby, p2p, Internet direct or
+        /// onion dial, so the time its checks, a nearby dial's wait for a
+        /// pipe, a p2p dial's name lookups and an onion dial's wait for Tor
+        /// took counts in [`Self::elapsed`] too). Its timing still counts from this
+        /// progress ([`Self::timing`]: learning connectivity's samples of
+        /// the link itself).
+        pub(crate) fn counted_from(&mut self, clock: DialClock) {
+            self.clock = Some(clock);
         }
 
         /// A dial with today's connect wait per address
@@ -1147,6 +1204,7 @@ pub(crate) mod netutil {
                 connect: ConnectWait::new(connect),
                 send_check: false,
                 started: tokio::time::Instant::now(),
+                clock: None,
             }
         }
 
@@ -1198,7 +1256,7 @@ pub(crate) mod netutil {
                 return Ok(self.collector.into_replies());
             }
             let sent = if self.stage == "sending frames" {
-                "; the frames may have been delivered"
+                FRAMES_MAY_HAVE_GONE
             } else {
                 ""
             };
@@ -1207,6 +1265,77 @@ pub(crate) mod netutil {
                 deadline.as_secs(),
                 self.stage
             ))
+        }
+    }
+
+    /// A carrier dial's own deadline, counted from the start of the dial:
+    /// what the dial does before its link (a contact book read, a nearby
+    /// dial's wait for its pipe, a p2p dial's name lookups, an onion dial's
+    /// wait for Tor) comes out of it too. So the dial ends on its own
+    /// deadline, which keeps what came back and says whether the frames went
+    /// out ([`DialProgress::on_deadline`]), before a longer bound around it
+    /// ends it from outside and loses all of that (the outbox worker's and
+    /// the IPC's 45 s, over Tor 80 s, a custody dial's).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct DialClock {
+        began: tokio::time::Instant,
+        deadline: Duration,
+    }
+
+    impl DialClock {
+        /// The clock of a dial that begins now and may take `deadline` in
+        /// all.
+        pub(crate) fn start(deadline: Duration) -> Self {
+            Self {
+                began: tokio::time::Instant::now(),
+                deadline,
+            }
+        }
+
+        /// The whole dial's deadline: what its time-out names.
+        pub(crate) fn deadline(&self) -> Duration {
+            self.deadline
+        }
+
+        /// When the dial's time is up.
+        pub(crate) fn ends_at(&self) -> tokio::time::Instant {
+            self.began + self.deadline
+        }
+
+        /// How long ago the dial began.
+        pub(crate) fn elapsed(&self) -> Duration {
+            self.began.elapsed()
+        }
+
+        /// What is left of the dial's time now (zero once it is up).
+        pub(crate) fn left(&self) -> Duration {
+            self.ends_at()
+                .saturating_duration_since(tokio::time::Instant::now())
+        }
+
+        /// The error of the `carrier`'s dial whose time was up while it was
+        /// `doing` a step before its link: it says nothing was dialled (no
+        /// frame went out, [`frames_may_have_gone`]).
+        pub(crate) fn ran_out(&self, carrier: &str, doing: &str) -> String {
+            format!(
+                "{carrier} dial to the contact timed out after {}s while {doing}; nothing was \
+                 dialled",
+                self.deadline.as_secs()
+            )
+        }
+
+        /// `step`, a part of the `carrier`'s dial before its link (`doing`:
+        /// what the time-out says it was doing), within what is left: its
+        /// result, or once the time is up [`Self::ran_out`].
+        pub(crate) async fn before_link<T>(
+            &self,
+            carrier: &str,
+            doing: &str,
+            step: impl Future<Output = Result<T, String>>,
+        ) -> Result<T, String> {
+            tokio::time::timeout_at(self.ends_at(), step)
+                .await
+                .unwrap_or_else(|_| Err(self.ran_out(carrier, doing)))
         }
     }
 
@@ -2925,6 +3054,135 @@ pub(crate) mod netutil {
             assert!(
                 err.starts_with("INTERNET_DIAL_REPLY_OVERFLOW"),
                 "reply count is capped: {err}"
+            );
+        }
+
+        /// Each error that says a dial's frames went out, or may have, is
+        /// known as one ([`frames_may_have_gone`]), and is said so once; an
+        /// error from before the frames is not (the outbox: a friend may
+        /// hold what such a dial carried).
+        #[test]
+        fn errors_that_say_the_frames_may_have_gone_are_known() {
+            let overflow = |sent: bool| {
+                let mut budget = DialReplyBudget::new("LAN");
+                if sent {
+                    budget.mark_frames_sent();
+                }
+                for _ in 0..MAX_DIAL_REPLIES {
+                    budget.admit(b"ack").unwrap();
+                }
+                budget.admit(b"ack").unwrap_err()
+            };
+            let closed = |why: &str| {
+                let mut collector = ReplyCollector::new("LAN", WAITS);
+                collector
+                    .begin(b"offer".to_vec(), &[envelope(EnvType::Message)])
+                    .unwrap();
+                collector.mark_frames_sent();
+                collector.first(ReplyWait::Closed(why.into())).unwrap_err()
+            };
+            let deadline = |stage: &'static str| {
+                let mut progress = DialProgress::new("LAN", WAITS);
+                progress.stage = stage;
+                progress
+                    .on_deadline("lan", "the contact", Duration::from_secs(40))
+                    .unwrap_err()
+            };
+            for went in [
+                closed(PEER_CLOSED),
+                closed("link tag failed"),
+                overflow(true),
+                deadline("sending frames"),
+                with_frames_may_have_gone("lan write timeout".into()),
+            ] {
+                assert!(frames_may_have_gone(&went), "{went}");
+                assert_eq!(with_frames_may_have_gone(went.clone()), went);
+            }
+            for before in [
+                overflow(false),
+                deadline("connecting and in the Noise handshake"),
+                "lan connect: cannot connect (Connection refused)".to_string(),
+            ] {
+                assert!(!frames_may_have_gone(&before), "{before}");
+            }
+        }
+
+        /// A dial's clock counts from its start ([`DialClock`]): what is
+        /// left shrinks as the dial goes, a step before the link keeps its
+        /// own answer while the clock runs, and one still going when it runs
+        /// out ends then, saying nothing was dialled (no frame left, so no
+        /// friend holds what the dial was to carry).
+        #[tokio::test(start_paused = true)]
+        async fn a_dials_clock_counts_from_its_start() {
+            let began = tokio::time::Instant::now();
+            let clock = DialClock::start(Duration::from_secs(40));
+            assert_eq!(clock.deadline(), Duration::from_secs(40));
+            assert_eq!(clock.ends_at(), began + Duration::from_secs(40));
+            assert_eq!(clock.left(), Duration::from_secs(40));
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert_eq!(clock.left(), Duration::from_secs(25));
+
+            let doing = "checking the contact";
+            assert_eq!(
+                clock.before_link("nearby", doing, async { Ok(7) }).await,
+                Ok(7)
+            );
+            assert_eq!(
+                clock
+                    .before_link("nearby", doing, async {
+                        Err::<(), _>("refused".to_string())
+                    })
+                    .await,
+                Err("refused".to_string())
+            );
+
+            let err = clock
+                .before_link(
+                    "nearby",
+                    doing,
+                    std::future::pending::<Result<(), String>>(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(tokio::time::Instant::now(), clock.ends_at());
+            assert_eq!(clock.left(), Duration::ZERO);
+            assert_eq!(
+                err,
+                "nearby dial to the contact timed out after 40s while checking the contact; \
+                 nothing was dialled"
+            );
+            assert!(!frames_may_have_gone(&err), "{err}");
+            assert_eq!(
+                crate::outbox::dial_error_code(&err),
+                crate::outbox::code::NOT_REACHABLE
+            );
+        }
+
+        /// A dial's progress counts how long ago the dial began by the
+        /// dial's own clock once its carrier gives it that clock
+        /// ([`DialProgress::counted_from`]), so the chunks that ride its
+        /// link are budgeted within the dial's deadline; its timing
+        /// (learning's samples of the link) still counts from the progress.
+        #[tokio::test(start_paused = true)]
+        async fn a_dials_progress_counts_from_its_clock() {
+            let clock = DialClock::start(Duration::from_secs(40));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut progress = DialProgress::new("p2p", WAITS);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(progress.elapsed(), Duration::from_secs(2));
+            progress.counted_from(clock);
+            assert_eq!(progress.elapsed(), Duration::from_secs(32));
+            assert_eq!(progress.timing().total_ms, 2_000);
+            // 32 s into the dial: 5 s of chunks, ending 3 s before its
+            // deadline. Counted from the progress it was 20 s, to 52 s: 12 s
+            // past the deadline.
+            let budget = |elapsed| {
+                crate::attachments::on_link_budget(raven_core::OutboxCarrier::P2p, elapsed)
+            };
+            assert_eq!(budget(progress.elapsed()), Some(Duration::from_secs(5)));
+            assert_eq!(
+                budget(Duration::from_secs(2)),
+                Some(Duration::from_secs(20))
             );
         }
 
@@ -5897,6 +6155,11 @@ pub(crate) async fn run_service(
     if host.is_process() {
         spawn_service_log_bound();
     }
+    // This life's work on the blocking pool (the custody passes, the
+    // outbox's attempts, the attachment and update passes) has its dials
+    // ended by the service's end, however it ends (service_life.rs).
+    let life = service_life::Life::new();
+    let _life_ends = service_life::StopOnDrop(Arc::clone(&life));
     let full = !host.mail_check_only();
     // Lock v2 (P6.40, gated): the profile the lock serves; a Raven
     // passphrase this process cannot read by itself starts it
@@ -6154,16 +6417,18 @@ pub(crate) async fn run_service(
     // Retries staged messages (and ACKs we owe) in the background until
     // the first verified ACK or expiry (transports design §2.4).
     let data_outbox = data_dir.clone();
+    let life_outbox = Arc::clone(&life);
     let mut outbox_task = tokio::spawn(supervise_unlocked("outbox", None, move || {
-        outbox::run_worker(data_outbox.clone())
+        outbox::run_worker(data_outbox.clone(), Arc::clone(&life_outbox))
     }));
     // One line per received message and per hand-over as a keeper
     // (E2 r9): the hooks raven-core calls.
     arrivals::install();
     // Collects mail left for us with friends (friend custody, gated).
     let data_custody = data_dir.clone();
+    let life_custody = Arc::clone(&life);
     let custody_task = tokio::spawn(supervise_unlocked("custody_fetch", None, move || {
-        custody::run_fetcher(data_custody.clone())
+        custody::run_fetcher(data_custody.clone(), Arc::clone(&life_custody))
     }));
     // Renews a contact's session on a live link when less than 12 h
     // remain (session renewal, Phase 3, gated; renewal.rs). Like
@@ -6239,20 +6504,22 @@ pub(crate) async fn run_service(
     // update_exchange.rs). It installs and runs nothing; like the
     // announcer, the service never ends because of it.
     let data_updates = data_dir.clone();
+    let life_updates = Arc::clone(&life);
     let updates_task = spawn_if(
         full,
         supervise_unlocked("update_exchange", None, move || {
-            update_exchange::run(data_updates.clone())
+            update_exchange::run(data_updates.clone(), Arc::clone(&life_updates))
         }),
     );
     // Carries the chunks of attachments between verified friends (RAX1,
     // gated; attachments.rs). Idle while the gate is shut; like the
     // announcer, the service never ends because of it.
     let data_attachments = data_dir.clone();
+    let life_attachments = Arc::clone(&life);
     let attachments_task = spawn_if(
         full,
         supervise_unlocked("attachments", None, move || {
-            attachments::run(data_attachments.clone())
+            attachments::run(data_attachments.clone(), Arc::clone(&life_attachments))
         }),
     );
     // Mock BLE stays on ble_listen. Do not fanout the production LAN port.
@@ -6284,6 +6551,13 @@ pub(crate) async fn run_service(
         host.stop_requested(),
     )
     .await;
+    // The work on the blocking pool begins no dial from now on, and a
+    // dial of it that fails meanwhile failed because of the stop (a link
+    // the shutdown below closed, say); one that succeeds meanwhile keeps
+    // what it got. Tokio cannot cancel that work: the tasks aborted below
+    // only let go of it, and its dials still in progress are cut further
+    // down, while the runtime still runs (service_life.rs).
+    life.stop();
     // A clean libp2p shutdown first: its connections are closed (QUIC
     // sends its close frame), so a relay frees our reservation at
     // once and a restart is not refused while it still holds it. The
@@ -6314,6 +6588,21 @@ pub(crate) async fn run_service(
     friend_task.abort();
     reach_task.abort();
     meeting_task.abort();
+    // As a rule none of that work's dials is still on the runtime when
+    // this returns (an embedded node's runtime shuts down next): those
+    // still in progress end now, and the wait for them gives up after
+    // BLOCKING_DRAIN and says so. What a dial noted for the security
+    // ledger is queued before the ledger's writer ends below; a note the
+    // work makes after its dial ended (it goes on, off the runtime) may
+    // come later and is then dropped, as before.
+    life.cut();
+    let drain = Arc::clone(&life);
+    let left = tokio::task::spawn_blocking(move || drain.drain(BLOCKING_DRAIN))
+        .await
+        .unwrap_or(0);
+    if left > 0 {
+        eprintln!("raven-node: {left} dial(s) of the blocking pool still running at the stop");
+    }
     // What the security ledger writer holds goes in (gated; at most
     // 2 s).
     let _ = tokio::task::spawn_blocking(|| security::shutdown(Duration::from_secs(2))).await;
