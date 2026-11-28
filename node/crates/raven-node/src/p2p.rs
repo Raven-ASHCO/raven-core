@@ -1858,12 +1858,47 @@ fn with_refusal_hint(error: String, peer: &PeerId, relays: &[PeerId], since: Ins
 /// ([`explain_unreachable`]). A static, as [`CLOSED_AT_ONCE`]: a re-home
 /// replaces the host and its handle.
 static DIAL_FACTS: Mutex<Option<DialFacts>> = Mutex::new(None);
-/// Dials remembered at most: past that, the map starts over.
+/// Dials of one host remembered at most: past that, all of that host's go.
 const MAX_DIAL_FACTS: usize = 64;
+
+/// The host a dial's facts belong to ([`InFlight::owner`]): a number of its
+/// own for every host built. A node runs one host at a time, so in a node
+/// the bound and the stop work as before, and a host that ends takes its
+/// facts with it. Hosts that share a process (the tests do) stay apart: a
+/// host's left-overs count against its own bound only
+/// ([`DialFacts::bound`]), and its stop interrupts its own dials only.
+#[derive(Debug)]
+struct FactsOwner(u64);
+
+/// The next [`FactsOwner`]'s number; 0 is no host's (a test's own table).
+static NEXT_FACTS_OWNER: AtomicU64 = AtomicU64::new(1);
+
+impl FactsOwner {
+    fn new() -> Self {
+        Self(NEXT_FACTS_OWNER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn id(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for FactsOwner {
+    /// A host that is gone leaves no facts behind: its stop interrupted its
+    /// dials (no reason to tell), and a host that failed without one leaves
+    /// its waiting connects to hear P2P_NOT_RUNNING (never explained). Only
+    /// a connect answered just before such a failure, and not explained yet,
+    /// loses its reason.
+    fn drop(&mut self) {
+        with_facts(|f| f.drop_owner(self.0));
+    }
+}
 
 /// One dial in flight: the relays it planned and what its addresses said.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct InFlight {
+    /// The host that dialled ([`FactsOwner`]; 0: none, a test's own table).
+    owner: u64,
     /// The dial's relays, in plan order.
     relays: Vec<PeerId>,
     /// What each relay answered our circuit request.
@@ -1944,18 +1979,31 @@ impl InFlight {
     }
 }
 
-/// [`InFlight`] per target.
+/// [`InFlight`] per target. Each host's bound and stop are its own
+/// ([`InFlight::owner`]): no host's left-overs or stop touch another host's
+/// dials. Two hosts that dial the same target share its entry.
 #[derive(Default)]
 struct DialFacts {
     by_peer: HashMap<PeerId, InFlight>,
 }
 
 impl DialFacts {
-    /// At most [`MAX_DIAL_FACTS`] (one more is let in; past it, all go).
+    /// At most [`MAX_DIAL_FACTS`] of one host's (one more is let in; past
+    /// it, all of that host's go). Another host's never count: what one
+    /// host's dials left unread never costs another host a dial in flight.
     fn bound(&mut self) {
-        if self.by_peer.len() > MAX_DIAL_FACTS {
-            self.by_peer.clear();
+        if self.by_peer.len() <= MAX_DIAL_FACTS {
+            return;
         }
+        let mut per_owner: HashMap<u64, usize> = HashMap::new();
+        for f in self.by_peer.values() {
+            *per_owner.entry(f.owner).or_default() += 1;
+        }
+        self.by_peer.retain(|_, f| {
+            per_owner
+                .get(&f.owner)
+                .is_some_and(|n| *n <= MAX_DIAL_FACTS)
+        });
     }
 
     /// A new dial to `peer`: it replaces what an earlier one left (a dial
@@ -1997,12 +2045,18 @@ impl DialFacts {
         }
     }
 
-    /// A re-home or a host stop ends every dial: their answers ("the network
-    /// changed during the dial") get no reason.
-    fn interrupt_all(&mut self) {
-        for f in self.by_peer.values_mut() {
+    /// A re-home or a stop of the host `owner` ends every dial of it: their
+    /// answers ("the network changed during the dial") get no reason.
+    /// Another host's dials go on.
+    fn interrupt(&mut self, owner: u64) {
+        for f in self.by_peer.values_mut().filter(|f| f.owner == owner) {
             f.interrupted = true;
         }
+    }
+
+    /// The host `owner` is gone ([`FactsOwner`]): its dials' facts go.
+    fn drop_owner(&mut self, owner: u64) {
+        self.by_peer.retain(|_, f| f.owner != owner);
     }
 
     /// One waiting connect reads `peer`'s facts; the last one takes them.
@@ -4432,6 +4486,8 @@ struct Host {
     swarm: Swarm<EndpointBehaviour>,
     /// Endpoint generation: 0 at start, one more per re-home.
     gen: u64,
+    /// Whose dials' facts this host writes ([`DIAL_FACTS`]).
+    facts_owner: FactsOwner,
     commands: mpsc::Sender<Command>,
     data_dir: PathBuf,
     /// The peers this host admits ([`gate_files`]): made once per host start
@@ -6386,7 +6442,10 @@ impl Host {
                 turned_away.push(r);
             }
         }
-        let facts = InFlight::new(relays, &turned_away);
+        let facts = InFlight {
+            owner: self.facts_owner.id(),
+            ..InFlight::new(relays, &turned_away)
+        };
         let opts = DialOpts::peer_id(peer).addresses(addrs);
         // A hidden contact is dialled at the dial's addresses only (its
         // circuits, when this node hides its IP from it): no address another
@@ -7842,7 +7901,8 @@ impl Host {
             self.swarm.remove_listener(*id);
         }
         // Their answers below say nothing about reaching the contacts.
-        with_facts(DialFacts::interrupt_all);
+        let owner = self.facts_owner.id();
+        with_facts(|f| f.interrupt(owner));
         for reply in self.pending.drain().flat_map(|(_, replies)| replies) {
             let _ = reply.send(Err(format!(
                 "{P2P_UNREACHABLE} (the network changed during the dial)"
@@ -8958,6 +9018,7 @@ impl<'a> HostSeed<'a> {
         let mut host = Host {
             swarm,
             gen,
+            facts_owner: FactsOwner::new(),
             commands: self.commands.clone(),
             data_dir: self.data_dir.clone(),
             gate: self.peers.clone(),
@@ -16159,26 +16220,40 @@ mod tests {
         assert_eq!(slot_relays(&st), vec![Some(r2), None, Some(r1)]);
     }
 
-    /// The facts are bounded (past MAX_DIAL_FACTS they start over), a
-    /// re-home or a host stop interrupts every dial (their answers get no
-    /// reason), and a dial that connected leaves nothing.
+    /// The facts are bounded per host (past MAX_DIAL_FACTS of one host's,
+    /// all of that host's start over; another host's stay), a re-home or a
+    /// host stop interrupts every dial of that host and no other's (their
+    /// answers get no reason), a host that is gone leaves nothing, and a
+    /// dial that connected leaves nothing.
     #[test]
     fn facts_are_bounded_and_interrupted_by_a_rehome() {
+        let (mine, theirs) = (1, 2);
+        let of = |owner: u64, relays: Vec<PeerId>| InFlight {
+            owner,
+            ..InFlight::new(relays, &[])
+        };
         let mut facts = DialFacts::default();
         for _ in 0..MAX_DIAL_FACTS {
-            facts.begin(PeerId::random(), InFlight::new(Vec::new(), &[]));
+            facts.begin(PeerId::random(), of(mine, Vec::new()));
         }
+        let other = PeerId::random();
+        facts.begin(other, of(theirs, Vec::new()));
         facts.bound();
-        assert_eq!(facts.by_peer.len(), MAX_DIAL_FACTS);
-        facts.begin(PeerId::random(), InFlight::new(Vec::new(), &[]));
+        assert_eq!(facts.by_peer.len(), MAX_DIAL_FACTS + 1, "within each bound");
+        facts.begin(PeerId::random(), of(mine, Vec::new()));
         facts.bound();
-        assert!(facts.by_peer.is_empty(), "past the bound: all go");
+        assert_eq!(
+            facts.by_peer.keys().collect::<Vec<_>>(),
+            vec![&other],
+            "past its bound, all of that host's go; the other host's stays"
+        );
         let (bob, carol) = (peer_id(70), peer_id(71));
-        facts.begin(bob, InFlight::new(vec![peer_id(72)], &[]));
-        facts.begin(carol, InFlight::new(Vec::new(), &[]));
+        facts.begin(bob, of(mine, vec![peer_id(72)]));
+        facts.begin(carol, of(mine, Vec::new()));
         facts.bound();
-        assert_eq!(facts.by_peer.len(), 2, "within the bound: kept");
-        facts.interrupt_all();
+        assert_eq!(facts.by_peer.len(), 3, "within the bound: kept");
+        facts.interrupt(mine);
+        assert!(!facts.by_peer[&other].interrupted, "another host's dial");
         let f = facts.take(&bob).unwrap();
         assert!(f.interrupted);
         assert_eq!(
@@ -16192,6 +16267,43 @@ mod tests {
         assert_eq!(facts.take(&bob), None, "read once");
         facts.forget(&carol);
         assert_eq!(facts.take(&carol), None);
+        facts.drop_owner(theirs);
+        assert!(
+            facts.by_peer.is_empty(),
+            "a host that is gone leaves nothing"
+        );
+    }
+
+    /// Every host gets an owner of its own, and the facts of a host that is
+    /// dropped go with it, in the one table of the process; another host's
+    /// stay.
+    #[test]
+    fn a_dropped_hosts_dial_facts_go_with_it() {
+        let (first, second) = (FactsOwner::new(), FactsOwner::new());
+        assert_ne!(first.id(), second.id());
+        let (bob, carol) = (PeerId::random(), PeerId::random());
+        with_facts(|f| {
+            f.begin(
+                bob,
+                InFlight {
+                    owner: first.id(),
+                    ..InFlight::new(Vec::new(), &[])
+                },
+            );
+            f.begin(
+                carol,
+                InFlight {
+                    owner: second.id(),
+                    ..InFlight::new(Vec::new(), &[])
+                },
+            );
+        });
+        drop(first);
+        let kept =
+            |f: &mut DialFacts| (f.by_peer.contains_key(&bob), f.by_peer.contains_key(&carol));
+        assert_eq!(with_facts(kept), (false, true));
+        drop(second);
+        assert_eq!(with_facts(kept), (false, false));
     }
 
     /// A connect that joins the dial in flight to the same peer
@@ -16399,9 +16511,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (target, r1, r2) = (PeerId::random(), PeerId::random(), PeerId::random());
         let contact = [0x7C; 32];
+        // As a host's dial, under an owner of its own.
+        let owner = FactsOwner::new();
         let dial = || {
             with_facts(|f| {
-                f.begin(target, InFlight::new(vec![r1, r2], &[]));
+                f.begin(
+                    target,
+                    InFlight {
+                        owner: owner.id(),
+                        ..InFlight::new(vec![r1, r2], &[])
+                    },
+                );
                 f.failed(r1, Vec::new(), false);
             });
         };
@@ -16436,7 +16556,7 @@ mod tests {
         }
         assert_eq!(explain(P2P_UNREACHABLE.into()).await, P2P_UNREACHABLE);
         dial();
-        with_facts(DialFacts::interrupt_all);
+        with_facts(|f| f.interrupt(owner.id()));
         let changed = format!("{P2P_UNREACHABLE} (the network changed during the dial)");
         assert_eq!(explain(changed.clone()).await, changed);
         crate::netwatch::set_last_egress(None);
@@ -16481,6 +16601,100 @@ mod tests {
             let e = answer.await.unwrap().unwrap_err();
             assert!(e.starts_with(P2P_UNREACHABLE), "{e}");
             let contact = [0x7D + i as u8; 32];
+            let text = explain_unreachable(dir.path(), &contact, target, e, since).await;
+            assert_eq!(
+                Diag::find(&text).map(|d| d.why),
+                Some(Why::ContactOffline),
+                "{text}"
+            );
+        }
+        crate::netwatch::set_last_egress(None);
+    }
+
+    /// Hosts that share a process (the tests do) leave each other's dials
+    /// alone: while a dial here waits for the relay's answer, another host
+    /// leaves one dial more than the bound unread and then stops. The
+    /// dial's facts are still there, not interrupted, and both waiting
+    /// connects get `contact_offline`. (Before each host's facts were kept
+    /// apart, that host's left-overs cleared them and its stop interrupted
+    /// them: the error came back bare, as
+    /// `a_failed_circuit_dial_is_explained_by_the_relays_answer` did now and
+    /// then in a full run.)
+    #[tokio::test]
+    async fn another_hosts_left_overs_and_stop_leave_a_dial_in_flight_alone() {
+        let _lock = crate::netwatch::egress_test_lock().await;
+        crate::netwatch::set_last_egress(Some(true));
+        let gate = HostGate::open(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, via) = lab_relay(&gate, dir.path(), 59, true).await;
+        let (relay_peer, _task) = run_relay(relay);
+        let (seed, _commands) = test_seed(&gate, dir.path(), loopback_config(Vec::new()));
+        let (mut host, _incoming, _handle) = seed.build(0, false).unwrap();
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let (other_seed, _other_commands) =
+            test_seed(&gate, &other_dir, loopback_config(Vec::new()));
+        let other_seed = HostSeed {
+            keypair: test_key(68),
+            ..other_seed
+        };
+        let (mut other, _other_incoming, _other_handle) = other_seed.build(0, false).unwrap();
+
+        let target = PeerId::random();
+        let circuit: Multiaddr = format!("{via}/p2p-circuit/p2p/{target}").parse().unwrap();
+        let since = Instant::now();
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (reply, answer) = oneshot::channel();
+            host.connect(
+                target,
+                PeerClass::CONTACT,
+                vec![relay_peer],
+                vec![circuit.clone()],
+                std::time::Instant::now(),
+                reply,
+            );
+            answers.push(answer);
+        }
+        let in_flight =
+            || with_facts(|f| f.by_peer.get(&target).map(|d| (d.waiters, d.interrupted)));
+        // Meanwhile the other host: one dial more than the bound, each
+        // answered at once (no address) and never read, then a stop.
+        let mut left = Vec::new();
+        for _ in 0..=MAX_DIAL_FACTS {
+            let (reply, answer) = oneshot::channel();
+            other.connect(
+                PeerId::random(),
+                PeerClass::CONTACT,
+                Vec::new(),
+                Vec::new(),
+                std::time::Instant::now(),
+                reply,
+            );
+            left.push(answer);
+        }
+        assert_eq!(in_flight(), Some((2, false)), "another host's left-overs");
+        other.close_everything(REHOME_DRAIN, false).await;
+        drop(other);
+        assert_eq!(in_flight(), Some((2, false)), "another host's stop");
+        // Every one of its dials was begun and answered (none waited for
+        // the stop).
+        for answer in left {
+            let e = answer.await.unwrap().unwrap_err();
+            assert!(
+                e.starts_with(P2P_UNREACHABLE) && e.contains("no address known"),
+                "{e}"
+            );
+        }
+
+        assert!(
+            drive(&mut host, 20, |h| !h.pending.contains_key(&target)).await,
+            "the dial is answered"
+        );
+        for (i, answer) in answers.into_iter().enumerate() {
+            let e = answer.await.unwrap().unwrap_err();
+            assert!(e.starts_with(P2P_UNREACHABLE), "{e}");
+            let contact = [0x6E + i as u8; 32];
             let text = explain_unreachable(dir.path(), &contact, target, e, since).await;
             assert_eq!(
                 Diag::find(&text).map(|d| d.why),

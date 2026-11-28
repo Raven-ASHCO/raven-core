@@ -19,6 +19,7 @@
 | `IPC_AUTH` | ipc | peer-cred / socket auth failed |
 | `IPC_FRAME` | ipc | malformed / oversized IPC frame |
 | `IPC_FORBIDDEN_FIELD` | ipc | request contained prohibited secret field name |
+| `IPC_CLIENT_GONE` | ipc | local: the program hung up before its answer, so nobody reads it: a send dial ended with it, or raven-node did not run a request whose program had hung up before raven-node began it (what only takes something away, or applies or brings forward what is already saved, still runs) |
 | `NOT_AVAILABLE` | ipc | local: a lab op this build does not serve: `SealUnderSession` outside a debug build's lab unlock (`RAVEN_LAB_TEST_A=1`); a release build never serves it (ADR 0004 D4; apps use `AppSubmit`) |
 | `POLICY_DENIED` | policy | local policy forbids bridge/store/relay action |
 | `ENVELOPE_MALFORMED` | parse | not a valid RavenEnvelopeV1 |

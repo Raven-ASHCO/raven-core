@@ -60,8 +60,10 @@ pub fn ipc_request(data_dir: &Path, req: &IpcRequest) -> Result<IpcResponse, Str
     ipc_request_timeout(data_dir, req, IPC_IO_TIMEOUT)
 }
 
-/// Single-shot connect: liveness probes (`ipc_ping`, daemon preflight) must
-/// fail fast when nothing is listening.
+/// One connect attempt to the socket file: liveness probes (`ipc_ping`,
+/// daemon preflight) must fail fast when nothing is listening. A busy
+/// raven-node embedded in this process (its queue of connections full) is
+/// waited for within `timeout` ([`in_process`]).
 pub fn ipc_request_timeout(
     data_dir: &Path,
     req: &IpcRequest,
@@ -76,7 +78,9 @@ pub fn ipc_request_timeout(
 
 /// Like [`ipc_request_timeout`], but a connect that is refused or finds no
 /// socket yet (daemon just auto-started, or restarting) is retried with a short
-/// backoff for [`IPC_CONNECT_RETRY_BUDGET`]. For dial requests only.
+/// backoff for [`IPC_CONNECT_RETRY_BUDGET`]. A busy raven-node in this process
+/// is tried again within that budget only, and the answer has all of
+/// `timeout` ([`in_process`]). For dial requests only.
 pub fn ipc_request_retrying_connect(
     data_dir: &Path,
     req: &IpcRequest,
@@ -92,9 +96,14 @@ pub fn ipc_request_retrying_connect(
 /// The request to a raven-node embedded in this process
 /// ([`raven_core::ipc::inproc`]: a socket pair instead of the socket file;
 /// the same frames, the same server). `None`: none is registered for
-/// `data_dir` and this process may use the socket file, as before. A node
-/// that is busy or stopping is tried again within `connect_budget`, as a
-/// refused socket connect is.
+/// `data_dir` and this process may use the socket file, as before.
+///
+/// A node is busy when every connection it serves and lets wait is taken.
+/// A single-shot request (no `connect_budget`) waits for a busy node within
+/// its own `timeout`. A dial keeps its own retry. A node that is busy or
+/// stopped is tried again within `connect_budget`, as a refused socket
+/// connect is. The answer has all of `timeout`, as before. [`RequestTime`]
+/// holds both rules.
 #[cfg(unix)]
 fn in_process(
     data_dir: &Path,
@@ -107,23 +116,94 @@ fn in_process(
         return None;
     }
     let target = "the raven-node in this app";
+    let time = RequestTime::new(Instant::now(), timeout, connect_budget);
+    let busy_until = time.busy_until();
     let connected = connect_with_retry(connect_budget, || {
-        inproc::connect(data_dir).unwrap_or_else(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "the embedded raven-node stopped",
-            ))
+        while_busy(busy_until, || {
+            inproc::connect(data_dir).unwrap_or_else(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the embedded raven-node stopped",
+                ))
+            })
         })
     });
     Some(
         connected
             .map_err(|e| ipc_connect_error(&e, target))
             .and_then(|mut stream| {
-                let _ = stream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
+                let answer = time.answer(Instant::now());
+                let _ = stream.set_read_timeout(Some(answer));
+                let _ = stream.set_write_timeout(Some(answer));
                 transact(&mut stream, req)
             }),
     )
+}
+
+/// The least time a single-shot request keeps for its answer. It is kept
+/// even after a wait that slept past the request's deadline (the app was
+/// suspended, say). A read timeout of zero is refused, and the stream
+/// would then have none.
+#[cfg(unix)]
+const BUSY_ANSWER_FLOOR: Duration = Duration::from_millis(100);
+
+/// The longest time a request's deadline is counted for. A longer timeout
+/// (no caller gives one) counts as this, so the deadline always fits.
+#[cfg(unix)]
+const LONGEST_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// How [`in_process`] spends a request's time.
+#[cfg(unix)]
+struct RequestTime {
+    start: Instant,
+    /// `start` plus the request's timeout, [`LONGEST_DEADLINE`] at most.
+    deadline: Instant,
+    timeout: Duration,
+    /// No connect budget: one request, not a dial.
+    single_shot: bool,
+}
+
+#[cfg(unix)]
+impl RequestTime {
+    fn new(start: Instant, timeout: Duration, connect_budget: Duration) -> Self {
+        let deadline = start + timeout.min(LONGEST_DEADLINE);
+        RequestTime {
+            start,
+            deadline,
+            timeout,
+            single_shot: connect_budget.is_zero(),
+        }
+    }
+
+    /// Until when a busy node is tried again ([`while_busy`]). A
+    /// single-shot request waits for a place in the first half of its time
+    /// and keeps the rest for the answer. It keeps at least
+    /// [`BUSY_ANSWER_FLOOR`] (or all of a shorter timeout). A request that
+    /// got a place with little time left would often give up while still in
+    /// the queue, and fail: raven-node runs only a few kinds of request
+    /// whose program hung up first (its `served_when_its_program_hung_up`).
+    /// A dial tries once here: [`connect_with_retry`] tries it again within
+    /// the dial's own budget.
+    fn busy_until(&self) -> Instant {
+        if !self.single_shot {
+            return self.start;
+        }
+        let time = self.deadline.duration_since(self.start);
+        let keep = (time / 2).max(time.min(BUSY_ANSWER_FLOOR));
+        self.start + time.saturating_sub(keep)
+    }
+
+    /// How long the answer may take when the request got its place at
+    /// `now`. A single-shot request has what is left until its deadline,
+    /// and never less than [`BUSY_ANSWER_FLOOR`] (or all of a shorter
+    /// timeout). A dial has all of its timeout, as before.
+    fn answer(&self, now: Instant) -> Duration {
+        if !self.single_shot {
+            return self.timeout;
+        }
+        let floor = self.timeout.min(BUSY_ANSWER_FLOOR);
+        self.deadline.saturating_duration_since(now).max(floor)
+    }
 }
 
 #[cfg(not(unix))]
@@ -173,8 +253,10 @@ pub fn learning_plan(data_dir: &Path, peer_pub_hex: &str) -> Result<Option<Learn
     learning_plan_within(data_dir, peer_pub_hex, IPC_IO_TIMEOUT)
 }
 
-/// [`learning_plan`] waiting at most `timeout` for the answer (a single
-/// connect, no retry): a stuck or absent service is an `Err`, never a hang.
+/// [`learning_plan`] waiting at most `timeout` for the answer. A refused
+/// connect is not tried again. A busy raven-node in this process is waited
+/// for within that time. A stuck or absent service is an `Err`, never a
+/// hang.
 pub fn learning_plan_within(
     data_dir: &Path,
     peer_pub_hex: &str,
@@ -417,6 +499,32 @@ fn connect_with_retry<T>(
                 delay = (delay * 2).min(Duration::from_millis(250));
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Runs `connect` again while it finds the node busy, until `deadline`.
+/// Busy is `WouldBlock`: the queue of connections of a raven-node in this
+/// process is full ([`in_process`]). The tries are a few milliseconds
+/// apart at first, since a busy node frees a place as soon as it has
+/// answered a connection. Any other result returns at once: a node that is
+/// not there is never waited for here.
+#[cfg(unix)]
+fn while_busy<T>(
+    deadline: Instant,
+    mut connect: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match connect() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && Instant::now() + delay < deadline =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            other => return other,
         }
     }
 }
@@ -1248,6 +1356,230 @@ mod tests {
             .unwrap_err();
             assert!(attempts.get() >= 2, "retried at least once");
             assert_eq!(err.kind(), ErrorKind::NotFound, "last error is returned");
+        }
+
+        /// A busy node (`WouldBlock`) is tried again until it takes the
+        /// connection; anything else, a node that is not there included,
+        /// returns at once.
+        #[test]
+        fn a_busy_node_is_tried_again_and_nothing_else_is() {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let attempts = Cell::new(0u32);
+            let got = while_busy(deadline, || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() < 4 {
+                    Err(Error::from(ErrorKind::WouldBlock))
+                } else {
+                    Ok(attempts.get())
+                }
+            })
+            .unwrap();
+            assert_eq!(got, 4);
+            for kind in [
+                ErrorKind::NotFound,
+                ErrorKind::ConnectionRefused,
+                ErrorKind::PermissionDenied,
+            ] {
+                attempts.set(0);
+                let err = while_busy::<()>(deadline, || {
+                    attempts.set(attempts.get() + 1);
+                    Err(Error::from(kind))
+                })
+                .unwrap_err();
+                assert_eq!((attempts.get(), err.kind()), (1, kind));
+            }
+        }
+
+        /// A node that stays busy is waited for until the deadline only (no
+        /// sooner than its last pause before it), and the request is then
+        /// told it is busy. A busy computer only makes the end later.
+        #[test]
+        fn a_node_that_stays_busy_is_waited_for_until_the_deadline() {
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(200);
+            let err = while_busy::<()>(deadline, || {
+                // A wait past the deadline ends here instead of hanging.
+                if started.elapsed() > Duration::from_secs(30) {
+                    return Err(Error::from(ErrorKind::TimedOut));
+                }
+                Err(Error::from(ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::WouldBlock, "given up busy");
+            assert!(
+                Instant::now() + Duration::from_millis(50) >= deadline,
+                "waited until the deadline"
+            );
+            let attempts = Cell::new(0u32);
+            let err = while_busy::<()>(Instant::now(), || {
+                attempts.set(attempts.get() + 1);
+                Err(Error::from(ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+            assert_eq!(
+                (attempts.get(), err.kind()),
+                (1, ErrorKind::WouldBlock),
+                "no time left: one try"
+            );
+        }
+
+        /// A single-shot request to a raven-node embedded in this process
+        /// that is busy at first waits within its own time. Busy here: the
+        /// node gives the first connections back, as with a full queue. The
+        /// request gets the answer once the node takes the connection.
+        /// Before, the first "takes no more connections now" was the
+        /// request's answer.
+        #[test]
+        fn a_single_shot_request_waits_for_a_busy_embedded_node() {
+            use raven_core::ipc::inproc;
+            use std::os::unix::net::UnixStream;
+            use std::sync::atomic::{AtomicU32, Ordering};
+            use std::sync::mpsc;
+            use std::sync::{Arc, Mutex};
+            let dir = short_tempdir();
+            let profile = dir.path().join("busy");
+            let connects = Arc::new(AtomicU32::new(0));
+            let (tx, rx) = mpsc::channel::<UnixStream>();
+            let tx = Mutex::new(tx);
+            let seen = connects.clone();
+            let _endpoint = inproc::register(
+                &profile,
+                Box::new(move |s| {
+                    if seen.fetch_add(1, Ordering::SeqCst) < 3 {
+                        return Err(s);
+                    }
+                    tx.lock().unwrap().send(s).map_err(|mpsc::SendError(s)| s)
+                }),
+            )
+            .unwrap();
+            let node = std::thread::spawn(move || {
+                let mut stream = rx.recv().unwrap();
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).unwrap();
+                let mut frame = len.to_vec();
+                frame.resize(4 + u32::from_be_bytes(len) as usize, 0);
+                stream.read_exact(&mut frame[4..]).unwrap();
+                assert!(raven_core::decode_request(&frame).is_ok());
+                let pong = IpcResponse::Pong { v: IPC_VERSION };
+                stream
+                    .write_all(&raven_core::encode_response(&pong).unwrap())
+                    .unwrap();
+            });
+            assert_eq!(
+                ipc_request_timeout(&profile, &ping(), Duration::from_secs(30)),
+                Ok(IpcResponse::Pong { v: IPC_VERSION })
+            );
+            assert_eq!(connects.load(Ordering::SeqCst), 4, "busy three times");
+            node.join().unwrap();
+        }
+
+        /// A request that waits for a busy raven-node in this process is told
+        /// it is not running as soon as the node stops (its endpoint goes).
+        /// The wait ends there, long before its half of the request's time.
+        #[test]
+        fn a_busy_embedded_node_that_stops_ends_the_wait() {
+            use raven_core::ipc::inproc;
+            use std::sync::mpsc;
+            use std::sync::Mutex;
+            let dir = short_tempdir();
+            let profile = dir.path().join("stops");
+            let (busy, found_busy) = mpsc::channel::<()>();
+            let busy = Mutex::new(busy);
+            let endpoint = inproc::register(
+                &profile,
+                Box::new(move |s| {
+                    let _ = busy.lock().unwrap().send(());
+                    Err(s)
+                }),
+            )
+            .unwrap();
+            let stops = std::thread::spawn(move || {
+                // This ends after 30 s even if the request never meets the
+                // busy node.
+                let met = found_busy.recv_timeout(Duration::from_secs(30)).is_ok();
+                drop(endpoint);
+                met
+            });
+            // A wait for the whole of its half (60 s) fails the bound below.
+            let started = Instant::now();
+            let err = ipc_request_timeout(&profile, &ping(), Duration::from_secs(120)).unwrap_err();
+            assert!(error_means_not_running(&err), "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the wait ended when the node stopped"
+            );
+            assert!(stops.join().unwrap(), "the request met the busy node");
+        }
+
+        /// A dial to a raven-node in this process that stays busy is tried
+        /// again within the dial's own connect budget only, not for half or
+        /// all of its time. It is then told the node did not answer.
+        #[test]
+        fn a_dial_tries_a_busy_embedded_node_within_its_connect_budget() {
+            use raven_core::ipc::inproc;
+            use std::sync::atomic::{AtomicU32, Ordering};
+            use std::sync::Arc;
+            let dir = short_tempdir();
+            let profile = dir.path().join("dial");
+            let tries = Arc::new(AtomicU32::new(0));
+            let seen = tries.clone();
+            let _endpoint = inproc::register(
+                &profile,
+                Box::new(move |s| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Err(s)
+                }),
+            )
+            .unwrap();
+            // A wait for half (60 s) or all of its time fails the bound below.
+            let started = Instant::now();
+            let err = ipc_request_retrying_connect(&profile, &ping(), Duration::from_secs(120))
+                .unwrap_err();
+            assert!(error_means_no_answer(&err), "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "within the connect budget"
+            );
+            assert!(tries.load(Ordering::SeqCst) >= 2, "tried again");
+        }
+
+        /// A single-shot request waits for a busy node in the first half of
+        /// its time and keeps the rest for the answer. The answer has what
+        /// is left, never less than the floor, even after a wait that slept
+        /// past the deadline. A timeout no longer than the floor does not
+        /// wait.
+        #[test]
+        fn a_single_shot_request_waits_half_its_time_and_keeps_the_rest() {
+            let start = Instant::now();
+            let second = Duration::from_secs(1);
+            let time = RequestTime::new(start, 10 * second, Duration::ZERO);
+            assert_eq!(time.busy_until(), start + 5 * second);
+            assert_eq!(time.answer(start), 10 * second);
+            assert_eq!(time.answer(start + 4 * second), 6 * second);
+            assert_eq!(time.answer(start + 30 * second), BUSY_ANSWER_FLOOR);
+
+            let time = RequestTime::new(start, Duration::from_millis(150), Duration::ZERO);
+            assert_eq!(time.busy_until(), start + Duration::from_millis(50));
+            let short = BUSY_ANSWER_FLOOR / 2;
+            let time = RequestTime::new(start, short, Duration::ZERO);
+            assert_eq!(time.busy_until(), start, "no time to wait");
+            assert_eq!(time.answer(start + second), short);
+
+            // A timeout too long for a deadline counts as the longest one.
+            let time = RequestTime::new(start, Duration::MAX, Duration::ZERO);
+            assert_eq!(time.busy_until(), start + LONGEST_DEADLINE / 2);
+        }
+
+        /// A dial tries a busy node once per round of its own connect retry,
+        /// and its answer has all of its timeout, as before.
+        #[test]
+        fn a_dial_keeps_its_own_retry_and_all_of_its_timeout() {
+            let start = Instant::now();
+            let timeout = Duration::from_secs(10);
+            let time = RequestTime::new(start, timeout, IPC_CONNECT_RETRY_BUDGET);
+            assert_eq!(time.busy_until(), start);
+            assert_eq!(time.answer(start), timeout);
+            assert_eq!(time.answer(start + 2 * timeout), timeout);
         }
 
         #[test]

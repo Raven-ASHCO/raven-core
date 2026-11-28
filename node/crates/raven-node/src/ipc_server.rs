@@ -603,8 +603,9 @@ fn handle_req(req: IpcRequest, data_dir: &Path, forward: &Option<ForwardQueue>) 
                     };
                 }
             };
-            // The program that sent is alive and handed its messages over
-            // itself ([`orphan_look`]).
+            // The program that sent handed its messages over itself
+            // ([`orphan_look`]), even one that hung up before raven-node
+            // began this kick ([`served_when_its_program_hung_up`]).
             note_send_kick(peer);
             if custody_now {
                 // `raven outbox hand-off`: friends may take what waits
@@ -1035,8 +1036,9 @@ impl PerContactLog {
 /// [`SendDialNote`]'s lines in this raven-node.
 static SEND_DIAL_LOG: std::sync::OnceLock<PerContactLog> = std::sync::OnceLock::new();
 
-/// The code of a send dial that ended because the program that asked for
-/// it hung up first (nobody reads the answer).
+/// The code of a request whose program hung up first (nobody reads the
+/// answer): a send dial that ended with it, or a request raven-node did
+/// not run ([`not_run`]).
 pub(crate) const CLIENT_GONE: &str = "IPC_CLIENT_GONE";
 
 /// How long after a send dial's program hung up raven-node looks at that
@@ -1129,7 +1131,8 @@ async fn orphan_look(peer: [u8; 32], hung_up: tokio::time::Instant) {
 /// check its own wait (25 s then, 40 s since 2026-11-16: ash's
 /// `ONION_SEND_BUDGET`), then queues the message and hangs up, while the dial ran on
 /// for up to 80 s beside the outbox's own and counted as Tor tried without
-/// an answer for the sends after it).
+/// an answer for the sends after it). `hangup` is looked at first, so the
+/// dial of a program that hung up before raven-node began it never starts.
 async fn logged_send_dial<F>(
     req: IpcRequest,
     hangup: impl std::future::Future<Output = ()>,
@@ -1141,12 +1144,13 @@ where
     let note = SendDialNote::of(&req);
     let started = std::time::Instant::now();
     let response = tokio::select! {
-        response = serve(req) => response,
+        biased;
         () = hangup => IpcResponse::Error {
             v: IPC_VERSION,
             code: CLIENT_GONE.into(),
             message: "the program that asked for this dial hung up; the dial ended with it".into(),
         },
+        response = serve(req) => response,
     };
     if let (Some(note), IpcResponse::Error { code, .. }) = (&note, &response) {
         if code == CLIENT_GONE {
@@ -1896,6 +1900,107 @@ async fn handle_unlock(
     }
 }
 
+/// Whether raven-node serves `req` although the program that sent it hung
+/// up before raven-node began it ([`dispatch_watched`]: its own wait ran
+/// out while the request waited for a place, or it was ended). Nobody reads
+/// the answer then, and a program whose wait ran out took the request as
+/// not done. So most requests are not run: none does late what its program
+/// was told had failed, and under load none takes the time of programs
+/// that still wait. Served all the same:
+/// - a send dial: it ends at once, and the outbox looks at its message
+///   ([`logged_send_dial`], W5-13);
+/// - what only takes something away: `Lock`; a policy, nearby, nearby's
+///   consent or background mail turned off; what was learned about one
+///   contact or all (asked when a contact is removed or blocked or its
+///   addresses change, and by `raven learning reset` and `learning off
+///   --forget`); an inbox ack of items the program is done with. Done late
+///   it surprises nobody; not done, it would keep what was let go;
+/// - what only applies or brings forward what is saved already: `SetLan`
+///   (ash wrote the setting first), `UpdateKick` (ash wrote the approved
+///   download first), `OutboxKick` (its outbox works on messages already in
+///   the store: not done, a send's queued message would wait for the
+///   outbox's next read of the store; a retry or a hand-off someone asked
+///   for is done as asked, late) and nearby's `foreground` (the hint of a
+///   send or an open chat, given 800 ms and never sent again: nearby
+///   advertises for that contact only while messages to them wait; not
+///   done, it would not until the next send or open chat).
+fn served_when_its_program_hung_up(req: &IpcRequest) -> bool {
+    match req {
+        IpcRequest::LanDial { .. }
+        | IpcRequest::InternetDial { .. }
+        | IpcRequest::P2pDial { .. }
+        | IpcRequest::NearbyDial { .. }
+        | IpcRequest::OnionDial { .. }
+        | IpcRequest::Lock { .. }
+        | IpcRequest::LearningReset { .. }
+        | IpcRequest::AppInboxAck { .. }
+        | IpcRequest::SetLan { .. }
+        | IpcRequest::OutboxKick { .. }
+        | IpcRequest::UpdateKick { .. } => true,
+        IpcRequest::SetPolicy {
+            bridge,
+            store,
+            relay,
+            ..
+        } => ![*bridge, *store, *relay].contains(&Some(true)),
+        IpcRequest::NearbyControl { action, .. } => {
+            matches!(
+                action.as_str(),
+                "off" | "disable" | "background_off" | "foreground"
+            )
+        }
+        IpcRequest::Ping { .. }
+        | IpcRequest::Status { .. }
+        | IpcRequest::EnqueueSealed { .. }
+        | IpcRequest::SealUnderSession { .. }
+        | IpcRequest::OnionWarm { .. }
+        | IpcRequest::OutboxStatus { .. }
+        | IpcRequest::OutboxList { .. }
+        | IpcRequest::AppSubmit { .. }
+        | IpcRequest::AppInboxPage { .. }
+        | IpcRequest::AgentSign { .. }
+        | IpcRequest::LanLocate { .. }
+        | IpcRequest::LearningPlan { .. }
+        | IpcRequest::Unlock { .. }
+        | IpcRequest::Arrivals { .. }
+        | IpcRequest::ContactReach { .. } => false,
+    }
+}
+
+/// The lines of the requests raven-node did not run ([`not_run`]): one
+/// key, so at most [`SEND_DIAL_LINES`] a minute however many there are.
+static NOT_RUN_LOG: std::sync::OnceLock<PerContactLog> = std::sync::OnceLock::new();
+
+/// The answer to a request raven-node did not run: its program hung up
+/// before raven-node began it ([`served_when_its_program_hung_up`]). Nobody
+/// reads it; it is written all the same, as every answer is.
+fn not_run() -> IpcResponse {
+    let log = NOT_RUN_LOG.get_or_init(PerContactLog::new);
+    if let Some(held_back) = log.hit("not run", std::time::Instant::now()) {
+        eprintln!("{}", not_run_line(held_back));
+    }
+    IpcResponse::Error {
+        v: IPC_VERSION,
+        code: CLIENT_GONE.into(),
+        message: "the program that sent this request hung up before raven-node began it; \
+                  it was not run"
+            .into(),
+    }
+}
+
+/// [`not_run`]'s line, `held_back` lines not written since the last one.
+fn not_run_line(held_back: u64) -> String {
+    let more = if held_back > 0 {
+        format!("; {held_back} more not logged since the last line")
+    } else {
+        String::new()
+    };
+    format!(
+        "raven-node ipc: a request was not run: the program that sent it hung up before \
+         raven-node began it{more}"
+    )
+}
+
 /// [`dispatch_watched`] for a program that never hangs up (tests).
 #[cfg(test)]
 async fn dispatch(
@@ -1907,15 +2012,30 @@ async fn dispatch(
 }
 
 /// Answer one request. `hangup` ends when the program that sent it closed
-/// its connection: a send dial ends then ([`logged_send_dial`]); every
-/// other request runs to its end.
+/// its connection. If it has ended before raven-node begins the request,
+/// most requests are not run ([`served_when_its_program_hung_up`]). A send
+/// dial ends when its program hangs up ([`logged_send_dial`]); every other
+/// request, once begun, runs to its end. A program that closes only its
+/// own sending half counts as hung up too: every program of Raven keeps
+/// its connection open until it has read the answer (T3 a).
 async fn dispatch_watched(
     frame: &[u8],
     data_dir: &Arc<PathBuf>,
     forward: &Arc<Mutex<Option<ForwardQueue>>>,
     hangup: impl std::future::Future<Output = ()>,
 ) -> IpcResponse {
+    let mut hangup = std::pin::pin!(hangup);
+    // One look, without waiting: has the program hung up already?
+    let gone = futures::FutureExt::now_or_never(hangup.as_mut()).is_some();
+    let hangup = async move {
+        if !gone {
+            hangup.await;
+        }
+    };
     match decode_request_checked(frame) {
+        // Nobody waits for this answer: most requests are not run (a line,
+        // at most 20 a minute).
+        Ok(req) if gone && !served_when_its_program_hung_up(&req) => not_run(),
         // Liveness: no lock, no I/O — a busy daemon must still answer Ping.
         Ok(IpcRequest::Ping { v }) => IpcResponse::Pong { v },
         // Lock v2 (P6.40): while locked only these four are served.
@@ -2317,6 +2437,11 @@ pub async fn run_inproc_server(
     let forward = open_forward_queue(forward_path)?;
     let (tx, mut incoming) =
         tokio::sync::mpsc::channel::<std::os::unix::net::UnixStream>(INPROC_BACKLOG);
+    // Registered after the queue is made, so it is dropped before the queue
+    // when this future ends (locals drop in reverse order). A connect never
+    // finds the queue closed while the node is registered. A connection
+    // given back always means a full queue: the node is busy
+    // (`raven_core::ipc::inproc::connect`).
     let _endpoint = raven_core::ipc::inproc::register(
         &data_dir,
         Box::new(move |stream| {
@@ -4662,6 +4787,11 @@ mod tests {
         assert!(closed.is_ok(), "the dial to Bob's address ended too");
     }
 
+    /// The tests that read or write [`SEND_KICKS`], one at a time: a kick
+    /// for everybody counts for every contact, and a test whose paused
+    /// clock runs a minute ahead drops the kicks of the others as old.
+    static SEND_KICKS_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// W5-13: a program that hangs up in the middle of a send dial and
     /// hands nothing over was ended: a moment later the outbox looks at
     /// that contact's messages. One that kicks the outbox itself (its wait
@@ -4669,6 +4799,7 @@ mod tests {
     /// kick for everybody; a kick for another contact does not count.
     #[tokio::test(start_paused = true)]
     async fn a_send_whose_program_vanished_is_looked_after() {
+        let _kicks = SEND_KICKS_TESTS.lock().await;
         // Keys no other test uses: the looks are counted per contact.
         let (bob, carol) = ([0xB7u8; 32], [0xC7u8; 32]);
 
@@ -4728,6 +4859,7 @@ mod tests {
             eprintln!("skipped: needs the lab backends and Internet direct");
             return;
         }
+        let _kicks = SEND_KICKS_TESTS.lock().await;
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let _alice = raven_core::load_or_create_identity(a.path()).unwrap().0;
         let bob = raven_core::load_or_create_identity(b.path()).unwrap().0;
@@ -4767,5 +4899,536 @@ mod tests {
             1,
             "the look came after the program vanished"
         );
+    }
+
+    fn client_gone(answer: &IpcResponse) -> bool {
+        matches!(answer, IpcResponse::Error { code, .. } if code == CLIENT_GONE)
+    }
+
+    fn set_relay(on: bool) -> Vec<u8> {
+        frame(&IpcRequest::SetPolicy {
+            v: IPC_VERSION,
+            bridge: None,
+            store: None,
+            relay: Some(on),
+        })
+    }
+
+    /// The requests raven-node still serves for a program that hung up
+    /// before raven-node began them ([`served_when_its_program_hung_up`]):
+    /// every send dial (which then ends at once), what only takes something
+    /// away, and what only applies or brings forward what is saved already.
+    /// Not a policy or nearby switch that turns something on, a read, an
+    /// unlock or a new message. Every kind of request is in one list or the
+    /// other.
+    #[test]
+    fn what_raven_node_serves_for_a_program_that_hung_up() {
+        let key = "ab".repeat(32);
+        let policy = |bridge, store, relay| IpcRequest::SetPolicy {
+            v: IPC_VERSION,
+            bridge,
+            store,
+            relay,
+        };
+        let kick = |peer_pub_hex: Option<String>, retry, custody_now| IpcRequest::OutboxKick {
+            v: IPC_VERSION,
+            peer_pub_hex,
+            retry,
+            custody_now,
+        };
+        let served = [
+            IpcRequest::LanDial {
+                v: IPC_VERSION,
+                lan_dial: "127.0.0.1:9".into(),
+                expected_pub_hex: key.clone(),
+                frames_b64: Vec::new(),
+            },
+            IpcRequest::InternetDial {
+                v: IPC_VERSION,
+                internet_dial: "127.0.0.1:9".into(),
+                expected_pub_hex: key.clone(),
+                frames_b64: Vec::new(),
+            },
+            IpcRequest::P2pDial {
+                v: IPC_VERSION,
+                multiaddr: "/ip4/127.0.0.1/tcp/9".into(),
+                expected_pub_hex: key.clone(),
+                frames_b64: Vec::new(),
+            },
+            IpcRequest::NearbyDial {
+                v: IPC_VERSION,
+                nearby_dial: "nearby".into(),
+                expected_pub_hex: key.clone(),
+                frames_b64: Vec::new(),
+            },
+            IpcRequest::OnionDial {
+                v: IPC_VERSION,
+                onion_dial: raven_core::onion::dial_for(&[0xab; 32]),
+                expected_pub_hex: key.clone(),
+                frames_b64: Vec::new(),
+            },
+            IpcRequest::Lock { v: IPC_VERSION },
+            IpcRequest::LearningReset {
+                v: IPC_VERSION,
+                peer_pub_hex: Some(key.clone()),
+            },
+            IpcRequest::LearningReset {
+                v: IPC_VERSION,
+                peer_pub_hex: None,
+            },
+            IpcRequest::AppInboxAck {
+                v: IPC_VERSION,
+                consumer: "agent".into(),
+                items: Vec::new(),
+                disposition: "done".into(),
+            },
+            IpcRequest::SetLan {
+                v: IPC_VERSION,
+                on: true,
+                until_ms: None,
+            },
+            IpcRequest::SetLan {
+                v: IPC_VERSION,
+                on: false,
+                until_ms: None,
+            },
+            kick(Some(key.clone()), false, false),
+            kick(None, false, false),
+            kick(Some(key.clone()), true, false),
+            kick(Some(key.clone()), true, true),
+            IpcRequest::UpdateKick { v: IPC_VERSION },
+            policy(Some(false), Some(false), Some(false)),
+            policy(None, None, Some(false)),
+            // Nothing turned on.
+            policy(None, None, None),
+        ];
+        let not_served = [
+            IpcRequest::Ping { v: IPC_VERSION },
+            IpcRequest::status(),
+            IpcRequest::status_retrying_key(),
+            IpcRequest::Unlock {
+                v: IPC_VERSION,
+                passphrase_b64: None,
+            },
+            IpcRequest::Unlock {
+                v: IPC_VERSION,
+                passphrase_b64: Some(raven_core::ipc::IpcSecret::new("words".into())),
+            },
+            IpcRequest::EnqueueSealed {
+                v: IPC_VERSION,
+                envelope_b64: String::new(),
+                peer_hint: None,
+            },
+            IpcRequest::SealUnderSession {
+                v: IPC_VERSION,
+                peer_hint: key.clone(),
+                app_payload_b64: String::new(),
+            },
+            IpcRequest::OnionWarm {
+                v: IPC_VERSION,
+                onion_dial: raven_core::onion::dial_for(&[0xab; 32]),
+                expected_pub_hex: key.clone(),
+                level: raven_core::ipc::WarmLevel::Link,
+            },
+            IpcRequest::OutboxStatus {
+                v: IPC_VERSION,
+                message_id_hex: "00".repeat(16),
+            },
+            IpcRequest::OutboxList {
+                v: IPC_VERSION,
+                peer_pub_hex: None,
+                limit: None,
+            },
+            IpcRequest::AppSubmit {
+                v: IPC_VERSION,
+                peer_identity_hex: key.clone(),
+                content_type: "text/plain".into(),
+                client_ref: "r1".into(),
+                body_b64: String::new(),
+                ttl_ms: None,
+                resend: false,
+            },
+            IpcRequest::AppInboxPage {
+                v: IPC_VERSION,
+                consumer: "agent".into(),
+                takeover: true,
+                content_type: None,
+                after: None,
+                limit: None,
+                wait_ms: Some(20_000),
+            },
+            IpcRequest::AgentSign {
+                v: IPC_VERSION,
+                statement: raven_core::agent_sign::AgentDelegationStatement {
+                    context: "ctx".into(),
+                    sender: "a".into(),
+                    recipient: "b".into(),
+                    task_id: "t".into(),
+                    kind: "k".into(),
+                    issued_at: 1,
+                    expires_at: 2,
+                    payload_sha256_hex: "00".repeat(32),
+                    nonce_hex: "00".repeat(16),
+                },
+            },
+            IpcRequest::LanLocate {
+                v: IPC_VERSION,
+                peer_pub_hex: key.clone(),
+                wait_ms: 1_000,
+            },
+            IpcRequest::LearningPlan {
+                v: IPC_VERSION,
+                peer_pub_hex: key.clone(),
+            },
+            IpcRequest::Arrivals { v: IPC_VERSION },
+            IpcRequest::ContactReach {
+                v: IPC_VERSION,
+                peer_pub_hex: key.clone(),
+                routes: vec![raven_core::ipc::ReachRoute {
+                    carrier: "lan".into(),
+                    dial: "127.0.0.1:9".into(),
+                }],
+            },
+            policy(Some(true), None, None),
+            policy(None, Some(true), None),
+            policy(None, None, Some(true)),
+            // One turned on, the others off.
+            policy(Some(false), Some(true), Some(false)),
+        ];
+        let nearby: Vec<_> = raven_core::ipc::NEARBY_CONTROL_ACTIONS
+            .iter()
+            .map(|action| IpcRequest::NearbyControl {
+                v: IPC_VERSION,
+                action: (*action).into(),
+                peer_pub_hex: Some(key.clone()),
+                ttl_secs: None,
+            })
+            .collect();
+        // Turned off, or a send's hint.
+        let nearby_served = ["off", "disable", "background_off", "foreground"];
+        for req in &served {
+            assert!(served_when_its_program_hung_up(req), "{req:?}");
+        }
+        for req in &not_served {
+            assert!(!served_when_its_program_hung_up(req), "{req:?}");
+        }
+        for (req, action) in nearby.iter().zip(raven_core::ipc::NEARBY_CONTROL_ACTIONS) {
+            assert_eq!(
+                served_when_its_program_hung_up(req),
+                nearby_served.contains(&action),
+                "{action}"
+            );
+        }
+        let kinds: std::collections::HashSet<_> = served
+            .iter()
+            .chain(&not_served)
+            .chain(&nearby)
+            .map(std::mem::discriminant)
+            .collect();
+        assert_eq!(kinds.len(), 28, "every kind of request is in a list");
+    }
+
+    /// The line of a request not run, with and without lines held back.
+    #[test]
+    fn a_request_not_run_has_its_line() {
+        let line = "raven-node ipc: a request was not run: the program that sent it hung up \
+                    before raven-node began it";
+        assert_eq!(not_run_line(0), line);
+        for held_back in [1, 3] {
+            assert_eq!(
+                not_run_line(held_back),
+                format!("{line}; {held_back} more not logged since the last line")
+            );
+        }
+    }
+
+    /// A program that hung up before raven-node began its request (its wait
+    /// ran out while the request waited for a place): the request is not
+    /// run, here a relay turned on that its program was told had failed,
+    /// and the answer nobody reads says so. From a program that waits, the
+    /// same request is run.
+    #[tokio::test]
+    async fn a_request_whose_program_hung_up_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dd, fq) = shared(dir.path());
+        let answer = dispatch(&set_relay(false), &dd, &fq).await;
+        assert!(matches!(answer, IpcResponse::Accepted { .. }), "{answer:?}");
+
+        let answer = dispatch_watched(&set_relay(true), &dd, &fq, std::future::ready(())).await;
+        assert!(client_gone(&answer), "{answer:?}");
+        assert!(!load_policy(dir.path()).relay, "the relay stayed off");
+
+        let answer = dispatch(&set_relay(true), &dd, &fq).await;
+        assert!(matches!(answer, IpcResponse::Accepted { .. }), "{answer:?}");
+        assert!(load_policy(dir.path()).relay, "on for a program that waits");
+    }
+
+    /// What only takes something away or brings forward what is saved
+    /// already is served although its program hung up before raven-node
+    /// began it: a relay turned off is off, the outbox hears of a send's
+    /// message, and the lock is taken. An unlock is not: a node is never
+    /// unlocked for a program that is gone.
+    #[test]
+    fn a_switch_turned_off_a_kick_or_a_lock_is_served_for_a_program_that_hung_up() {
+        use raven_core::security_gate::{set_lab_for_this_thread, SecGate};
+        let _state = crate::lan_direct::listener_state_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (dd, fq) = shared(dir.path());
+        let gone = || std::future::ready(());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _kicks = SEND_KICKS_TESTS.lock().await;
+            let answer = dispatch(&set_relay(true), &dd, &fq).await;
+            assert!(matches!(answer, IpcResponse::Accepted { .. }), "{answer:?}");
+            let answer = dispatch_watched(&set_relay(false), &dd, &fq, gone()).await;
+            assert!(matches!(answer, IpcResponse::Accepted { .. }), "{answer:?}");
+            assert!(!load_policy(dir.path()).relay, "the relay is off");
+
+            // A key no other test uses: kicks are kept per contact.
+            let peer = [0x6Bu8; 32];
+            let before = tokio::time::Instant::now();
+            let kick = frame(&IpcRequest::OutboxKick {
+                v: IPC_VERSION,
+                peer_pub_hex: Some(hex::encode(peer)),
+                retry: false,
+                custody_now: false,
+            });
+            let answer = dispatch_watched(&kick, &dd, &fq, gone()).await;
+            assert!(!client_gone(&answer), "{answer:?}");
+            assert!(kicked_since(&peer, before), "the outbox heard of it");
+
+            // This test thread's own lock and gate.
+            set_lab_for_this_thread(SecGate::LocalProtection, Some(true));
+            let lock = frame(&IpcRequest::Lock { v: IPC_VERSION });
+            let answer = dispatch_watched(&lock, &dd, &fq, gone()).await;
+            assert!(
+                matches!(answer, IpcResponse::LockState { locked: true, .. }),
+                "{answer:?}"
+            );
+            let unlock = frame(&IpcRequest::Unlock {
+                v: IPC_VERSION,
+                passphrase_b64: None,
+            });
+            let answer = dispatch_watched(&unlock, &dd, &fq, gone()).await;
+            assert!(client_gone(&answer), "{answer:?}");
+            assert!(crate::lock::is_locked(), "still locked");
+            let answer = dispatch(&unlock, &dd, &fq).await;
+            assert!(
+                matches!(answer, IpcResponse::LockState { locked: false, .. }),
+                "{answer:?}"
+            );
+            set_lab_for_this_thread(SecGate::LocalProtection, None);
+        });
+    }
+
+    /// A send dial whose program hung up before raven-node began it never
+    /// starts: it ends at once (`IPC_CLIENT_GONE`), and the outbox looks at
+    /// the contact's messages a moment later (W5-13), as after a program
+    /// ended in the middle of its dial; through the dispatcher too. A dial
+    /// whose program waits is served, and one whose program hangs up during
+    /// it ends then.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_dial_whose_program_hung_up_never_starts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _kicks = SEND_KICKS_TESTS.lock().await;
+        // Keys no other test uses: the looks are counted per contact.
+        let (first, later, dispatched) = ([0xE3u8; 32], [0xE4u8; 32], [0xE5u8; 32]);
+        let dial = |peer: &[u8; 32]| IpcRequest::InternetDial {
+            v: IPC_VERSION,
+            internet_dial: "127.0.0.1:9".into(),
+            expected_pub_hex: hex::encode(peer),
+            frames_b64: Vec::new(),
+        };
+        let began = AtomicUsize::new(0);
+        let answers = || async {
+            began.fetch_add(1, Ordering::SeqCst);
+            IpcResponse::Pong { v: IPC_VERSION }
+        };
+        // Many times: were the dial looked at as early as the hang-up, it
+        // would start in about half of them.
+        for _ in 0..32 {
+            let answer =
+                logged_send_dial(dial(&first), std::future::ready(()), |_| answers()).await;
+            assert!(client_gone(&answer), "{answer:?}");
+        }
+        assert_eq!(began.load(Ordering::SeqCst), 0, "no dial began");
+
+        let answer =
+            logged_send_dial(dial(&later), std::future::pending::<()>(), |_| answers()).await;
+        assert_eq!(answer, IpcResponse::Pong { v: IPC_VERSION }, "served");
+        let answer = logged_send_dial(
+            dial(&later),
+            tokio::time::sleep(Duration::from_secs(1)),
+            |_| async {
+                began.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<IpcResponse>().await
+            },
+        )
+        .await;
+        assert!(client_gone(&answer), "{answer:?}");
+        assert_eq!(began.load(Ordering::SeqCst), 2, "both began");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (dd, fq) = shared(dir.path());
+        let answer =
+            dispatch_watched(&frame(&dial(&dispatched)), &dd, &fq, std::future::ready(())).await;
+        assert!(client_gone(&answer), "{answer:?}");
+
+        tokio::time::sleep(ORPHAN_LOOK_AFTER + Duration::from_secs(1)).await;
+        assert_eq!(orphan_looks(&first), 32, "a look after each");
+        assert_eq!(orphan_looks(&later), 1, "after the one that hung up");
+        assert_eq!(orphan_looks(&dispatched), 1, "through the dispatcher");
+    }
+
+    /// On a connection: a program that writes its request and hangs up at
+    /// once (as one whose wait ran out while its request waited for a
+    /// place) has it not run: on a socket the node takes after the program
+    /// left (as from the in-process queue or a socket's backlog), on one it
+    /// holds before the program leaves, and on a pipe in memory (the tests'
+    /// own; the Windows named pipe is not tried here). A program that waits
+    /// has the same request run and gets its answer.
+    #[tokio::test]
+    async fn a_program_that_hung_up_before_its_request_began_has_it_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dd, fq) = shared(dir.path());
+        let answer = dispatch(&set_relay(false), &dd, &fq).await;
+        assert!(matches!(answer, IpcResponse::Accepted { .. }), "{answer:?}");
+        let relay_on = set_relay(true);
+
+        #[cfg(unix)]
+        {
+            let (mut program, node_end) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::io::Write::write_all(&mut program, &relay_on).unwrap();
+            drop(program);
+            node_end.set_nonblocking(true).unwrap();
+            let node_end = UnixStream::from_std(node_end).unwrap();
+            serve_one(node_end, dd.clone(), fq.clone()).await;
+            assert!(!load_policy(dir.path()).relay, "taken after it left");
+
+            let (mut program, node_end) = UnixStream::pair().unwrap();
+            program.write_all(&relay_on).await.unwrap();
+            drop(program);
+            serve_one(node_end, dd.clone(), fq.clone()).await;
+            assert!(!load_policy(dir.path()).relay, "held before it left");
+        }
+        let (mut program, node_end) = tokio::io::duplex(1 << 16);
+        program.write_all(&relay_on).await.unwrap();
+        drop(program);
+        serve_one(node_end, dd.clone(), fq.clone()).await;
+        assert!(!load_policy(dir.path()).relay, "a pipe in memory");
+
+        let (mut program, node_end) = tokio::io::duplex(1 << 16);
+        let serving = tokio::spawn(serve_one(node_end, dd.clone(), fq.clone()));
+        program.write_all(&relay_on).await.unwrap();
+        let answer = raven_core::decode_response(&read_frame(&mut program).await.unwrap());
+        assert!(
+            matches!(answer, Ok(IpcResponse::Accepted { .. })),
+            "{answer:?}"
+        );
+        drop(program);
+        serving.await.unwrap();
+        assert!(load_policy(dir.path()).relay, "run for a waiting program");
+    }
+
+    /// The case the look is for, end to end through the in-process
+    /// endpoint of an embedded node (the app's way to its node): every place
+    /// is taken by a program that waits, a program's request waits for a
+    /// place, and that program's own wait runs out, so it hangs up. When a
+    /// place frees, raven-node takes the connection and does not run the
+    /// request, and goes on answering. The same request from a program that
+    /// waits is run.
+    #[cfg(all(unix, feature = "embedded"))]
+    #[test]
+    fn a_request_that_waited_for_a_place_after_its_program_left_is_not_run() {
+        use std::io::{Read, Write};
+        // About 130 descriptors (an in-process connection is a pair of
+        // sockets), beside the other tests': macOS starts a process at 256.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: this process's own limit, plain data; a refusal leaves it
+        // as it was.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < 1024 {
+                limit.rlim_cur = limit.rlim_max.min(1024);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("p");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let node = runtime.spawn(run_inproc_server(profile.clone(), None));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !raven_core::ipc::inproc::is_registered(&profile) {
+            assert!(std::time::Instant::now() < deadline, "the node registered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A connection, tried again while the node's queue is full.
+        let connect = || loop {
+            match raven_core::ipc::inproc::connect(&profile).expect("registered") {
+                Ok(stream) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("connect: {e}"),
+            }
+        };
+        let answer = |mut stream: std::os::unix::net::UnixStream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).expect("an answer");
+            let mut got = len.to_vec();
+            got.resize(4 + u32::from_be_bytes(len) as usize, 0);
+            stream.read_exact(&mut got[4..]).expect("all of it");
+            raven_core::decode_response(&got).unwrap()
+        };
+        let ask = |request: &[u8]| {
+            let mut stream = connect();
+            stream.write_all(request).unwrap();
+            answer(stream)
+        };
+        let accepted = ask(&set_relay(false));
+        assert!(
+            matches!(accepted, IpcResponse::Accepted { .. }),
+            "{accepted:?}"
+        );
+
+        // Every place taken by a program that has not sent its request yet
+        // (raven-node waits 10 s for it, and all below is done well within).
+        let mut waiting: Vec<_> = (0..MAX_IPC_CONNECTIONS).map(|_| connect()).collect();
+        // A request waits for a place; its program gives up and hangs up.
+        let mut gone = connect();
+        gone.write_all(&set_relay(true)).unwrap();
+        drop(gone);
+        // Behind it, a Ping from a program that waits.
+        let mut ping = connect();
+        ping.write_all(&frame(&IpcRequest::Ping { v: IPC_VERSION }))
+            .unwrap();
+        // One place frees, and no other: the connections are taken in
+        // order, so the request that waited is taken first, and the Ping
+        // only once raven-node is done with that request.
+        drop(waiting.pop());
+        assert_eq!(answer(ping), IpcResponse::Pong { v: IPC_VERSION });
+        assert!(!load_policy(&profile).relay, "the relay stayed off");
+
+        drop(waiting);
+        let accepted = ask(&set_relay(true));
+        assert!(
+            matches!(accepted, IpcResponse::Accepted { .. }),
+            "{accepted:?}"
+        );
+        assert!(load_policy(&profile).relay, "run for a waiting program");
+        node.abort();
+        runtime.shutdown_timeout(Duration::from_secs(5));
     }
 }

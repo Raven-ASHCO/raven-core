@@ -1355,20 +1355,40 @@ fn hangup_before_the_answer() {
         Box::new(Client::with_data_dir(dir.clone())),
     );
     let _stops = StopsNode(&a);
-    a.start();
+    // A node that runs is all this needs, not its LAN listener (which a busy
+    // computer may bind after the start's own wait for it: `listening` is
+    // then missing from the start's answer).
+    let st = a.ok("node.start", json!({}));
+    assert_eq!(
+        (st["running"].as_bool(), st["embedded"].as_bool()),
+        (Some(true), Some(true)),
+        "{st}"
+    );
 
-    // Ask and hang up at once, again and again: the node's answer finds
-    // nobody.
+    // Ask and hang up at once, again and again (200 times): the node's
+    // answer finds nobody. In rounds of 20, well under the 64 connections
+    // the node lets wait for it (past them a connect is told to try again,
+    // as a full socket backlog does). The connections wait in order, so once
+    // the node answers a Ping sent after a round, it has taken every
+    // connection of that round: at most one round waits at a time, however
+    // slowly a busy computer lets the node take them.
     let ping = raven_core::encode_request(&raven_core::ipc::IpcRequest::Ping {
         v: raven_core::ipc::IPC_VERSION,
     })
     .unwrap();
-    for _ in 0..200 {
-        let mut asked = raven_core::ipc::inproc::connect(&dir)
-            .expect("the node runs in this process")
-            .expect("it takes a connection");
-        asked.write_all(&ping).unwrap();
-        drop(asked);
+    for _ in 0..10 {
+        for _ in 0..20 {
+            let mut asked = raven_core::ipc::inproc::connect(&dir)
+                .expect("the node runs in this process")
+                .expect("it takes a connection");
+            asked.write_all(&ping).unwrap();
+            drop(asked);
+        }
+        let answer = answer_to(&dir, &ping);
+        assert!(
+            matches!(answer, raven_core::ipc::IpcResponse::Pong { .. }),
+            "{answer:?}"
+        );
     }
     std::thread::sleep(Duration::from_secs(2));
 
@@ -1376,6 +1396,25 @@ fn hangup_before_the_answer() {
     let st = a.ok("node.status", json!({}));
     assert_eq!(st["running"], true, "{st}\n{}", a.log());
     assert!(sigpipe_is_ignored(), "the engine left SIGPIPE's default");
+}
+
+/// The node's answer to `request` on an in-process connection of its own,
+/// read whole.
+#[cfg(unix)]
+fn answer_to(dir: &Path, request: &[u8]) -> raven_core::ipc::IpcResponse {
+    let mut asked = raven_core::ipc::inproc::connect(dir)
+        .expect("the node runs in this process")
+        .expect("it takes a connection");
+    asked
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    asked.write_all(request).unwrap();
+    let mut frame = vec![0u8; 4];
+    asked.read_exact(&mut frame).expect("the node answers");
+    let n = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    frame.resize(4 + n, 0);
+    asked.read_exact(&mut frame[4..]).expect("its whole answer");
+    raven_core::decode_response(&frame).unwrap()
 }
 
 /// Real Arti inside an engine's process (feature `tor-embedded`) until Tor
