@@ -12,6 +12,9 @@ BIN="${RAVEN_BIN_DIR:-$ROOT/target/debug}"   # optional prebuilt debug bin dir
 ASH="$BIN/ash"
 export PATH="${HOME}/.cargo/bin:${PATH}"
 export NO_COLOR=1
+# The plain screens are checked as a user sees them: the developer rows only
+# where this script asks for them.
+unset RAVEN_VERBOSE ASH_VERBOSE
 
 if [[ ! -x "$ASH" && -x "${ASH}.exe" ]]; then
   ASH="${ASH}.exe"
@@ -44,10 +47,26 @@ mkdir -p "$DATA1"
 # Drive: y (first-run wizard creates identity) → 3 status → 1 send(no contact→n) → 5 contacts → q
 printf 'y\n3\n1\nn\n5\n\nq\n' | raven_timeout 120 "$ASH" --data-dir "$DATA1" >"$WORKDIR/fresh.log" 2>&1 || true
 grep -q 'identity created\|● identity' "$WORKDIR/fresh.log"
-grep -q 'serverless_rvn1' "$WORKDIR/fresh.log"
+# Menu 3 showed the status screen. The plain screen keeps the rows only a
+# developer reads back (field test E3): the messaging path is still checked
+# there, and named only when asked for (`status --verbose`, RAVEN_VERBOSE=1).
+grep -q '^STATUS ' "$WORKDIR/fresh.log"
+grep -q '^CONNECTIONS ' "$WORKDIR/fresh.log"
+if grep -q 'serverless_rvn1\|path_rule\|FastAPI' "$WORKDIR/fresh.log"; then
+  echo "the plain status screen must not show the developer rows" >&2
+  cat "$WORKDIR/fresh.log" >&2
+  exit 1
+fi
 grep -q 'no contacts yet\|Add someone first\|Add a contact first' "$WORKDIR/fresh.log"
 grep -q 'Contacts\|No contacts yet\|Contacts menu' "$WORKDIR/fresh.log"
 grep -q 'fly safe' "$WORKDIR/fresh.log"
+# The path proof: the same menu status of the same profile, asked for its
+# developer rows, names the serverless path and its rule.
+printf '3\nq\n' | raven_timeout 120 env RAVEN_VERBOSE=1 "$ASH" --data-dir "$DATA1" >"$WORKDIR/fresh_verbose.log" 2>&1 || true
+grep -q '^STATUS ' "$WORKDIR/fresh_verbose.log"
+grep -q 'messaging  *serverless_rvn1 ' "$WORKDIR/fresh_verbose.log"
+grep -q 'path_rule  *never silently uses FastAPI' "$WORKDIR/fresh_verbose.log"
+grep -q 'fly safe' "$WORKDIR/fresh_verbose.log"
 echo "fresh menus OK"
 
 # --- With identity: whoami + contact add CLI + send empty-path teaches ---
