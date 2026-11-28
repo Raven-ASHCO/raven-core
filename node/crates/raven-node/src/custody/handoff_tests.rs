@@ -49,6 +49,13 @@ type Looks<'a> = (
     &'a dyn Fn(&[u8; 32]),
 );
 
+/// What bounds a test's forward pass: a mail check's budget, and the node's
+/// word on whether it is stopping.
+type Check<'a> = (
+    &'a (dyn Fn() -> Option<Duration> + Sync),
+    &'a (dyn Fn() -> bool + Sync),
+);
+
 const DAY: u64 = 24 * 60 * 60 * 1000;
 const A: usize = 0;
 const B: usize = 1;
@@ -509,6 +516,7 @@ impl World {
             // other nodes here, under the gates this thread set.
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         fetch_pass_with(shared, dir, &self.ids[n], at, wall, &mut io).inbox_changed
     }
@@ -548,6 +556,7 @@ impl World {
             // other nodes here, under the gates this thread set.
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         forward_pass_with(shared, dir, at, wall, &mut io)
     }
@@ -560,8 +569,22 @@ impl World {
         &self,
         n: usize,
         shared: &Mutex<Shared>,
-        (at, wall): (Instant, u64),
+        at: (Instant, u64),
         budget: &(dyn Fn() -> Option<Duration> + Sync),
+        looks: Looks<'_>,
+        out: &(dyn Fn() + Sync),
+    ) -> ForwardPass {
+        self.forward_as(n, shared, at, (budget, &not_stopping), looks, out)
+    }
+
+    /// [`Self::forward_within`] in a node that says whether it is stopping
+    /// (`check`: the mail check's budget, and the node's word).
+    fn forward_as(
+        &self,
+        n: usize,
+        shared: &Mutex<Shared>,
+        (at, wall): (Instant, u64),
+        (budget, stopping): Check<'_>,
         (finds, find_failed, want): Looks<'_>,
         out: &(dyn Fn() + Sync),
     ) -> ForwardPass {
@@ -586,6 +609,7 @@ impl World {
             kick: &|_| {},
             at_once: 1,
             budget,
+            stopping,
         };
         forward_pass_with(shared, dir, at, wall, &mut io)
     }
@@ -1235,6 +1259,165 @@ fn fw10_a_dial_the_stop_ends_is_no_failure_of_the_next_hop() {
     let pass = w.forward(F1, &s1, t0, wall);
     assert!(!pass.stopped);
     assert_eq!((pass.dials, pass.kept), (1, 1));
+    assert_eq!(w.forward_rows(F1, wall + 90_000)[0].1, 1, "one try");
+}
+
+/// The stop comes before a spent budget in the forward pass too (review of
+/// the release candidate's first custody merge, nit; as in a fetch turn). A
+/// mail check's time is up as the pass begins, and the node is stopping:
+/// the pass says the node stopped, not that a check cut it. F2 is not
+/// wanted from the LAN beacon, nothing is dialled, and what the network
+/// change made due stays due, the row untried. In a node that runs on the
+/// check cut the pass, as before.
+#[test]
+fn fw11_the_stop_comes_before_a_spent_budget_as_a_forward_pass_begins() {
+    if !lab_backends() {
+        return;
+    }
+    let _g = Gates::on(true);
+    let (w, s1) = forwarded(0x9c);
+    let f2 = w.keys[F2];
+    let wanted = AtomicUsize::new(0);
+    let want = |_: &[u8; 32]| {
+        wanted.fetch_add(1, Ordering::SeqCst);
+    };
+    let finds = |_: &[u8; 32]| Vec::new();
+    let find_failed = |_: &[u8; 32], _: &str| {};
+    let looks: Looks<'_> = (&finds, &find_failed, &want);
+    let out = AtomicUsize::new(0);
+    let spent = || Some(Duration::ZERO);
+    let (t0, wall) = (Instant::now(), now());
+    for (at, stopping) in [(t0, true), (t0 + LATER, false)] {
+        lock_of(&s1).network_changed(at);
+        let pass = w.forward_as(
+            F1,
+            &s1,
+            (at, wall),
+            (&spent, &move || stopping),
+            looks,
+            &|| {
+                out.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        // Whether the pass says the node stopped, its dials, the dials
+        // that went out, and the beacon's wants.
+        assert_eq!(
+            (
+                pass.stopped,
+                pass.dials,
+                out.load(Ordering::SeqCst),
+                wanted.load(Ordering::SeqCst)
+            ),
+            (stopping, 0, 0, 0),
+            "stopping {stopping}"
+        );
+        let s = lock_of(&s1);
+        assert!(
+            s.forward_all && !s.forward_wait.contains_key(&f2),
+            "still due, no retry wait"
+        );
+        drop(s);
+        assert_eq!(w.forward_rows(F1, wall), [(f2, 0)], "the row, untried");
+    }
+}
+
+/// ... and in a round: the check's time runs out, and the node begins to
+/// stop, while the dial to F2's beacon find is out. Its saved route is not
+/// dialled, and the pass says the node stopped: the find is not forgotten,
+/// no dial is counted, no retry wait starts, and what was due stays due.
+/// In a node that runs on the check cut the round, as before.
+#[test]
+fn fw11_the_stop_comes_before_a_spent_budget_in_a_forward_round() {
+    if !lab_backends() {
+        return;
+    }
+    let _g = Gates::on(true);
+    let (w, s1) = forwarded(0x9e);
+    let f2 = w.keys[F2];
+    let find = "192.168.1.97:47533";
+    let finds = |hop: &[u8; 32]| {
+        if *hop == f2 {
+            vec![find.to_string()]
+        } else {
+            Vec::new()
+        }
+    };
+    let forgot: Mutex<Vec<String>> = Mutex::default();
+    let find_failed = |_: &[u8; 32], dial: &str| forgot.lock().unwrap().push(dial.to_string());
+    let want = |_: &[u8; 32]| {};
+    let looks: Looks<'_> = (&finds, &find_failed, &want);
+    let (t0, wall) = (Instant::now(), now());
+    for (at, stopping) in [(t0, true), (t0 + LATER, false)] {
+        lock_of(&s1).network_changed(at);
+        let (out, up) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let budget = || {
+            Some(if up.load(Ordering::SeqCst) {
+                Duration::ZERO
+            } else {
+                LATER
+            })
+        };
+        let pass = w.forward_as(
+            F1,
+            &s1,
+            (at, wall),
+            (&budget, &|| stopping && up.load(Ordering::SeqCst)),
+            looks,
+            &|| {
+                out.fetch_add(1, Ordering::SeqCst);
+                up.store(true, Ordering::SeqCst);
+            },
+        );
+        // Whether the pass says the node stopped, its dials, and the dials
+        // that went out (the find's; not its saved route's).
+        assert_eq!(
+            (pass.stopped, pass.dials, out.load(Ordering::SeqCst)),
+            (stopping, 0, 1),
+            "stopping {stopping}"
+        );
+        assert!(forgot.lock().unwrap().is_empty(), "the find stays");
+        let s = lock_of(&s1);
+        assert!(
+            s.forward_all && !s.forward_wait.contains_key(&f2),
+            "still due, no retry wait"
+        );
+        drop(s);
+        assert_eq!(w.forward_rows(F1, wall), [(f2, 0)], "the row, untried");
+    }
+}
+
+/// A stopping node's own pass forwards nothing ([`node_pass`]: the next
+/// node's pass does; the same review, medium: nothing reached that guard).
+/// F1 holds a row for F2, due, and fetches from nobody. With the node
+/// stopping, its pass dials nobody and the row waits as it was, untried;
+/// its fetch had nothing to leave, so it finished. The same pass in a node
+/// that runs on dials F2.
+#[test]
+fn fw12_a_stopping_nodes_pass_forwards_nothing() {
+    if !lab_backends() {
+        return;
+    }
+    let _g = Gates::on(true);
+    let _passes = passes_for_tests();
+    let (w, s1) = forwarded(0x9d);
+    let f2 = w.keys[F2];
+    let dir = w.dir(F1);
+    let wall = now();
+    let fetches_from = fetch_targets(dir, &w.keys[F1], wall).unwrap();
+    assert!(fetches_from.is_empty(), "F1 fetches from nobody");
+    let dials = Mutex::new(Vec::<String>::new());
+    let net = |route: &OutboxRoute, expected: &str, frames: &[Vec<u8>], _: Option<Duration>| {
+        dials.lock().unwrap().push(expected.to_owned());
+        w.net
+            .dial(dir, route, expected, frames)
+            .map(|replies| (replies, Some(DeliveryPath::Direct)))
+    };
+    let finished = node_pass(&s1, dir, &w.ids[F1], &net, &|| true);
+    assert!(finished, "its fetch left nobody");
+    assert!(dials.lock().unwrap().is_empty(), "a stopping node dialled");
+    assert_eq!(w.forward_rows(F1, wall), [(f2, 0)], "the row, untried");
+    node_pass(&s1, dir, &w.ids[F1], &net, &not_stopping);
+    assert_eq!(*dials.lock().unwrap(), [hex::encode(f2)], "F2 is dialled");
     assert_eq!(w.forward_rows(F1, wall + 90_000)[0].1, 1, "one try");
 }
 

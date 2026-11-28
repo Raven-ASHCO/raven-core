@@ -1653,12 +1653,31 @@ struct PassIo<'a> {
     /// ([`CheckBudget`]; `None`: no check runs). Once it is spent no turn
     /// starts and no dial goes out.
     budget: &'a (dyn Fn() -> Option<Duration> + Sync),
+    /// Whether the node is stopping (its service's life, service_life.rs;
+    /// a test's pass: its own word). Once it is, no turn starts: one that
+    /// was due is left as it is and the pass ends as stopped
+    /// ([`Pass::plan`]), and the stop comes before a spent budget
+    /// ([`Self::budget_ends_it`]). The pass asked nobody before: a
+    /// stopping node went on starting turns, each ended at its first dial,
+    /// until one of them was noted (review of the release candidate's
+    /// first custody merge, low).
+    stopping: &'a (dyn Fn() -> bool + Sync),
 }
 
 impl PassIo<'_> {
     /// A bounded mail check's time is up: no new turn.
     fn budget_spent(&self) -> bool {
         (self.budget)().is_some_and(|left| left.is_zero())
+    }
+
+    /// The check's time is up and the node runs on: the budget ends the
+    /// pass's work, which finished as far as the check let it. Not while
+    /// the node is stopping: then the stop ends it, where a turn was due
+    /// ([`Pass::plan`]), so that a pass the stop ended is never taken for
+    /// one that finished (the stop won before mail friends were asked at
+    /// the same time: every dial asked the service's life first).
+    fn budget_ends_it(&self) -> bool {
+        self.budget_spent() && !(self.stopping)()
     }
 }
 
@@ -1693,9 +1712,10 @@ fn within_check<R>(
 /// One fetch pass of the node (blocking pool): every due custodian, then
 /// (custody handoff) one forward pass ([`node_pass`]), each dial over this
 /// device's routes, in the service's life ([`node_dial`]). The service's
-/// stop ends the fetch at the dials it is in, and it did not finish then:
-/// `false`. A stop that comes once the fetch's dials are over (in the
-/// forward pass, say) leaves it finished.
+/// stop ends the fetch at the dials it is in and starts no turn that was
+/// due, and it did not finish then: `false`. A stop that comes once the
+/// fetch's dials are over and nothing more is due (in the forward pass,
+/// say) leaves it finished.
 fn fetch_pass(data_dir: &Path, identity: &Identity, rt: &ServiceRuntime) -> bool {
     node_pass(
         shared(),
@@ -1721,15 +1741,16 @@ fn node_dial<'a>(rt: &'a ServiceRuntime, data_dir: &'a Path) -> Box<BudgetDial<'
 /// is left of a check's budget ([`within_check`]): the node's own pass,
 /// with the LAN beacon, the outbox and the announcer of this process. The
 /// node gives it its own state and dial, and whether it is stopping
-/// (`stopping`: its service's life); a test, its own. Whether the fetch
-/// finished: not when the node's stop ended one of its dials
+/// (`stopping`: its service's life, which the fetch pass asks before a
+/// turn starts and this asks before the forward pass); a test, its own.
+/// Whether the fetch finished: not when the node's stop ended it
 /// ([`FetchEnd::stopped`]).
 fn node_pass(
     shared: &Mutex<Shared>,
     data_dir: &Path,
     identity: &Identity,
     net: &BudgetDial<'_>,
-    stopping: &dyn Fn() -> bool,
+    stopping: &(dyn Fn() -> bool + Sync),
 ) -> bool {
     within_check(net, |dial, budget| {
         let mut home_changed = |n: usize| {
@@ -1750,6 +1771,7 @@ fn node_pass(
             },
             at_once: ASKED_AT_ONCE,
             budget,
+            stopping,
         };
         let fetched = fetch_pass_with(
             shared,
@@ -1801,8 +1823,10 @@ struct FetchEnd {
     /// A custodian's `HANDOFF_INBOX` (TAGS OK within 24 h) came or went
     /// (announce it).
     inbox_changed: bool,
-    /// The node's stop ended one of its dials (service_life.rs): the pass
-    /// started no turn after that and ended there.
+    /// The node's stop ended the pass (service_life.rs): it ended one of
+    /// its dials, kept a turn that was due from starting, or ended its
+    /// wait for an earlier pass's turn. The pass started no turn after
+    /// that and ended there.
     stopped: bool,
 }
 
@@ -1876,8 +1900,11 @@ struct FetchEnd {
 ///   custodians after it stay as they are; at the same time, the turns
 ///   that are out end by the same stop and each is noted as it ends; and
 ///   the pass waits for no earlier pass's turn any more
-///   ([`Pass::may_wait`]). A later pass that left a custodian to a turn
-///   the stop ended is told as that turn ends, as at any turn's end
+///   ([`Pass::may_wait`]). Nor does a turn start once the node says it is
+///   stopping ([`PassIo::stopping`]), before any dial tells: one that was
+///   due stays due, and the pass ends as stopped, also where a mail
+///   check's budget is spent too. A later pass that left a custodian to a
+///   turn the stop ended is told as that turn ends, as at any turn's end
 ///   ([`Shared::earlier_turn_ended`]): after a restart in this process the
 ///   new node's pass asks that custodian then. A tag registration the stop
 ///   left out goes to the next pass.
@@ -1940,6 +1967,7 @@ fn fetch_pass_with(
         find_failed: io.find_failed,
         work: &work,
         budget: io.budget,
+        stopping: io.stopping,
     };
     // Each cache is taken in a statement of its own: the schedule's lock is
     // let go before it is taken again.
@@ -1980,7 +2008,7 @@ fn fetch_pass_with(
         let began = std::time::Instant::now();
         let mut earlier = Vec::new();
         for (custodian, peers) in &targets {
-            if io.budget_spent() {
+            if io.budget_ends_it() {
                 break;
             }
             let mut planned = pass.plan(io, custodian, peers, (now, wall), true);
@@ -1993,15 +2021,15 @@ fn fetch_pass_with(
                 Ok(turn) => {
                     let asked = ask(turn, &asking);
                     pass.settle(io, asked);
-                    // The node's stop ended that turn (service_life.rs): the
-                    // pass ends here, and the custodians after it stay as
-                    // they are.
-                    if pass.stopped {
-                        break;
-                    }
                 }
                 Err(NoTurn::Earlier) => earlier.push((*custodian, peers.clone())),
                 Err(NoTurn::NotNow) => {}
+            }
+            // The node's stop ended that turn, or kept it from starting
+            // (service_life.rs): the pass ends here, and the custodians
+            // after it stay as they are.
+            if pass.stopped {
+                break;
             }
         }
         // (A pass the stop ended waits for no earlier pass's turn: it may
@@ -2090,6 +2118,8 @@ struct Asking<'a> {
     /// What is left of a bounded mail check's budget for the pass
     /// ([`PassIo::budget`]).
     budget: &'a (dyn Fn() -> Option<Duration> + Sync),
+    /// Whether the node is stopping ([`PassIo::stopping`]).
+    stopping: &'a (dyn Fn() -> bool + Sync),
 }
 
 impl Asking<'_> {
@@ -2248,7 +2278,15 @@ fn ask(mut turn: Turn, asking: &Asking<'_>) -> Asked {
             // mail-friends-3 R3: the next route went out with no budget
             // once the check had let go of its deadline).
             let got = if cut.get() || asking.budget_spent() {
-                Err(MAIL_CHECK_BUDGET.to_string())
+                // Not let out. In a stopping node that is the stop's doing,
+                // as every dial that goes out says it: a turn the stop
+                // ended is never settled as one the check cut.
+                Err(if (asking.stopping)() {
+                    crate::service_life::STOPPED_FIRST
+                } else {
+                    MAIL_CHECK_BUDGET
+                }
+                .to_string())
             } else {
                 // The dial is out: the other turns go on meanwhile.
                 work.away(|| (asking.dial)(route, &expected, frames))
@@ -2418,6 +2456,12 @@ type TurnGate = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 fn no_budget() -> Option<Duration> {
     None
+}
+
+/// Tests: the node is not stopping ([`PassIo::stopping`]).
+#[cfg(test)]
+fn not_stopping() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -2734,8 +2778,10 @@ struct Pass<'a> {
     cache: TagCache,
     reg_cache: TagCache,
     inbox_changed: bool,
-    /// The node's stop ended a dial of one of its turns (service_life.rs):
-    /// no turn starts after it ([`Self::settle`] notes it).
+    /// The node's stop ended the pass (service_life.rs): it ended a dial
+    /// of one of its turns ([`Self::settle`] notes it), kept a turn that
+    /// was due from starting ([`Self::plan`]), or ended its wait for an
+    /// earlier pass's turn ([`Self::may_wait`]). No turn starts after it.
     stopped: bool,
 }
 
@@ -2747,7 +2793,9 @@ impl Pass<'_> {
     /// out (a kick, a network change, Tor coming up, a link, new routes, an
     /// encounter, a deposit there) acts on its entry as at any other time.
     /// `Err`: no turn, and why ([`NoTurn`]): parked or not due yet (its
-    /// entry stays), or a turn of it is out, another pass's. `first`: the
+    /// entry stays), or a turn of it is out, another pass's; or it is due
+    /// and the node is stopping ([`PassIo::stopping`]: its entry stays, and
+    /// the pass is stopped, [`Self::stopped`]). `first`: the
     /// pass's first look, which also takes a custodian that is not due but
     /// has a new tag to register (rg3); a later look takes only what came
     /// due. What it reads beyond the schedule (the stores' tags, the
@@ -2853,6 +2901,9 @@ impl Pass<'_> {
         if let Some(planning) = PLANNING_FOR_TESTS.with(|p| p.borrow().clone()) {
             planning(shared, &custodian);
         }
+        // Asked before the hold below, not in it (the node's is one look
+        // at its service's life; a test's may be anything).
+        let stopping = (io.stopping)();
         // The turn starts if it was due when worked out, or is taken early.
         // A wake since acted on its entry, which is still in `states`: a
         // due turn takes the entry as the wake left it (the `min`: a wake
@@ -2872,6 +2923,16 @@ impl Pass<'_> {
                 return Err(why);
             }
             if due.min(due_in(&s)) > now && !early {
+                return Err(NoTurn::NotNow);
+            }
+            // The node is stopping: the turn does not start (its first
+            // dial would not go out). Its entry stays as it is, due, for
+            // the next node's pass, and this pass ends as stopped: it left
+            // one it would have asked. One that is not due, parked or out
+            // for another pass's turn (above) is no reason: a pass with
+            // nothing left to ask finishes, stopping node or not.
+            if stopping {
+                self.stopped = true;
                 return Err(NoTurn::NotNow);
             }
             let entry = s.states.remove(&custodian);
@@ -2984,7 +3045,7 @@ impl Pass<'_> {
                 let mut held = keepers.iter().any(|k| k.out && k.holds);
                 // No turn starts once the node's stop ended one: its dial
                 // would not go out (service_life.rs).
-                let mut may_start = died.is_none() && !self.stopped && !io.budget_spent();
+                let mut may_start = died.is_none() && !self.stopped && !io.budget_ends_it();
                 // A free place goes to a custodian not asked yet in this
                 // pass before one asked again (review mail-friends-2 N4),
                 // each in asking order.
@@ -3250,8 +3311,14 @@ impl Pass<'_> {
     /// past it the pass ends as it used to, the fetcher woken as that turn
     /// ends ([`Shared::earlier_turn_ended`]). With one pass at a time, as the
     /// fetcher runs them, no pass waits. Nor does one whose turn the node's
-    /// stop ended (service_life.rs): it starts no turn after that one.
-    fn may_wait(&self, io: &PassIo<'_>, now: Instant, at: Instant) -> Duration {
+    /// stop ended (service_life.rs), or whose node says it is stopping
+    /// ([`PassIo::stopping`]): it starts no turn after the one it waits
+    /// for, and ends as stopped, as it leaves a custodian it would have
+    /// asked.
+    fn may_wait(&mut self, io: &PassIo<'_>, now: Instant, at: Instant) -> Duration {
+        if !self.stopped && (io.stopping)() {
+            self.stopped = true;
+        }
         if self.stopped {
             return Duration::ZERO;
         }
@@ -3327,9 +3394,14 @@ impl Pass<'_> {
                 }
                 false
             });
+            // (Nothing left to wait for: no question of waiting, which a
+            // stopping node answers by ending the pass as stopped.)
+            if earlier.is_empty() {
+                return left;
+            }
             let waits = self.may_wait(io, now, clock().0);
-            if earlier.is_empty() || waits.is_zero() {
-                return left || !earlier.is_empty();
+            if waits.is_zero() {
+                return true;
             }
             let _ = notes.recv_timeout(waits.min(self.look));
             while notes.try_recv().is_ok() {}
@@ -3693,7 +3765,8 @@ struct ForwardPass {
 /// next hop closed is a handoff strike; another failure waits the retry
 /// delay for that next hop. A dial the node's stop ended (service_life.rs)
 /// is no failure of the hop's: the pass ends there, saying so, and what it
-/// was asked to forward waits for the next node's pass. Once a bounded mail
+/// was asked to forward waits for the next node's pass; so where a spent
+/// budget lets no dial out in a stopping node. Once a bounded mail
 /// check's budget is spent no next hop is dialled, and a dial it cut is no
 /// failure: nothing is learned about the hop or its routes, and what was
 /// due stays due (all of it: a hop the pass reached before the cut may be
@@ -3781,6 +3854,11 @@ fn forward_pass_with(
     let cut = std::cell::Cell::new(false);
     for hop in &crate::learning::forward_order(&hops) {
         if cut.get() || io.budget_spent() {
+            // In a stopping node that is the stop's doing, as in a fetch
+            // turn: the pass says the node stopped, not that a check cut it.
+            if (io.stopping)() {
+                return forward_stopped(shared, &store, out, all, early);
+            }
             cut.set(true);
             break;
         }
@@ -3828,6 +3906,11 @@ fn forward_pass_with(
             let mut dial = |frames: &[Vec<u8>]| {
                 dial_in_turn(&routes, &mut first, |(planned, route)| {
                     let got = if cut.get() || io.budget_spent() {
+                        // Not let out; the stop's doing in a stopping node
+                        // (nothing went out: no dial counted).
+                        if (io.stopping)() {
+                            return Err(crate::service_life::STOPPED_FIRST.to_string());
+                        }
                         Err(MAIL_CHECK_BUDGET.to_string())
                     } else {
                         (io.dial)(route, &expected, frames)
@@ -3853,16 +3936,12 @@ fn forward_pass_with(
             let answers = match got {
                 Ok(answers) => answers,
                 Err(e) if e == handoff_gate_closed() => return out,
-                // The node's stop ended the dial (service_life.rs): no
-                // failure of the hop's, and the pass ends; what it was
-                // asked to forward waits for the next node's pass.
+                // The node's stop ended the dial, or kept it in
+                // (service_life.rs): no failure of the hop's, and the pass
+                // ends; what it was asked to forward waits for the next
+                // node's pass.
                 Err(e) if crate::service_life::is_stopped(&e) => {
-                    out.stopped = true;
-                    out.kept = store.usage().map_or(0, |u| u.pending);
-                    let mut s = lock_of(shared);
-                    s.forward_all |= all;
-                    s.forward_early.extend(early);
-                    return out;
+                    return forward_stopped(shared, &store, out, all, early);
                 }
                 // The mail check's budget cut it: nothing learned either,
                 // and no other hop is dialled (below).
@@ -3964,6 +4043,24 @@ fn forward_pass_with(
         s.forward_hops.extend(by_hop.keys().copied());
         s.forward_next = Some(now + base);
     }
+    out
+}
+
+/// A forward pass the node's stop ended ([`forward_pass_with`]): it says so
+/// and how many rows it keeps, and what a wake made due (`all`, `early`)
+/// stays due for the next node's pass.
+fn forward_stopped(
+    shared: &Mutex<Shared>,
+    store: &HandoffStore,
+    mut out: ForwardPass,
+    all: bool,
+    early: HashSet<[u8; 32]>,
+) -> ForwardPass {
+    out.stopped = true;
+    out.kept = store.usage().map_or(0, |u| u.pending);
+    let mut s = lock_of(shared);
+    s.forward_all |= all;
+    s.forward_early.extend(early);
     out
 }
 
@@ -5563,6 +5660,7 @@ mod tests {
             kick: &|_| {},
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         fetch_pass_with(shared, fix.dir(), &fix.alice, now, wall, &mut io);
     }
@@ -5621,6 +5719,7 @@ mod tests {
                 kick: &|_| {},
                 at_once: 1,
                 budget: &no_budget,
+                stopping: &not_stopping,
             };
             fetch_pass_with(
                 &shared,
@@ -5759,6 +5858,7 @@ mod tests {
             kick: &|_| {},
             at_once,
             budget,
+            stopping: &not_stopping,
         };
         fetch_pass_with(shared, fix.dir(), &fix.alice, now, wall, &mut io);
     }
@@ -5816,6 +5916,7 @@ mod tests {
                 kick: &|_| {},
                 at_once,
                 budget,
+                stopping: &not_stopping,
             };
             fetch_pass_with(shared, fix.dir(), &fix.alice, now, wall, &mut io);
         });
@@ -8693,6 +8794,7 @@ mod tests {
             find_failed: &forget_nothing,
             work: &work,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         let mut pass = Pass {
             shared,
@@ -8722,6 +8824,7 @@ mod tests {
             kick: &|_| {},
             at_once: ASKED_AT_ONCE,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         f(&mut pass, &io)
     }
@@ -8969,6 +9072,7 @@ mod tests {
             kick,
             at_once: ASKED_AT_ONCE,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         let (now, wall) = (Instant::now(), raven_core::clock::now_ms());
         fetch_pass_with(shared, w.b.path(), &w.bob, now, wall, &mut io);
@@ -9268,6 +9372,7 @@ mod tests {
             kick: &|_| {},
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         fetch_pass_with(shared, fix.dir(), &fix.alice, now, wall, &mut io);
     }
@@ -10629,6 +10734,7 @@ mod tests {
                 kick: io.kick,
                 at_once: io.at_once,
                 budget: &budget,
+                stopping: io.stopping,
             };
             pass.wait_for_earlier(
                 &io,
@@ -11471,6 +11577,7 @@ mod tests {
             kick: &kick,
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         fetch_pass_with(
             shared,
@@ -11573,6 +11680,7 @@ mod tests {
             kick: &kick,
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         fetch_pass_with(
             &Mutex::default(),
@@ -11643,6 +11751,7 @@ mod tests {
                 // set: the pass ends at the turn the stop ended.
                 at_once: 1,
                 budget: &no_budget,
+                stopping: &not_stopping,
             };
             let shared = Mutex::<Shared>::default();
             let now = Instant::now();
@@ -11724,6 +11833,7 @@ mod tests {
             // One turn at a time, on this thread, under the gates it set.
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         let shared = Mutex::<Shared>::default();
         let now = Instant::now();
@@ -11783,6 +11893,7 @@ mod tests {
                 // set.
                 at_once: 1,
                 budget: &no_budget,
+                stopping: &not_stopping,
             };
             let shared = Mutex::<Shared>::default();
             lock_of(&shared).register_due = true;
@@ -11802,6 +11913,936 @@ mod tests {
         set_handoff_gate_for_this_thread(None);
         assert_eq!(stopped, (true, true), "the registration was spent");
         assert_eq!(failed, (false, false), "a pass that ran spent it");
+    }
+
+    // ── The node's stop on the path that asks at the same time, the node's
+    //    own word that it is stopping, and the stop beside an earlier
+    //    pass's turn (review of the release candidate's first custody
+    //    merge, and the three joins of the second) ─────────────────────────
+
+    /// How a pass of the tests below runs ([`pass_as`]).
+    struct PassAs<'a> {
+        /// At most this many friends asked at the same time.
+        at_once: usize,
+        beacon: Beacon<'a>,
+        /// A mail check's budget ([`PassIo::budget`]).
+        budget: &'a (dyn Fn() -> Option<Duration> + Sync),
+        /// The node's word on whether it is stopping ([`PassIo::stopping`]).
+        stopping: &'a (dyn Fn() -> bool + Sync),
+    }
+
+    impl PassAs<'static> {
+        /// No beacon find, no mail check, a node that runs on.
+        fn at_once(at_once: usize) -> Self {
+            Self {
+                at_once,
+                beacon: (&no_finds, &forget_nothing),
+                budget: &no_budget,
+                stopping: &not_stopping,
+            }
+        }
+    }
+
+    /// One pass over Alice's mail friends as `run` says, every dial through
+    /// `dial` on the thread of that friend's turn; how the pass ended
+    /// ([`pass_at_once`] drops that).
+    fn pass_as(
+        fix: &Fix,
+        shared: &Mutex<Shared>,
+        (now, wall): (Instant, u64),
+        run: &PassAs<'_>,
+        dial: &DialTo<'_>,
+    ) -> FetchEnd {
+        let to = |route: &OutboxRoute, expected: &str, frames: &[Vec<u8>]| {
+            let who = [(fix.carol, "carol"), (fix.dave, "dave"), (fix.bob, "bob")]
+                .into_iter()
+                .find(|(key, _)| expected == hex::encode(key))
+                .map_or("nobody", |(_, who)| who);
+            dial(who, route, frames)
+        };
+        let mut home_changed = |_: usize| {};
+        let mut io = PassIo {
+            dial: &to,
+            want: &|_| {},
+            finds: run.beacon.0,
+            find_failed: run.beacon.1,
+            home_changed: &mut home_changed,
+            lan: true,
+            kick: &|_| {},
+            at_once: run.at_once,
+            budget: run.budget,
+            stopping: run.stopping,
+        };
+        fetch_pass_with(shared, fix.dir(), &fix.alice, now, wall, &mut io)
+    }
+
+    /// The node's stop ends the dials of a pass that asks several mail
+    /// friends at the same time (service_life.rs; review of the release
+    /// candidate's first custody merge, medium: every stop test asked one
+    /// at a time). Three friends, two at once, each with a beacon find,
+    /// every dial ended by the stop, and a contact had linked (a tag may
+    /// wait to be registered). The two that were out together count no
+    /// failure, no find of theirs is dropped, no line says they were not
+    /// reached, both are due at once with no empty round counted, and no
+    /// turn is left out. The third never starts, though the first end
+    /// frees a place for it. The pass says the stop ended it, and gives the
+    /// registration back to the next node's pass.
+    #[test]
+    fn the_stop_ends_a_pass_that_asks_at_once() {
+        use raven_core::custody_gate::set_handoff_gate_for_this_thread;
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        // The handoff gate too (a registration is taken only with it), on
+        // this thread and on the turns' ([`TurnGate`]; `_g` clears them).
+        set_handoff_gate_for_this_thread(Some(true));
+        TURN_GATES.with(|gates| {
+            gates
+                .borrow_mut()
+                .push(Arc::new(|| set_handoff_gate_for_this_thread(Some(true))));
+        });
+        let (fix, wall) = two_friends(true);
+        fix.book_with(&[], &[fix.bob]);
+        let shared: Mutex<Shared> = Mutex::default();
+        lock_of(&shared).register_due = true;
+        let out = DialsOut::default();
+        let dialled = Mutex::new(Vec::<&'static str>::new());
+        let dropped = Told::<usize>::default();
+        let finds = |_: &[u8; 32]| vec!["192.168.1.99:47532".to_string()];
+        let find_failed = |_: &[u8; 32], _: &str| dropped.set(dropped.get() + 1);
+        NOT_REACHED_FOR_TESTS.with(|lines| lines.borrow_mut().clear());
+        let end = pass_as(
+            &fix,
+            &shared,
+            (Instant::now(), wall),
+            &PassAs {
+                beacon: (&finds, &find_failed),
+                ..PassAs::at_once(2)
+            },
+            &|who, _, _| {
+                dialled.lock().unwrap().push(who);
+                // Out until the other one is out too (1.5 s at most).
+                out.begin(2, Duration::from_millis(1500));
+                out.end();
+                Err(crate::service_life::STOPPED.into())
+            },
+        );
+        set_handoff_gate_for_this_thread(None);
+        let after = Instant::now();
+        let dialled = dialled.into_inner().unwrap();
+        let s = lock_of(&shared);
+        assert!(end.stopped, "the pass does not say the stop ended it");
+        assert_eq!(out.most(), 2, "the two were out together: {dialled:?}");
+        assert!(
+            dialled.len() == 2 && dialled[0] != dialled[1],
+            "a second route, or a third friend, after the stop: {dialled:?}"
+        );
+        assert!(s.failures.is_empty(), "the stop counted as a failure");
+        assert!(s.in_pass.is_empty(), "a turn left out");
+        assert_eq!(dropped.get(), 0, "a find the stop cut is no failed find");
+        assert!(
+            NOT_REACHED_FOR_TESTS.with(|lines| lines.borrow().is_empty()),
+            "a not-reached line for a friend the stop cut off"
+        );
+        for (who, key) in [("bob", fix.bob), ("carol", fix.carol), ("dave", fix.dave)] {
+            let entry = s.states.get(&key).map(|(_, due, empty)| (*due, *empty));
+            if dialled.contains(&who) {
+                let (due, empty) = entry.expect("its fetch state kept");
+                assert!(due <= after, "{who} is not due at once for the next node");
+                assert_eq!(empty, 0, "{who}: a round the stop ended counted as empty");
+            } else {
+                assert_eq!(entry, None, "{who} had a turn after the stop");
+            }
+        }
+        assert!(s.register_due, "the registration was spent");
+    }
+
+    /// ... and where no thread is to be had for a turn, each runs on the
+    /// pass's own thread, in the look that starts it: the turn the stop
+    /// ends is the last one of that look too. Two friends, both due, every
+    /// dial ended by the stop: one is dialled.
+    #[test]
+    fn the_stop_ends_the_look_of_a_pass_that_asks_on_its_own_thread() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let (fix, wall) = two_friends(true);
+        let shared: Mutex<Shared> = Mutex::default();
+        let dialled = Mutex::new(Vec::<&'static str>::new());
+        TURN_THREADS_FOR_TESTS.with(|left| left.set(Some(0)));
+        let end = pass_as(
+            &fix,
+            &shared,
+            (Instant::now(), wall),
+            &PassAs::at_once(ASKED_AT_ONCE),
+            &|who, _, _| {
+                dialled.lock().unwrap().push(who);
+                Err(crate::service_life::STOPPED.into())
+            },
+        );
+        TURN_THREADS_FOR_TESTS.with(|left| left.set(None));
+        let dialled = dialled.into_inner().unwrap();
+        let s = lock_of(&shared);
+        assert!(end.stopped, "the pass does not say the stop ended it");
+        assert_eq!(dialled.len(), 1, "a turn after the stop: {dialled:?}");
+        assert!(s.failures.is_empty() && s.in_pass.is_empty());
+        assert_eq!(s.states.len(), 1, "the other friend had a turn");
+    }
+
+    /// ... and a turn the stop ends beside one that ended well starts no
+    /// further turn. Three friends at the same time. Carol answers: her
+    /// turn ends as any round does (her own next time, one empty round).
+    /// Then a kick makes her due at once, and the stop ends Dave's dial;
+    /// Bob's dial is out until Carol's rest after her turn (4 s here) is
+    /// long over, so his turn keeps the pass going while she is due and
+    /// rested, and while Dave is due again too. Neither is asked again: no
+    /// turn starts once the stop ended one. Carol's entry is as the kick
+    /// left it, Dave's and Bob's are due at once.
+    #[test]
+    fn a_turn_the_stop_ends_beside_one_that_ended_starts_no_further_turn() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let rest = Duration::from_secs(4);
+        let _t = Times::set(60_000, 4_000, 80_000);
+        let (fix, wall) = two_friends(true);
+        fix.book_with(&[], &[fix.bob]);
+        let shared: Mutex<Shared> = Mutex::default();
+        let carol = Carol::default();
+        let (go_dave, go_bob) = (Told::<bool>::default(), Told::<bool>::default());
+        let dialled = Mutex::new(Vec::<&'static str>::new());
+        let began = Instant::now();
+        let (end, (ended, round)) = std::thread::scope(|scope| {
+            let stops = scope.spawn(|| {
+                // Carol's turn has ended: her round, as the pass noted it.
+                let ended = wait_up_to(LONG_WAIT, || turn_ended(&shared, &fix.carol));
+                let round = lock_of(&shared)
+                    .states
+                    .get(&fix.carol)
+                    .map(|(_, due, empty)| (*due, *empty));
+                lock_of(&shared).kick(Instant::now());
+                go_dave.set(true);
+                let stopped = wait_up_to(LONG_WAIT, || turn_ended(&shared, &fix.dave));
+                // Carol's rest is over, and the pass has looked since.
+                std::thread::sleep(rest + Duration::from_millis(1500));
+                go_bob.set(true);
+                (ended && stopped, round)
+            });
+            let end = pass_as(
+                &fix,
+                &shared,
+                (began, wall),
+                &PassAs::at_once(ASKED_AT_ONCE),
+                &|who, _, frames| {
+                    dialled.lock().unwrap().push(who);
+                    match who {
+                        "carol" => carol.dial(frames),
+                        "dave" => {
+                            wait_up_to(LONG_WAIT, || go_dave.get());
+                            Err(crate::service_life::STOPPED.into())
+                        }
+                        _ => {
+                            wait_up_to(LONG_WAIT, || go_bob.get());
+                            Err(crate::service_life::STOPPED.into())
+                        }
+                    }
+                },
+            );
+            (end, stops.join().unwrap())
+        });
+        let after = Instant::now();
+        let mut dialled = dialled.into_inner().unwrap();
+        dialled.sort_unstable();
+        let s = lock_of(&shared);
+        assert!(ended, "Carol's turn and Dave's ended");
+        assert!(end.stopped, "the pass does not say the stop ended it");
+        assert_eq!(
+            dialled,
+            ["bob", "carol", "dave"],
+            "a further turn after the stop"
+        );
+        // Carol's round, before the kick: a base interval on, one empty
+        // round counted.
+        let (due, empty) = round.expect("Carol's entry after her turn");
+        assert!(
+            due >= began + Duration::from_secs(50) && empty == 1,
+            "no round as any other: empty {empty}"
+        );
+        // ... and her entry now, as the kick left it; the two the stop
+        // ended, due at once.
+        for (who, key) in [("carol", fix.carol), ("dave", fix.dave), ("bob", fix.bob)] {
+            let (_, due, empty) = s.states.get(&key).expect("its fetch state kept");
+            assert!(*due <= after && *empty == 0, "{who}: empty {empty}");
+        }
+        assert!(s.failures.is_empty() && s.in_pass.is_empty());
+    }
+
+    /// A stopping node starts no turn (the same review, low: the pass asked
+    /// nobody whether the node was stopping, so it went on starting turns,
+    /// each ended at its first dial, until one of them was noted). The node
+    /// says it is stopping as the pass begins: nothing is dialled, each
+    /// friend's entry is as it was (due, its empty rounds kept), no turn is
+    /// out, and the pass says the stop ended it, asking one after the other
+    /// and at the same time. With nothing due, a stopping node's pass
+    /// leaves nobody and finishes.
+    #[test]
+    fn a_stopping_node_starts_no_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let (fix, wall) = two_friends(true);
+        for at_once in [1, ASKED_AT_ONCE] {
+            for (due_in, stopped) in [(Duration::ZERO, true), (LATER, false)] {
+                let now = Instant::now();
+                let was = Some((now + due_in, 2));
+                let shared: Mutex<Shared> = Mutex::default();
+                for friend in [fix.carol, fix.dave] {
+                    let entry = (FetchState::default(), now + due_in, 2);
+                    lock_of(&shared).states.insert(friend, entry);
+                }
+                let dialled = AtomicUsize::new(0);
+                let end = pass_as(
+                    &fix,
+                    &shared,
+                    (now, wall),
+                    &PassAs {
+                        stopping: &|| true,
+                        ..PassAs::at_once(at_once)
+                    },
+                    &|who, _, _| {
+                        dialled.fetch_add(1, Ordering::SeqCst);
+                        Err(format!("{who} dialled"))
+                    },
+                );
+                let s = lock_of(&shared);
+                let left = |c: &[u8; 32]| s.states.get(c).map(|(_, due, empty)| (*due, *empty));
+                // Whether the pass says the stop ended it, the dials, each
+                // friend's entry, and no turn out and no failure.
+                assert_eq!(
+                    (
+                        end.stopped,
+                        dialled.load(Ordering::SeqCst),
+                        left(&fix.carol),
+                        left(&fix.dave),
+                        s.in_pass.is_empty() && s.failures.is_empty()
+                    ),
+                    (stopped, 0, was, was, true),
+                    "at once {at_once}, due in {due_in:?}"
+                );
+            }
+        }
+    }
+
+    /// ... nor once the node says so while the pass is at work. One after
+    /// the other: the node begins to stop as Carol answers, and Dave, due
+    /// after her, is not asked. At the same time (three friends, two at
+    /// once): it begins to stop once two dials are out together, and the
+    /// first of them is answered; the place that turn frees goes to nobody,
+    /// though the second one's dial keeps the pass going a second longer.
+    /// The friend left has no turn and stays due (never asked), the rounds
+    /// that were answered are noted as any round, and the pass says the
+    /// stop ended it.
+    #[test]
+    fn a_node_that_begins_to_stop_starts_no_further_turn() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        // One after the other; Carol comes first by key.
+        {
+            let (fix, wall) = two_friends(false);
+            let shared: Mutex<Shared> = Mutex::default();
+            let (carol, stopping) = (Carol::default(), Told::<bool>::default());
+            let dialled = Mutex::new(Vec::<&'static str>::new());
+            let end = pass_as(
+                &fix,
+                &shared,
+                (Instant::now(), wall),
+                &PassAs {
+                    stopping: &|| stopping.get(),
+                    ..PassAs::at_once(1)
+                },
+                &|who, _, frames| {
+                    dialled.lock().unwrap().push(who);
+                    stopping.set(true);
+                    carol.dial(frames)
+                },
+            );
+            let s = lock_of(&shared);
+            assert_eq!(
+                (end.stopped, dialled.into_inner().unwrap()),
+                (true, vec!["carol"])
+            );
+            assert!(s
+                .states
+                .get(&fix.carol)
+                .is_some_and(|(_, _, empty)| *empty == 1));
+            assert!(!s.states.contains_key(&fix.dave) && s.in_pass.is_empty());
+        }
+        // At the same time.
+        let (fix, wall) = two_friends(true);
+        fix.book_with(&[], &[fix.bob]);
+        let key = |who: &str| match who {
+            "carol" => fix.carol,
+            "dave" => fix.dave,
+            _ => fix.bob,
+        };
+        let shared: Mutex<Shared> = Mutex::default();
+        let answers = Carol::default();
+        let (stopping, go) = (Told::<bool>::default(), Told::<bool>::default());
+        let out = DialsOut::default();
+        let order = Mutex::new(Vec::<&'static str>::new());
+        let together = Told::<bool>::default();
+        let end = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The first one's turn has ended; the second one's keeps the
+                // pass going a second longer.
+                wait_up_to(LONG_WAIT, || {
+                    let first = order.lock().unwrap().first().copied();
+                    first.is_some_and(|first| turn_ended(&shared, &key(first)))
+                });
+                std::thread::sleep(Duration::from_secs(1));
+                go.set(true);
+            });
+            pass_as(
+                &fix,
+                &shared,
+                (Instant::now(), wall),
+                &PassAs {
+                    stopping: &|| stopping.get(),
+                    ..PassAs::at_once(2)
+                },
+                &|who, _, frames| {
+                    // Both of the first two are out before the node begins
+                    // to stop: each had started by then.
+                    if out.begin(2, LONG_WAIT) {
+                        together.set(true);
+                    }
+                    let nth = {
+                        let mut order = order.lock().unwrap();
+                        order.push(who);
+                        order.len()
+                    };
+                    if nth == 1 {
+                        stopping.set(true);
+                    } else {
+                        wait_up_to(LONG_WAIT, || go.get());
+                    }
+                    out.end();
+                    answers.dial(frames)
+                },
+            )
+        });
+        let order = order.into_inner().unwrap();
+        let s = lock_of(&shared);
+        assert!(together.get(), "two dials were out together");
+        assert!(end.stopped, "the pass does not say the stop ended it");
+        assert_eq!(
+            order.len(),
+            2,
+            "a turn started after the node said it was stopping: {order:?}"
+        );
+        for who in ["bob", "carol", "dave"] {
+            let entry = s.states.get(&key(who)).map(|(_, _, empty)| *empty);
+            let asked = order.contains(&who);
+            assert_eq!(entry, asked.then_some(1), "{who}, asked {asked}");
+        }
+        assert!(s.in_pass.is_empty() && s.failures.is_empty());
+    }
+
+    /// The stop comes before a spent budget (the same review, nit): with a
+    /// mail check's time up and the node stopping, a pass that leaves a
+    /// friend who is due ends as stopped, not as one the check cut, so it
+    /// is never taken for a pass that finished. (Before mail friends were
+    /// asked at the same time every dial asked the service's life first.)
+    /// With the check's time up in a node that runs on, the pass ends as
+    /// before, finished as far as the check let it. Either way nothing is
+    /// dialled and each friend's entry is as it was.
+    #[test]
+    fn the_stop_comes_before_a_spent_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let (fix, wall) = two_friends(true);
+        for at_once in [1, ASKED_AT_ONCE] {
+            for stopping in [true, false] {
+                let now = Instant::now();
+                let was = Some((now, 2));
+                let shared: Mutex<Shared> = Mutex::default();
+                for friend in [fix.carol, fix.dave] {
+                    let entry = (FetchState::default(), now, 2);
+                    lock_of(&shared).states.insert(friend, entry);
+                }
+                let dialled = AtomicUsize::new(0);
+                let end = pass_as(
+                    &fix,
+                    &shared,
+                    (now, wall),
+                    &PassAs {
+                        budget: &|| Some(Duration::ZERO),
+                        stopping: &move || stopping,
+                        ..PassAs::at_once(at_once)
+                    },
+                    &|who, _, _| {
+                        dialled.fetch_add(1, Ordering::SeqCst);
+                        Err(format!("{who} dialled"))
+                    },
+                );
+                let s = lock_of(&shared);
+                let left = |c: &[u8; 32]| s.states.get(c).map(|(_, due, empty)| (*due, *empty));
+                assert_eq!(
+                    (
+                        end.stopped,
+                        dialled.load(Ordering::SeqCst),
+                        left(&fix.carol),
+                        left(&fix.dave),
+                        s.in_pass.is_empty() && s.failures.is_empty()
+                    ),
+                    (stopping, 0, was, was, true),
+                    "at once {at_once}, stopping {stopping}"
+                );
+            }
+        }
+    }
+
+    /// ... and inside a turn. Carol's first page is answered, with more to
+    /// come; by her next dial the check's time is up, and the node is
+    /// stopping. That dial does not go out, and the turn ends as one the
+    /// stop ended (what she gave is kept, she is due at once, the pass is
+    /// stopped), not as one the check cut. In a node that runs on, the
+    /// check cut it as before: her round is noted, with her own next time.
+    #[test]
+    fn a_dial_the_budget_keeps_in_is_the_stops_in_a_stopping_node() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        for stopping in [true, false] {
+            let (fix, wall) = one_friend();
+            let shared: Mutex<Shared> = Mutex::default();
+            let carol = Carol::default();
+            carol.paging.set(true);
+            let now = Instant::now();
+            let end = pass_as(
+                &fix,
+                &shared,
+                (now, wall),
+                &PassAs {
+                    budget: &|| {
+                        Some(if carol.count() >= 1 {
+                            Duration::ZERO
+                        } else {
+                            LATER
+                        })
+                    },
+                    stopping: &|| stopping && carol.count() >= 1,
+                    ..PassAs::at_once(ASKED_AT_ONCE)
+                },
+                &|_, _, frames| carol.dial(frames),
+            );
+            let s = lock_of(&shared);
+            let (_, due, _) = s.states.get(&fix.carol).expect("her fetch state kept");
+            // Whether the pass says the stop ended it, her dials, and
+            // whether she is due at once.
+            assert_eq!(
+                (end.stopped, carol.count(), *due <= now),
+                (stopping, 1, stopping),
+                "stopping {stopping}"
+            );
+            assert!(s.failures.is_empty() && s.in_pass.is_empty());
+        }
+    }
+
+    /// The node's own pass says whether its fetch finished ([`node_pass`],
+    /// as [`fetch_pass`] hands it to the fetcher, which tells a mail check
+    /// that waits only of a pass that finished): not when the stop ended a
+    /// dial of it, nor when a stopping node left friends who were due; a
+    /// pass whose dials were answered finished, also when the node began to
+    /// stop once they were over.
+    #[test]
+    fn the_nodes_pass_says_whether_its_fetch_finished() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let _passes = passes_for_tests();
+        let answers = Carol::default();
+        // The pass of a node whose dials the stop ends (`stops`) or are
+        // answered, and that says it is stopping as `stopping` says, given
+        // its dials so far: whether its fetch finished, and its dials.
+        let run = |stops: bool, stopping: &(dyn Fn(usize) -> bool + Sync)| {
+            let (fix, _) = two_friends(true);
+            let shared: Mutex<Shared> = Mutex::default();
+            let dials = AtomicUsize::new(0);
+            let dial =
+                |_: &'static str, _: &OutboxRoute, frames: &[Vec<u8>], _: Option<Duration>| {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    if stops {
+                        Err(crate::service_life::STOPPED.into())
+                    } else {
+                        answers.dial(frames)
+                    }
+                };
+            let net = named_net(&fix, &dial);
+            let finished = node_pass(&shared, fix.dir(), &fix.alice, &net, &|| {
+                stopping(dials.load(Ordering::SeqCst))
+            });
+            (finished, dials.load(Ordering::SeqCst))
+        };
+        assert_eq!(
+            run(true, &|_| false),
+            (false, 2),
+            "the stop ended its dials"
+        );
+        assert_eq!(run(false, &|_| false), (true, 2), "both answered");
+        assert_eq!(
+            run(false, &|_| true),
+            (false, 0),
+            "a stopping node left both"
+        );
+        assert_eq!(
+            run(false, &|dials| dials >= 2),
+            (true, 2),
+            "stopping once its dials were out"
+        );
+    }
+
+    /// The old node's pass has a turn out when the node stops (a restart
+    /// in this process: the embedded build), and a kick came meanwhile (the
+    /// new node's listener came up). Pass A holds its dial to Carol until a
+    /// second after pass B found that turn out, then the stop ends it. B,
+    /// which left her to that turn, is told as it ends, as at any turn's
+    /// end: it asks her at once (well within its 20 s look), and the
+    /// fetcher is woken. The stopped turn counted no failure, and the kick
+    /// during it forgot her empty rounds, as after any turn that reached
+    /// nothing: 4 before, 1 after B's empty answer, not 5. Asking at the
+    /// same time (two friends) and one after the other (one).
+    #[test]
+    fn the_stop_ends_an_earlier_passs_turn_and_the_later_pass_asks() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [false, true] {
+            let _g = Gates::on(true, true);
+            let _t = Times::set(60_000, 5_000, 80_000).looking(Duration::from_secs(20));
+            let (fix, wall) = if one { one_friend() } else { two_friends(true) };
+            let shared: Mutex<Shared> = Mutex::default();
+            lock_of(&shared)
+                .states
+                .insert(fix.carol, (FetchState::default(), Instant::now(), 4));
+            let (carol, dave) = (Carol::default(), Carol::default());
+            let out = Told::<bool>::default();
+            let let_go_at = Told::<Option<std::time::Instant>>::default();
+            let b_carol_at = Told::<Option<std::time::Instant>>::default();
+            let woken = || FETCHER_WOKEN_FOR_TESTS.with(std::cell::Cell::get);
+            let found = || lock_of(&shared).earlier_for_tests.get().copied();
+            let (a_end, a_woke, b_end, ready) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    let _g = Gates::on(true, true);
+                    let _t = Times::set(60_000, 60_000, 80_000);
+                    let was = woken();
+                    let end = pass_as(
+                        &fix,
+                        &shared,
+                        (Instant::now(), wall),
+                        &PassAs::at_once(ASKED_AT_ONCE),
+                        &|who, _, frames| match who {
+                            "carol" => {
+                                out.set(true);
+                                wait_up_to(LONG_WAIT, || {
+                                    found().is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+                                });
+                                let_go_at.set(Some(std::time::Instant::now()));
+                                Err(crate::service_life::STOPPED.into())
+                            }
+                            "dave" => dave.dial(frames),
+                            _ => Err(format!("{who} dialled")),
+                        },
+                    );
+                    (end, woken() - was)
+                });
+                let ready = wait_up_to(LONG_WAIT, || {
+                    out.get() && (one || turn_ended(&shared, &fix.dave))
+                });
+                lock_of(&shared).kick(Instant::now());
+                let b_end = pass_as(
+                    &fix,
+                    &shared,
+                    (Instant::now(), wall),
+                    &PassAs::at_once(ASKED_AT_ONCE),
+                    &|who, _, frames| match who {
+                        "carol" => {
+                            b_carol_at.set(Some(std::time::Instant::now()));
+                            carol.dial(frames)
+                        }
+                        "dave" => dave.dial(frames),
+                        _ => Err(format!("{who} dialled")),
+                    },
+                );
+                let (a_end, a_woke) = a.join().unwrap();
+                (a_end, a_woke, b_end, ready)
+            });
+            let rung = b_carol_at
+                .get()
+                .zip(let_go_at.get())
+                .and_then(|(at, go)| at.checked_duration_since(go))
+                .is_some_and(|after| after < Duration::from_secs(10));
+            let s = lock_of(&shared);
+            let empty = s.states.get(&fix.carol).map(|(_, _, empty)| *empty);
+            // Whether A's turn of Carol was out, how each pass ended,
+            // whether B asked her within 10 s of the stop (not before), the
+            // fetcher's wakes on A's thread, B's dials to her, no failure
+            // and no turn out, and her empty rounds.
+            assert_eq!(
+                (
+                    ready,
+                    a_end.stopped,
+                    b_end.stopped,
+                    rung,
+                    a_woke,
+                    carol.count(),
+                    s.failures.is_empty() && s.in_pass.is_empty(),
+                    empty
+                ),
+                (true, true, false, true, 1, 1, true, Some(1)),
+                "one friend {one}"
+            );
+        }
+    }
+
+    /// A turn the stop ended unanswered, as the pass notes it
+    /// ([`Pass::settle`]): no failure, due at once (at its turn's time with
+    /// no wake), the pass stopped and waiting for no earlier pass's turn
+    /// from then on ([`Pass::may_wait`]). A kick during it forgets its
+    /// empty rounds, as after any turn that reached nothing
+    /// ([`Woken::AtOnce`]), and a later pass on the schedule is told as it
+    /// ends (the fetcher is woken).
+    #[test]
+    fn a_turn_the_stop_ended_takes_a_wake_and_tells_a_later_pass() {
+        if !rig::lab_backends() {
+            return;
+        }
+        let _g = Gates::on(true, true);
+        let (fix, wall) = two_friends(true);
+        let woken = || FETCHER_WOKEN_FOR_TESTS.with(std::cell::Cell::get);
+        for (kick, later) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shared: Mutex<Shared> = Mutex::default();
+            let now = Instant::now();
+            let got = with_pass(&fix, &shared, |pass, io| {
+                let waits_before = pass.may_wait(io, now, now);
+                {
+                    let mut s = lock_of(&shared);
+                    s.begin_fetch(&fix.carol, pass.number);
+                    if kick {
+                        s.kick(now);
+                    }
+                    if later {
+                        s.last_pass = pass.number + 1;
+                    }
+                }
+                let mut asked = asked_nothing(fix.carol, (now, wall), 0);
+                asked.turn.empty = 4;
+                asked.stopped = true;
+                let was = woken();
+                let settled = pass.settle(io, asked);
+                (
+                    waits_before.is_zero(),
+                    pass.may_wait(io, now, now).is_zero(),
+                    pass.stopped,
+                    settled.missed,
+                    woken() - was,
+                )
+            });
+            let s = lock_of(&shared);
+            let (_, due, empty) = s.states.get(&fix.carol).expect("her entry is back");
+            // Whether the pass might wait before and may not after, whether
+            // it is stopped, whether the turn reached nothing, and the
+            // fetcher's wakes.
+            assert_eq!(
+                got,
+                (false, true, true, true, u32::from(later)),
+                "kick {kick}, a later pass {later}"
+            );
+            assert!(s.failures.is_empty() && s.in_pass.is_empty());
+            assert!(*due <= Instant::now(), "kick {kick}: not due at once");
+            assert_eq!(*empty, if kick { 0 } else { 4 }, "kick {kick}");
+            if !kick {
+                assert_eq!(*due, now, "no wake: its turn's time");
+            }
+        }
+    }
+
+    /// The pass at work when the stop comes waits for no earlier pass's
+    /// turn. An earlier pass has Carol's turn out, held until pass B has
+    /// ended (30 s at most); B leaves her to that turn and asks Dave, whose
+    /// dial the stop ends. B ends at once, not when that turn does: it
+    /// would start no turn of hers after it. One after the other, and at
+    /// the same time with no thread to be had (the turn the stop ends runs
+    /// in the look that found Carol's turn out).
+    #[test]
+    fn a_pass_the_stop_ended_waits_for_no_earlier_passs_turn() {
+        if !rig::lab_backends() {
+            return;
+        }
+        for at_once in [1, ASKED_AT_ONCE] {
+            let _g = Gates::on(true, true);
+            let _t = Times::set(60_000, 5_000, 80_000).looking(Duration::from_secs(20));
+            // Carol comes first by key.
+            let (fix, wall) = two_friends(false);
+            let shared: Mutex<Shared> = Mutex::default();
+            let dave = Carol::default();
+            let (out, b_ended) = (Told::<bool>::default(), Told::<bool>::default());
+            let b_dials = Mutex::new(Vec::<&'static str>::new());
+            let (b_end, took, ready, found) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    let _g = Gates::on(true, true);
+                    let _t = Times::set(60_000, 60_000, 80_000);
+                    pass_as(
+                        &fix,
+                        &shared,
+                        (Instant::now(), wall),
+                        &PassAs::at_once(ASKED_AT_ONCE),
+                        &|who, _, frames| match who {
+                            "carol" => {
+                                out.set(true);
+                                wait_up_to(Duration::from_secs(30), || b_ended.get());
+                                Err("lan connect: cannot connect (Connection refused)".into())
+                            }
+                            "dave" => dave.dial(frames),
+                            _ => Err(format!("{who} dialled")),
+                        },
+                    );
+                });
+                let ready = wait_up_to(LONG_WAIT, || out.get() && turn_ended(&shared, &fix.dave));
+                let now = Instant::now();
+                if let Some((_, due, _)) = lock_of(&shared).states.get_mut(&fix.dave) {
+                    *due = now;
+                }
+                if at_once > 1 {
+                    TURN_THREADS_FOR_TESTS.with(|left| left.set(Some(0)));
+                }
+                let began = std::time::Instant::now();
+                let b_end = pass_as(
+                    &fix,
+                    &shared,
+                    (now, wall),
+                    &PassAs::at_once(at_once),
+                    &|who, _, _| {
+                        b_dials.lock().unwrap().push(who);
+                        Err(crate::service_life::STOPPED.into())
+                    },
+                );
+                let took = began.elapsed();
+                TURN_THREADS_FOR_TESTS.with(|left| left.set(None));
+                let found = lock_of(&shared).earlier_for_tests.get().is_some();
+                b_ended.set(true);
+                a.join().unwrap();
+                (b_end, took, ready, found)
+            });
+            // Whether A's turn of Carol was out, whether B found it out,
+            // whether B says the stop ended it, whom B dialled, and that it
+            // did not wait.
+            assert_eq!(
+                (
+                    ready,
+                    found,
+                    b_end.stopped,
+                    b_dials.lock().unwrap().clone(),
+                    took < Duration::from_secs(5)
+                ),
+                (true, true, true, vec!["dave"], true),
+                "at once {at_once}: took {took:?}"
+            );
+        }
+    }
+
+    /// ... nor does the pass of a node that says it is stopping. An earlier
+    /// pass has Carol's turn out, held until pass B has ended (30 s at
+    /// most). B, whose node is stopping, finds that turn out and does not
+    /// wait for it: it would start no turn of hers after it. It dials
+    /// nobody, and ends at once as stopped, since it leaves a friend it
+    /// would have asked. One after the other (one friend) and at the same
+    /// time (two; Dave is not due).
+    #[test]
+    fn a_stopping_nodes_pass_waits_for_no_earlier_passs_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !rig::lab_backends() {
+            return;
+        }
+        for one in [true, false] {
+            let _g = Gates::on(true, true);
+            let _t = Times::set(60_000, 5_000, 80_000).looking(Duration::from_secs(20));
+            let (fix, wall) = if one { one_friend() } else { two_friends(true) };
+            let shared: Mutex<Shared> = Mutex::default();
+            let dave = Carol::default();
+            let (out, b_ended) = (Told::<bool>::default(), Told::<bool>::default());
+            let b_dials = AtomicUsize::new(0);
+            let (b_end, took, ready, found) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    let _g = Gates::on(true, true);
+                    let _t = Times::set(60_000, 60_000, 80_000);
+                    pass_as(
+                        &fix,
+                        &shared,
+                        (Instant::now(), wall),
+                        &PassAs::at_once(ASKED_AT_ONCE),
+                        &|who, _, frames| match who {
+                            "carol" => {
+                                out.set(true);
+                                wait_up_to(Duration::from_secs(30), || b_ended.get());
+                                Err("lan connect: cannot connect (Connection refused)".into())
+                            }
+                            "dave" => dave.dial(frames),
+                            _ => Err(format!("{who} dialled")),
+                        },
+                    );
+                });
+                let ready = wait_up_to(LONG_WAIT, || {
+                    out.get() && (one || turn_ended(&shared, &fix.dave))
+                });
+                let began = std::time::Instant::now();
+                let b_end = pass_as(
+                    &fix,
+                    &shared,
+                    (Instant::now(), wall),
+                    &PassAs {
+                        stopping: &|| true,
+                        ..PassAs::at_once(ASKED_AT_ONCE)
+                    },
+                    &|who, _, _| {
+                        b_dials.fetch_add(1, Ordering::SeqCst);
+                        Err(format!("{who} dialled"))
+                    },
+                );
+                let took = began.elapsed();
+                let found = lock_of(&shared).earlier_for_tests.get().is_some();
+                b_ended.set(true);
+                a.join().unwrap();
+                (b_end, took, ready, found)
+            });
+            // Whether A's turn of Carol was out, whether B found it out,
+            // whether B says the stop ended it, B's dials, and that it did
+            // not wait.
+            assert_eq!(
+                (
+                    ready,
+                    found,
+                    b_end.stopped,
+                    b_dials.load(Ordering::SeqCst),
+                    took < Duration::from_secs(5)
+                ),
+                (true, true, true, 0, true),
+                "one friend {one}: took {took:?}"
+            );
+        }
     }
 
     /// Review letters-5: the letter round gets what the base round left of
@@ -11860,6 +12901,7 @@ mod tests {
             // One turn at a time, on this thread (its clock and gates).
             at_once: 1,
             budget: &no_budget,
+            stopping: &not_stopping,
         };
         let wall = raven_core::clock::now_ms();
         fetch_pass_with(shared, w.b.path(), &w.bob, Instant::now(), wall, &mut io);
