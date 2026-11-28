@@ -103,9 +103,12 @@ IPv6).
    flight. At most one wake a minute in all; each contact's backoff restarts
    at most once per 10 minutes. Internet and p2p deliveries wake nobody, and
    a route blocked by a pin mismatch is not cleared by a wake. A lone contact
-   that comes back without sending anything still waits for its backoff (up
-   to about 4 minutes after 150 s away, fault matrix s91); that needs the
-   Phase 3 beacon.
+   that comes back without sending anything is tried again within 15 s while
+   the node had a LAN link with it in the last 10 minutes (a rule of its own,
+   on in release without this flip; fault matrix s91: 150 s away, delivered
+   within 20 s of its return). After those 10 minutes, or once the node has
+   started again, it still waits for its backoff; the Phase 3 beacon does not
+   shorten that wait.
 3. **F6, a cable counts as a network** (CP.10). When nothing else counts as a
    network, netwatch counts an IPv4 link-local address (169.254/16) as one,
    so a cable between two laptops brings waiting messages forward like any
