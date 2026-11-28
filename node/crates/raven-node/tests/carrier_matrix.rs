@@ -16288,14 +16288,26 @@ fn c94_friends_reached_only_over_tor_move_to_lan_direct_after_the_hint() {
     }
 }
 
-/// C96 (Tor onion carrier, lab; design §3.7): a Tor helper that exits the
-/// way Arti exits on an obsolete protocol version (`exit(1)`, Arti #1932)
-/// ends only the helper: raven-node keeps answering, says why in its status
-/// line and starts the helper again with backoff. The loopback helper plays
-/// the exit (`RAVEN_LAB_TOR_LOOPBACK_OBSOLETE=1`); no Tor network.
+/// C96 (Tor onion carrier, lab; design §3.7; owner decision 2026-10-30): a
+/// Tor helper that exits the way Arti exits on an obsolete protocol version
+/// (`exit(1)`, Arti #1932) ends only the helper: raven-node keeps answering
+/// and says why in its log and in its status ("Tor: off: this version is
+/// too old for the Tor network; update Raven"). Tor then stays off for the
+/// rest of the run: the helper is not started again (it would end the same
+/// way every time). The loopback helper plays the exit
+/// (`RAVEN_LAB_TOR_LOOPBACK_OBSOLETE=1`); no Tor network.
 #[test]
 #[ignore = "multi-process harness: cargo build -p ash first, then run with --ignored"]
 fn c96_a_tor_helper_exit_never_ends_raven_node() {
+    /// The status line of a Tor that is too old, as raven-node logs it.
+    const OFF: &str =
+        "raven-node onion: Tor: off: this version is too old for the Tor network; update Raven";
+    /// The helper's end, with its reason.
+    const ENDED: &str = "raven-node onion: Tor helper ended after ";
+    const ENDED_WHY: &str = " s (this Tor version is too old for the network): ";
+    /// Longer than two of a failed helper's first restart waits
+    /// (`onion::watch::RESTART_MIN`, 5 s): a helper started again shows.
+    const NO_RESTART_WITHIN: Duration = Duration::from_secs(12);
     if !lab_ready() {
         return;
     }
@@ -16308,23 +16320,54 @@ fn c96_a_tor_helper_exit_never_ends_raven_node() {
         .with_lab_env("RAVEN_LAB_TOR_LOOPBACK_OBSOLETE", "1");
     a.init();
     let svc = a.start_service();
-    let restarting = svc.log.wait_for(READY_TIMEOUT, |l| {
-        l.contains("raven-node onion: Tor: restarting (this Tor version is too old for the network")
-    });
-    assert!(restarting.is_some(), "{}", svc.log.text());
-    // Started again (with backoff), and raven-node still answers.
+    let off = svc
+        .log
+        .wait_for(READY_TIMEOUT, |l| l.trim_end().ends_with(OFF));
+    assert!(off.is_some(), "{}", svc.log.text());
+    // One life of the helper (its bare start line), ended for that reason.
+    let lives = || {
+        svc.log
+            .text()
+            .lines()
+            .filter(|l| l.trim_end().ends_with("raven-node onion: Tor: starting"))
+            .count()
+    };
+    let ended = || svc.log.count(ENDED);
+    let onion_lines = || svc.log.count("raven-node onion: ");
+    assert_eq!((lives(), ended()), (1, 1), "{}", svc.log.text());
     assert!(
-        wait_until(Duration::from_secs(60), || svc
-            .log
-            .count("raven-node onion: Tor: starting")
-            >= 2),
+        svc.log
+            .text()
+            .lines()
+            .any(|l| l.contains(ENDED) && l.contains(ENDED_WHY)),
         "{}",
         svc.log.text()
     );
+    // Off for the rest of the run: no helper is started again, Tor says
+    // nothing more (the "off" line stays its last), and no restart was
+    // ever announced.
+    let said = onion_lines();
+    assert!(
+        !wait_until(NO_RESTART_WITHIN, || lives() > 1
+            || ended() > 1
+            || onion_lines() > said),
+        "Tor did not stay off:\n{}",
+        svc.log.text()
+    );
+    let log = svc.log.text();
+    assert!(!log.contains("Tor: restarting"), "{log}");
+    let last = log.lines().rfind(|l| l.contains("raven-node onion: "));
+    assert!(last.is_some_and(|l| l.trim_end().ends_with(OFF)), "{log}");
+    // raven-node still answers, and its status says why Tor is off.
     let ping = a.raven(&["ipc-ping"], None);
     assert!(ping.ok, "{}\n{}", ping.all(), svc.log.text());
     let status = a.raven(&["status"], None);
-    assert!(status.stdout.contains("Tor "), "{}", status.all());
+    assert_eq!(
+        status_row(&status.stdout, "Tor"),
+        Some("off: this version is too old for the Tor network; update Raven"),
+        "{}",
+        status.all()
+    );
 }
 
 /// C97 (E2 r38, field K4): Bob's computer is on the LAN but his Raven is
