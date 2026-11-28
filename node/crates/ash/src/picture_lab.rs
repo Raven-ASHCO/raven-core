@@ -26,12 +26,14 @@ use super::pair_init_lab;
 /// The listen address a send passes (`raven send`'s default).
 const SEND_LISTEN: &str = "127.0.0.1:0";
 
+/// A lab command ([`super::attach_lab::lab_gate`]): a release build refuses
+/// it, a debug build asks the pictures gate.
 fn live() -> Result<(), String> {
-    if raven_core::attachment_gate::pictures_live() {
-        Ok(())
-    } else {
-        Err(raven_core::attachment_gate::PROFILE_PICTURES_HOLD.to_string())
-    }
+    super::attach_lab::lab_gate(
+        cfg!(debug_assertions),
+        raven_core::attachment_gate::pictures_live(),
+        raven_core::attachment_gate::PROFILE_PICTURES_HOLD,
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

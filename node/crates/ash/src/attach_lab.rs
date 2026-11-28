@@ -31,11 +31,32 @@ const SEND_LISTEN: &str = "127.0.0.1:0";
 /// own plain ground for a preview it can not read, until the photo is here.
 const LAB_PREVIEW: &[u8] = b"raven-lab-preview";
 
+/// What a release build answers to each attachment and picture command of
+/// `raven lab`, whatever its gates say: they are lab commands (`lib.rs`).
+/// An app sends photos and pictures through its engine (raven-client).
+pub(super) const LAB_ONLY: &str = "LAB_ONLY: the attachment and picture commands of raven lab \
+    run in debug builds only";
+
 fn live() -> Result<(), String> {
-    if raven_core::attachment_gate::attachments_live() {
+    lab_gate(
+        cfg!(debug_assertions),
+        raven_core::attachment_gate::attachments_live(),
+        raven_core::attachment_gate::ATTACHMENTS_HOLD,
+    )
+}
+
+/// May one of these commands run, in a build with (`debug`) or without
+/// debug assertions and with the gate it asks `live` or not: a release
+/// build refuses every one ([`LAB_ONLY`]); a debug build asks the gate
+/// (`hold` while it is shut).
+pub(super) fn lab_gate(debug: bool, live: bool, hold: &str) -> Result<(), String> {
+    if !debug {
+        return Err(LAB_ONLY.to_string());
+    }
+    if live {
         Ok(())
     } else {
-        Err(raven_core::attachment_gate::ATTACHMENTS_HOLD.to_string())
+        Err(hold.to_string())
     }
 }
 
@@ -549,6 +570,30 @@ mod tests {
         let said = attach().unwrap_err();
         raven_core::attachment_gate::set_lab_attachments_for_this_thread(None);
         assert!(said.contains("has not said yet"), "{said}");
+    }
+
+    /// A release build refuses the nine commands whatever the gates say,
+    /// before it reads a file or the contact book; a debug build asks the
+    /// gate. Each command asks this first ([`live`],
+    /// `picture_lab::live`).
+    #[test]
+    fn a_release_build_refuses_the_lab_commands() {
+        use raven_core::attachment_gate::{ATTACHMENTS_HOLD, PROFILE_PICTURES_HOLD};
+        for hold in [ATTACHMENTS_HOLD, PROFILE_PICTURES_HOLD] {
+            assert_eq!(lab_gate(false, true, hold), Err(LAB_ONLY.to_string()));
+            assert_eq!(lab_gate(false, false, hold), Err(LAB_ONLY.to_string()));
+            assert_eq!(lab_gate(true, true, hold), Ok(()));
+            assert_eq!(lab_gate(true, false, hold), Err(hold.to_string()));
+        }
+        if !cfg!(debug_assertions) {
+            // This build: nothing is read, whatever the gate says.
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(cmd_list(dir.path()), Err(LAB_ONLY.to_string()));
+            assert_eq!(
+                super::super::picture_lab::cmd_list(dir.path()),
+                Err(LAB_ONLY.to_string())
+            );
+        }
     }
 
     #[test]

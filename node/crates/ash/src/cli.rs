@@ -1344,8 +1344,8 @@ enum LabCommands {
     /// Attachments (lab): send a small file to a verified friend. A JPEG
     /// goes as a photo, which the friend's Raven takes by itself; anything
     /// else as a file, which the friend's side fetches once it is asked for
-    /// (`raven lab attachment-ask`). Debug builds with `RAVEN_LAB_TEST_A=1`
-    /// and `RAVEN_LAB_ATTACHMENTS=1` only.
+    /// (`raven lab attachment-ask`). Debug builds only (a release build
+    /// refuses it); `RAVEN_LAB_ATTACHMENTS=0` closes it.
     Attach {
         /// The friend: @tag or petname.
         #[arg(long)]
@@ -1379,8 +1379,8 @@ enum LabCommands {
     },
     /// Profile pictures (lab): set your picture and send it to every
     /// verified friend. Both files are JPEGs made beforehand, as an app
-    /// makes them. Debug builds with `RAVEN_LAB_TEST_A=1`,
-    /// `RAVEN_LAB_ATTACHMENTS=1` and `RAVEN_LAB_PROFILE_PICTURES=1` only.
+    /// makes them. Debug builds only (a release build refuses it);
+    /// `RAVEN_LAB_PROFILE_PICTURES=0` closes it.
     PictureSet {
         /// The picture: square, 64 to 512 pixels, 60,000 bytes at most.
         #[arg(long)]
