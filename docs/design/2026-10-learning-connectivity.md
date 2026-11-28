@@ -555,9 +555,12 @@ runs the gate in debug and release next to `network_sim_1000`.
 ### 8.3 Harness (P6.18)
 
 - **carrier_matrix** (`--ignored`, all three OSes; C74 needs the p2p lab):
-  C70 a black-holed LAN is learned (Internet first from the third message in
-  under 2 s, `raven learning status` says "LAN did not answer", reset brings
-  LAN first back); C71 a stalled reply is left after the learned wait (under
+  C70 a black-holed LAN is learned from the dials that run to their end, a
+  send's check that waits out the LAN and the node's own delivery of the
+  waiting message, and not from a one-shot `raven send` that exits while its
+  lost LAN dial still runs (Internet first from the third message in under
+  2 s, `raven learning status` says "LAN did not answer", reset brings LAN
+  first back); C71 a stalled reply is left after the learned wait (under
   10 s, not 30 s) and delivered once by the retry; C72 learning off follows a
   recorded baseline, with no learning log line, file or report; C73 a
   corrupted store starts over and a missing key is memory-only with the file

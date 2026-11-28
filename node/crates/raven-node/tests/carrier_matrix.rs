@@ -15255,12 +15255,20 @@ fn assert_exactly_once(p: &Profile, texts: &[String]) {
 
 /// C70 (P6.18): A's LAN route to B is a black hole, its Internet route
 /// works, learning is on (and A already has a session with B: one message
-/// sent while learning was held). Message 1 pays at most one LAN connect
-/// wait (since E2 r9 the routes race, so it pays only the stagger) and
-/// goes over the Internet; from message 3 on, A's `raven send` (its dial
-/// log: no LAN line) and A's worker (its learning row) go Internet first,
-/// in under 2 s; `raven learning status` says the LAN did not answer;
-/// after `raven learning reset --yes` message 5 goes LAN first again. Every
+/// sent while learning was held). Learning learns from dials that run to
+/// their end. A one-shot `raven send` whose race another route wins ends
+/// its lost LAN dial when it exits, and such a dial records nothing about
+/// the route (IPC: a send dial ends when its program hangs up, Tor audit
+/// T3 a), so here the black hole is taught by dials that do end: message 1
+/// is sent while B's Raven is stopped. The send's own LAN check runs out
+/// its connect wait (the send pays at most one, and queues the message), B
+/// comes back, and A's node delivers the message itself: its outbox's own
+/// dial into the black hole runs to its end, then the Internet takes it.
+/// A's worker (its learning row) then goes Internet first; from message 3
+/// on A's `raven send` does too (its dial log: no LAN line), in under 2 s;
+/// `raven learning status` says the LAN did not answer; after `raven
+/// learning reset --yes` message 5 goes LAN first again (B is up, so the
+/// Internet wins that race and the send pays only the stagger). Every
 /// message arrives exactly once.
 #[test]
 #[ignore = "multi-process harness: cargo build -p ash first, then run with --ignored"]
@@ -15270,16 +15278,43 @@ fn c70_learning_prefers_internet_where_lan_black_holes() {
     }
     let _net = shared_host_network();
     let root = tempfile::tempdir().unwrap();
-    // Each service lives to the end of the test (a field left out of the
-    // pattern would be dropped, and its daemon killed, at once).
-    let BlackHolePair {
-        a,
-        b,
-        a_svc,
-        b_svc: _b_svc,
-    } = black_hole_pair(root.path(), ("la70", "lb70"), true, true);
+    let BlackHolePair { a, b, a_svc, b_svc } =
+        black_hole_pair(root.path(), ("la70", "lb70"), true, true);
     let texts: Vec<String> = (1..=5).map(|i| format!("c70 message {i}")).collect();
-    let sent: Vec<Sent> = texts[..4]
+    // Message 1, while B's Raven is stopped (its computer, this one, refuses
+    // the Internet dial at once): the LAN check waits out the black hole,
+    // and the message is queued for A's node.
+    let (b_lan, b_internet) = (b_svc.lan_dial.clone(), b_svc.internet_dial.clone());
+    drop(b_svc);
+    let first = verbose_send(&a, "bob", &texts[0]);
+    assert!(
+        first.lan_failed && first.out.all().contains("not delivered yet"),
+        "message 1 tried the LAN, which did not answer, and was queued:\n{}",
+        first.out.all()
+    );
+    // B is back on the same addresses (the service lives to the end of the
+    // test): A's node delivers message 1 itself, over the Internet, after
+    // its own dial into the black hole.
+    let _b_svc = b.start_service_on(&b_lan, Some(&b_internet));
+    let own = a_svc.log.wait_for(Duration::from_secs(90), |l| {
+        l.contains("raven-node outbox: delivered 1 (internet_dial)")
+    });
+    assert!(
+        own.is_some() && wait_inbox(&b, &texts[0], LOG_TIMEOUT),
+        "a's node did not deliver message 1 itself over the Internet:\n{}\n{}",
+        a.raven(&["outbox", "list"], None).all(),
+        a_svc.log.text()
+    );
+    // Those dials ran to their end, and learning saw the LAN fail in them:
+    // the worker's order is Internet first before any other message.
+    assert!(
+        wait_until(LOG_TIMEOUT, || learned_order(&a, &b)
+            == ["internet_dial", "lan_dial"]),
+        "the worker's order after its own delivery:\n{}",
+        learning_json(&a)
+    );
+    // Messages 2 to 4, by `raven send`, B up.
+    let sent: Vec<Sent> = texts[1..4]
         .iter()
         .map(|t| {
             let s = verbose_send(&a, "bob", t);
@@ -15287,41 +15322,34 @@ fn c70_learning_prefers_internet_where_lan_black_holes() {
             s
         })
         .collect();
-    let first = &sent[0];
-    assert!(
-        first.lan_failed && first.carrier == "internet_dial",
-        "message 1 tried the LAN first and went over the Internet:\n{}",
-        first.out.all()
-    );
-    for (i, s) in sent.iter().enumerate().skip(2) {
+    for (i, s) in sent.iter().enumerate().skip(1) {
         assert!(
             !s.lan_failed && s.carrier == "internet_dial",
             "message {} went Internet first with no LAN dial:\n{}\n{}",
-            i + 1,
+            i + 2,
             s.out.all(),
             a_svc.log.text()
         );
         assert!(
             s.took < Duration::from_secs(2),
             "message {} took {:?}:\n{}",
-            i + 1,
+            i + 2,
             s.took,
             s.out.all()
         );
     }
-    let took: Vec<Duration> = sent.iter().map(|s| s.took).collect();
+    let took: Vec<Duration> = std::iter::once(first.took)
+        .chain(sent.iter().map(|s| s.took))
+        .collect();
     eprintln!("C70: messages 1-4 took {took:?}");
     // Message 1's LAN wait: its time beyond an Internet-first send's.
-    let quick = sent[2].took.min(sent[3].took);
+    let quick = sent[1].took.min(sent[2].took);
     let lan_wait = first.took.saturating_sub(quick);
     assert!(
         lan_wait <= LAN_WAIT_BOUND,
         "message 1 paid {lan_wait:?} of LAN wait ({:?} in all)",
         first.took
     );
-    // E2 r9: the send races its routes, so message 1 no longer waits for
-    // the black hole; the LAN dial it started still ends in raven-node, and
-    // learning sees it fail a few seconds later.
     assert!(
         wait_until(LOG_TIMEOUT, || learned_order(&a, &b)
             == ["internet_dial", "lan_dial"]),
