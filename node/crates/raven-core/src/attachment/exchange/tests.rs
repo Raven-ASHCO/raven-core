@@ -674,6 +674,66 @@ fn a_file_waits_until_the_user_asks_for_it() {
     assert_eq!(b.row(&made.handle).state, State::Complete);
 }
 
+/// A release build exchanges photos and profile pictures only: a voice
+/// note's rows (made and kept as a debug build makes them) are not pushed,
+/// pulled or served, and a chunk of theirs that comes is not taken. With a
+/// debug build's kinds the same row is pushed.
+#[test]
+fn a_release_build_exchanges_no_voice_note() {
+    let Some(_live) = Live::on() else { return };
+    let (a, b) = (Side::new(), Side::new());
+    let now = crate::clock::now_ms();
+    let voice = Media::Voice {
+        caption: "",
+        duration_ms: 4_000,
+        levels: [7; offer::LEVELS],
+    };
+    let made = flow::prepare(a.d(), &KB, &jpeg(100_000), &voice, now).unwrap();
+    keep(&b, &made.offer, now);
+    delivered(&a, &made.offer, now);
+    let fresh = |side: &Side, at: u64| {
+        Exchange::new(side.d(), &Mutex::default())
+            .plans(at, &|_| true)
+            .plans
+    };
+    // What a debug build pushes: every chunk, then HAVE.
+    let plan = fresh(&a, now).remove(0);
+    assert_eq!(ops(&plan).first(), Some(&0x04));
+    let want = Frame {
+        req: [9; 4],
+        body: Body::Want {
+            handle: made.handle,
+            first: 0,
+            count: 1,
+        },
+    }
+    .encode();
+    attachment_gate::set_release_kinds_for_this_thread(true);
+    let pushes = fresh(&a, now);
+    let replies = dial(&b, &KA, &plan, now);
+    let pulls = fresh(&b, now + PULL_AFTER_MS);
+    let served = a.x().listener_frame(&KB, &want, now);
+    attachment_gate::set_release_kinds_for_this_thread(false);
+    assert!(pushes.is_empty(), "pushed");
+    assert!(pulls.is_empty(), "pulled");
+    assert_eq!(
+        store::progress(b.d(), &b.row(&made.handle)).0,
+        0,
+        "a chunk was taken"
+    );
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        link::decode_for_dialer(&replies[0]).unwrap().body,
+        Body::Lack(vec![(made.handle, Lack::NotKnown)])
+    );
+    assert_eq!(served.len(), 1);
+    assert_eq!(
+        link::decode_for_dialer(&served[0]).unwrap().body,
+        Body::Error(ErrorCode::NotFound)
+    );
+    assert!(!fresh(&a, now).is_empty(), "a debug build pushes it");
+}
+
 #[test]
 fn a_blob_that_does_not_open_under_the_offers_key_fails() {
     let Some(_live) = Live::on() else { return };

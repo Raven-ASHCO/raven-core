@@ -643,6 +643,13 @@ fn flow_error(e: FlowError) -> ApiError {
     let why = e.to_string();
     match e {
         FlowError::Hold => not_yet(),
+        // A kind this build does not make: what attachments.send answers
+        // for it before it gets here.
+        FlowError::Kind => ApiError::new(
+            code::NOT_AVAILABLE_YET,
+            "Only photos can be sent in this version of Raven. Nothing was sent.",
+            why,
+        ),
         FlowError::TooBig => ApiError::of(code::ATTACHMENT_TOO_BIG, why),
         FlowError::Store(e) => store_error(e),
         FlowError::Empty | FlowError::NotJpeg | FlowError::Offer(_) | FlowError::Blob(_) => {
@@ -2847,6 +2854,7 @@ mod tests {
         assert_eq!(flow_error(FlowError::TooBig).code, code::ATTACHMENT_TOO_BIG);
         assert_eq!(flow_error(FlowError::NotJpeg).code, code::ATTACHMENT_BAD);
         assert_eq!(flow_error(FlowError::Hold).code, code::NOT_AVAILABLE_YET);
+        assert_eq!(flow_error(FlowError::Kind).code, code::NOT_AVAILABLE_YET);
         assert_eq!(
             flow_error(FlowError::Store(StoreError::Full)).code,
             code::STORAGE_FULL
@@ -2855,6 +2863,7 @@ mod tests {
             not_yet(),
             flow_error(FlowError::NotJpeg),
             flow_error(FlowError::TooBig),
+            flow_error(FlowError::Kind),
             store_error(StoreError::Full),
             gone("x"),
             bad("x"),

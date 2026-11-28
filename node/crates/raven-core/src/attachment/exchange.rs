@@ -138,8 +138,14 @@ struct Brief {
 }
 
 impl Brief {
+    /// `None` too for a kind this build does not exchange
+    /// ([`crate::attachment_gate::kind_live`]): its row is neither pushed,
+    /// pulled nor served, and no chunk of it is taken.
     fn of(row: &Row) -> Option<Brief> {
         let stored = row.stored()?;
+        if !crate::attachment_gate::kind_live(stored.kind()) {
+            return None;
+        }
         Some(Brief {
             peer: row.peer_key(),
             outgoing: row.outgoing,

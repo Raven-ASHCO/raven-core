@@ -87,6 +87,9 @@ pub enum FlowError {
     /// A photo that is not a JPEG.
     #[error("ATTACHMENT_BAD: a photo is sent as a JPEG")]
     NotJpeg,
+    /// A kind this build does not make ([`attachment_gate::kind_live`]).
+    #[error("ATTACHMENT_KIND: a release build sends photos only")]
+    Kind,
     /// A field the offer does not take.
     #[error("ATTACHMENT_BAD: {0}")]
     Offer(#[from] OfferError),
@@ -129,6 +132,14 @@ pub fn prepare(
     }
     if bytes.len() as u64 > LIVE_MAX_LEN {
         return Err(FlowError::TooBig);
+    }
+    let kind = match media {
+        Media::Photo { .. } => offer::Kind::Photo,
+        Media::Voice { .. } => offer::Kind::Voice,
+        Media::File { .. } => offer::Kind::File,
+    };
+    if !attachment_gate::kind_live(kind) {
+        return Err(FlowError::Kind);
     }
     if matches!(media, Media::Photo { .. }) && !is_jpeg(bytes) {
         return Err(FlowError::NotJpeg);
@@ -305,14 +316,15 @@ fn keep_offer_within(
     }
 }
 
-/// A chat offer of a photo, a voice note or a file in `text`.
+/// A chat offer of a photo, a voice note or a file in `text`, of a kind
+/// this build takes ([`attachment_gate::kind_live`]).
 fn chat_offer(text: &str) -> Option<Offer> {
     match offer::parse_frame(text.as_bytes())? {
         Frame::Offer(offer)
             if !matches!(
                 offer.content,
                 Content::Profile { .. } | Content::NoProfile { .. }
-            ) =>
+            ) && attachment_gate::kind_live(offer.kind()) =>
         {
             Some(*offer)
         }
@@ -368,7 +380,9 @@ pub fn history_body(
         }
     }
     if direction == "in" {
-        if !attachment_gate::attachments_live() {
+        // With the gate shut, or of a kind this build does not take (a
+        // release build: a voice note or a file), it stays as it came.
+        if !attachment_gate::attachments_live() || !attachment_gate::kind_live(offer.kind()) {
             return Ok(None);
         }
         // Offers are taken from verified friends only (design 8.3). Anyone
@@ -672,6 +686,62 @@ mod tests {
             "no row: nothing to differ from"
         );
         assert_eq!(store::list(d).unwrap().len(), 1);
+    }
+
+    /// A release build takes photos only of the three chat kinds: a
+    /// verified friend's voice note or file stays in the history as it
+    /// came (an app shows it as `needs_update`), gets no row and is not
+    /// taken up at a start, and none of mine is made. A debug build's
+    /// kinds take each.
+    #[test]
+    fn a_release_build_keeps_a_voice_note_or_a_file_as_it_came() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let _live = Live::on();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let d = b.path();
+        let book = format!(
+            r#"[{{"petname":"Friend","pub_hex":"{}","address":"","pinned":true}}]"#,
+            hex::encode(FRIEND)
+        );
+        std::fs::write(d.join("contacts.json"), book).unwrap();
+        let voice = Media::Voice {
+            caption: "",
+            duration_ms: 4_000,
+            levels: [7; LEVELS],
+        };
+        let file = Media::File {
+            mime: "application/pdf",
+            name: "plan.pdf",
+            caption: "",
+        };
+        let v = prepare(a.path(), &FRIEND, &jpeg(20_000), &voice, 1).unwrap();
+        let f = prepare(a.path(), &FRIEND, &jpeg(20_000), &file, 1).unwrap();
+        let p = prepare(a.path(), &FRIEND, &jpeg(20_000), &photo(), 1).unwrap();
+        let take =
+            |n: u8, offer: &str| history_body(d, "in", &FRIEND, &[n; 16], "received", offer, 5);
+        attachment_gate::set_release_kinds_for_this_thread(true);
+        let (voice_kept, file_kept, photo_kept) =
+            (take(1, &v.offer), take(2, &f.offer), take(3, &p.offer));
+        let adopted = (
+            chat_offer(&v.offer).is_some(),
+            chat_offer(&f.offer).is_some(),
+        );
+        let mine = prepare(d, &FRIEND, &jpeg(1_000), &voice, 6);
+        attachment_gate::set_release_kinds_for_this_thread(false);
+        assert!(matches!(voice_kept, Ok(None)), "{voice_kept:?}");
+        assert!(matches!(file_kept, Ok(None)), "{file_kept:?}");
+        assert!(matches!(photo_kept, Ok(Some(_))), "{photo_kept:?}");
+        assert_eq!(adopted, (false, false), "taken up at a start");
+        assert!(matches!(mine, Err(FlowError::Kind)));
+        assert!(store::get(d, &v.handle).unwrap().is_none());
+        assert!(store::get(d, &f.handle).unwrap().is_none());
+        assert!(store::get(d, &p.handle).unwrap().is_some());
+        assert_eq!(store::count(d), 1, "nothing of mine was written");
+        // A debug build's kinds: the voice note is taken.
+        assert!(matches!(take(1, &v.offer), Ok(Some(_))));
+        assert!(store::get(d, &v.handle).unwrap().is_some());
     }
 
     /// One friend's offers keep a share of the store and no more: the next

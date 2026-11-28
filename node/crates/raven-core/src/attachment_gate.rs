@@ -12,6 +12,10 @@
 //! `RAVEN_LAB_ATTACHMENTS=0` ([`crate::pair_init::lab_gate`]); a release
 //! build reads no variable. A security notice can hold
 //! `feature/attachments` (close only).
+//!
+//! A release build takes, fetches, serves and makes photos and profile
+//! pictures only ([`kind_live`]): no app sends a voice note or a file yet,
+//! so a friend's stays as it came, as phase 1a keeps it.
 
 /// Hard enable for attachments (phase 1b). Switched on 2026-11-28 after the
 /// field rounds W6 to W10; not independently reviewed.
@@ -25,7 +29,7 @@ pub const LAB_ATTACHMENTS: &str = "RAVEN_LAB_ATTACHMENTS";
 /// security notice.
 pub const ATTACHMENTS_HOLD: &str = "ATTACHMENTS_HOLD: photos, voice messages and files are \
     closed in this process (a debug build with RAVEN_LAB_ATTACHMENTS=0, or a security notice); \
-    release builds have them on (ATTACHMENTS_PRODUCTION_ENABLED=true)";
+    release builds have photos on (ATTACHMENTS_PRODUCTION_ENABLED=true)";
 
 thread_local! {
     static ATTACHMENTS_LAB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -59,6 +63,36 @@ pub fn set_lab_attachments_for_this_thread(on: Option<bool>) {
 #[doc(hidden)]
 pub fn lab_attachments_for_this_thread() -> Option<bool> {
     ATTACHMENTS_LAB.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static RELEASE_KINDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The kinds of attachment this build takes, keeps, fetches by itself,
+/// serves and makes while attachments are live ([`attachments_live`]): a
+/// release build photos and profile pictures only (the owner's decision of
+/// 2026-11-28: voice notes and files have no sending side in an app yet); a
+/// debug build every kind, for the lab and its tests. An offer of another
+/// kind is kept as it came, as with the gate shut: an app shows it as
+/// `needs_update`.
+pub fn kind_live(kind: crate::attachment::offer::Kind) -> bool {
+    let debug = cfg!(debug_assertions) && !RELEASE_KINDS.with(std::cell::Cell::get);
+    kind_live_in(debug, kind)
+}
+
+/// [`kind_live`] in a build with (`debug`) or without debug assertions.
+pub fn kind_live_in(debug: bool, kind: crate::attachment::offer::Kind) -> bool {
+    use crate::attachment::offer::Kind;
+    debug || matches!(kind, Kind::Photo | Kind::Profile)
+}
+
+/// In-process tests give the current thread a release build's kinds
+/// ([`kind_live`]); `false` goes back to the build's own. A release build
+/// has them always.
+#[doc(hidden)]
+pub fn set_release_kinds_for_this_thread(on: bool) {
+    RELEASE_KINDS.with(|c| c.set(on));
 }
 
 /// Hard enable for profile pictures
@@ -224,6 +258,29 @@ mod tests {
             true,
             Some("0")
         ));
+    }
+
+    /// A release build takes, keeps, fetches, serves and makes photos and
+    /// profile pictures only; a debug build every kind. The thread's
+    /// release kinds give a debug test the release answer.
+    #[test]
+    fn a_release_build_has_photos_and_profile_pictures_only() {
+        use crate::attachment::offer::Kind;
+        let all = [Kind::Photo, Kind::Voice, Kind::File, Kind::Profile];
+        let release: Vec<Kind> = all
+            .into_iter()
+            .filter(|k| kind_live_in(false, *k))
+            .collect();
+        assert_eq!(release, [Kind::Photo, Kind::Profile]);
+        assert!(all.into_iter().all(|k| kind_live_in(true, k)));
+        assert_eq!(
+            all.map(kind_live),
+            all.map(|k| kind_live_in(cfg!(debug_assertions), k))
+        );
+        set_release_kinds_for_this_thread(true);
+        let as_release = all.map(kind_live);
+        set_release_kinds_for_this_thread(false);
+        assert_eq!(as_release, all.map(|k| kind_live_in(false, k)));
     }
 
     /// A picture travels as an attachment: with attachments off for this
