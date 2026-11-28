@@ -1780,6 +1780,7 @@ where
         link_peer_id,
     )
     .with_ask_sent(ask)
+    .with_held_at_hello(!no_hints)
     .with_purpose(crate::hints::dial_purpose(frames, false))
     .with_knock(knocked)
     .with_update(crate::update_exchange::UpdateLink::inet(

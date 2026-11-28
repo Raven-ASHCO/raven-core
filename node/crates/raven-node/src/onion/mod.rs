@@ -2264,8 +2264,11 @@ async fn warm_dial(
             .timing()
             .reply_ms
             .map(|ms| Duration::from_millis(u64::from(ms)));
-        // Read again: asked for, the friend's route hints came on this link.
-        let held = holds_hints(data_dir, expected).await;
+        // Held at the read before its hello (which then did not ask for
+        // them), or come on this link: held since its hello, though a
+        // forgetting during this batch may have taken them again (review M1
+        // of d97be07). Else read again (they may have come another way).
+        let held = open.state.hints.held_since_hello() || holds_hints(data_dir, expected).await;
         pool.checkin(warm::WarmLink::new(
             key.clone(),
             open,

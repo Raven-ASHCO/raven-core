@@ -225,8 +225,9 @@ pub(crate) struct WarmLink {
     /// Its last batch's round trip, from its frames written to its replies
     /// (the batch hedge's wait).
     trip: Option<Duration>,
-    /// This profile held route hints of the friend when the link was kept,
-    /// or at the dial of a batch since ([`Self::hints_now`]).
+    /// This profile held route hints of the friend at some time since the
+    /// link's hello ([`Self::new`]), or at the dial of a batch since
+    /// ([`Self::hints_now`]).
     held_hints: bool,
     /// Those hints were forgotten since: no more batch rides it
     /// ([`Self::may_take`]).
@@ -238,9 +239,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 impl WarmLink {
     /// `link` after its first batch, which wrote `written` frames and, with
     /// frames, took `trip` from them to its reply; `opened`: when its dial
-    /// began; `held_hints`: this profile holds route hints of the friend
-    /// now, after that batch (its hello may have asked for them). Its task
-    /// starts now.
+    /// began; `held_hints`: this profile held route hints of the friend at
+    /// some time since the link's hello (`crate::hints::LinkCtl::held_since_hello`:
+    /// at the read that decided whether the hello asks, or because some came
+    /// on it), or holds them now. Its task starts now.
     pub(crate) fn new(
         key: WarmKey,
         link: OpenLink<super::HelperStream>,

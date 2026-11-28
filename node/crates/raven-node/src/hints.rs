@@ -318,6 +318,12 @@ pub(crate) struct LinkCtl {
     /// right after its RLB1 offer, due or not. Not asked, it sends one only
     /// when it is due (spec §6.1), which a dialer cannot know.
     ask_sent: bool,
+    /// A dialer: this profile held the peer's route hints at the read that
+    /// decided whether its hello asks for them ([`Self::with_held_at_hello`]).
+    held_at_hello: bool,
+    /// The peer's route hints came on this link and were kept
+    /// ([`Self::take`]): this profile held them right after.
+    heard_here: bool,
 }
 
 impl LinkCtl {
@@ -352,6 +358,8 @@ impl LinkCtl {
             purpose: None,
             asked: false,
             ask_sent: false,
+            held_at_hello: false,
+            heard_here: false,
         }
     }
 
@@ -385,6 +393,24 @@ impl LinkCtl {
     pub(crate) fn with_ask_sent(mut self, asked: bool) -> Self {
         self.ask_sent = asked;
         self
+    }
+
+    /// A dial whose read before its hello found the peer's route hints held
+    /// (`held`; [`holds_no_hints`] said no): its hello did not ask for them
+    /// unless it carries no frames.
+    pub(crate) fn with_held_at_hello(mut self, held: bool) -> Self {
+        self.held_at_hello = held;
+        self
+    }
+
+    /// Did this profile hold the peer's route hints at some time since this
+    /// link's hello: at the read that decided whether the hello asks
+    /// ([`Self::with_held_at_hello`]), or because some came on this link and
+    /// were kept? A Tor link kept after its first batch that did carries no
+    /// batch once they are held no more (`crate::onion::warm`), even when
+    /// they were forgotten during that batch.
+    pub(crate) fn held_since_hello(&self) -> bool {
+        self.held_at_hello || self.heard_here
     }
 
     /// The LAN listener of a dialer at `source` whose message 3 payload was
@@ -570,6 +596,7 @@ impl LinkCtl {
             if let Ok(Ok(Applied::Changed { .. } | Applied::Refreshed | Applied::Unchanged)) =
                 applied
             {
+                self.heard_here = true;
                 note_heard(&self.data_dir, &self.keys.peer, Instant::now());
             }
             // What we plan for the contact changed: retry what waits for it,

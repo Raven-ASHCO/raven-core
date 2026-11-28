@@ -2548,6 +2548,88 @@ async fn a_kept_link_carries_no_batch_once_the_friends_route_hints_were_forgotte
     crate::hints::forget_told(f._b.path());
 }
 
+/// Review M1 of d97be07: a forgetting during a fresh link's first batch.
+/// What this profile held of the friend's route hints was read for a fresh
+/// link only once its batch ended, so a link whose hello did not ask (the
+/// hints were held then) and one whose hello asked and got them, either
+/// forgotten before that batch ended, was kept as one whose friend's hints
+/// were never held, and the next sends rode it for up to WARM_IDLE or
+/// WARM_AGE with nothing asked. Now it is kept as held since its hello: the
+/// next send opens a new link, whose hello asks, and the hints are held
+/// again. The batch itself is delivered once on its link.
+#[tokio::test(start_paused = true)]
+async fn a_forgetting_during_a_fresh_links_first_batch_retires_that_link() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let (pool, _gate) = test_pool(warm::LIMITS);
+    let holds = || !crate::hints::holds_no_hints(f.a.path(), &f.bob_pub);
+    let forget = || raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+    assert_eq!(f.program_sends(pool, "one").await.0, 1);
+    assert!(holds(), "Bob's route hints came on the first link");
+    let mut streams = 1;
+    let mut texts = vec!["one".to_string()];
+    for case in ["held at its hello", "told on it"] {
+        pool.flush();
+        if case == "told on it" {
+            // None held: the fresh link's hello asks, and Bob tells on it.
+            forget();
+        }
+        assert_eq!(holds(), case == "held at its hello", "{case}");
+        let text = format!("{case}: forgotten during its batch");
+        let sealed = seal_as(f.a.path(), &f.alice, &f.key_ab, &text, true);
+        let (replies, ()) = tokio::join!(
+            f.program_dials(pool, ONION_WAITS, std::slice::from_ref(&sealed)),
+            async {
+                if case == "held at its hello" {
+                    // Its hello was made before it connected.
+                    until("the fresh link's stream", 3 * R, || {
+                        f.connects() == streams + 1
+                    })
+                    .await;
+                } else {
+                    // They come with his hello and offer, at 3r; the ACK
+                    // ends the batch at 4r.
+                    until("Bob's route hints on the fresh link", 4 * R, holds).await;
+                }
+                forget();
+            }
+        );
+        let replies = replies.expect("delivered");
+        assert_eq!(f.acked(&replies), [message_id(&sealed)], "{case}");
+        streams += 1;
+        assert_eq!((f.connects(), pool.len()), (streams, 1), "{case}: kept");
+        assert!(!holds(), "{case}: forgotten during its batch");
+        texts.push(text);
+        let text = format!("{case}: the send after it");
+        let (acks, took) = f.program_sends(pool, &text).await;
+        streams += 1;
+        assert_eq!(acks, 1, "{case}");
+        assert_eq!(
+            (f.connects(), pool.len()),
+            (streams, 1),
+            "{case}: a new link, not the one kept ({took:?})"
+        );
+        assert!(about(took, 4 * R), "{case}: a first send's time, {took:?}");
+        assert!(holds(), "{case}: the new link's hello asked, and Bob told");
+        texts.push(text);
+    }
+    assert_eq!(inbox(f._b.path()), texts);
+    pool.flush();
+    crate::hints::forget_told(f.a.path());
+    crate::hints::forget_told(f._b.path());
+}
+
 /// A batch whose reply wait ran out never leaves its link kept: not a fresh
 /// link (its read may have stopped part way through a frame), nor a kept
 /// one (its reply may still come, and would be taken for the next batch's).
