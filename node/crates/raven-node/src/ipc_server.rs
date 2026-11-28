@@ -2245,6 +2245,81 @@ fn ensure_private_data_dir(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The instance lock of a profile in an iOS app group's folder (the tunnel's
+/// node, Keep watch), taken before the embedded node's start touches the
+/// profile ([`lock_early`]) and handed to [`run_inproc_server`] here: a
+/// profile move (`raven_core::profile_move`) and the start never meet half
+/// way. The path is the lock's; the number names the start it was taken
+/// for.
+#[cfg(all(unix, feature = "embedded"))]
+static EARLY_LOCK: std::sync::Mutex<Option<(PathBuf, std::fs::File, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// The tests of the early lock, one at a time (it is one per process).
+#[cfg(all(test, unix, feature = "embedded"))]
+pub(crate) static EARLY_LOCK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes `data_dir`'s instance lock now, for its server to take over
+/// ([`acquire_instance_lock`]). The number it gives names this start:
+/// [`drop_early_lock`] with it lets go of a lock no server took (the node's
+/// thread calls it when it ends, so the lock is its thread's for as long as
+/// that lives). Refused while an earlier start's lock still waits for its
+/// thread. Says nothing of the place: in an app group it names the group's
+/// folder.
+#[cfg(all(unix, feature = "embedded"))]
+pub(crate) fn lock_early(data_dir: &Path) -> Result<u64, &'static str> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A node that just stopped may still be letting go of the lock (as long
+    // as the start that follows used to take before it asked for it).
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+    let waits = "an earlier start of a node here has not ended yet: not started";
+    let held = "another raven-node, or a move of this profile, has it open: not started";
+    if EARLY_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+    {
+        return Err(waits);
+    }
+    let path = raven_core::ipc::instance_lock_path(&socket_path(data_dir));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|_| "this profile's instance lock could not be opened: not started")?;
+    let until = std::time::Instant::now() + WAIT;
+    // SAFETY: a file descriptor this function owns.
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if std::time::Instant::now() >= until {
+            return Err(held);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut early = EARLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if early.is_some() {
+        return Err(waits);
+    }
+    let start = STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    *early = Some((path, file, start));
+    Ok(start)
+}
+
+/// Lets go of the lock [`lock_early`] took for the start `start`, if no
+/// server took it over (and no later start's).
+#[cfg(all(unix, feature = "embedded"))]
+pub(crate) fn drop_early_lock(start: u64) {
+    let mut early = EARLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if early.as_ref().is_some_and(|(_, _, of)| *of == start) {
+        early.take();
+    }
+}
+
 /// Single-instance lock next to the socket, held for the server's lifetime
 /// (the kernel drops it on exit, so a crash never leaves it stuck).
 #[cfg(unix)]
@@ -2252,6 +2327,15 @@ fn acquire_instance_lock(sock: &Path) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let path = raven_core::ipc::instance_lock_path(sock);
+    #[cfg(feature = "embedded")]
+    {
+        let mut early = EARLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if early.as_ref().is_some_and(|(held, _, _)| *held == path) {
+            if let Some((_, file, _)) = early.take() {
+                return Ok(file);
+            }
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2426,15 +2510,22 @@ const INPROC_BACKLOG: usize = 64;
 /// in process ([`raven_core::ipc::inproc`]: a socket pair each) instead of
 /// a socket file. The endpoint is registered once the lock is held and is
 /// gone when this future ends or is dropped.
+///
+/// `socket_file`: the socket file as well (Keep watch, docs/IOS.md: the
+/// node runs in the app's tunnel and the app is its client, as a desktop
+/// app is the program's), bound as the program binds it, after the lock,
+/// and bound again should its path be unlinked. Its path is never written
+/// to the log: in an iOS app group it names the group's folder.
 #[cfg(all(unix, feature = "embedded"))]
 pub async fn run_inproc_server(
     data_dir: PathBuf,
     forward_path: Option<PathBuf>,
+    socket_file: bool,
 ) -> Result<(), String> {
-    ensure_private_data_dir(&data_dir)?;
     let sock = socket_path(&data_dir);
-    let _instance_lock = acquire_instance_lock(&sock)?;
-    let forward = open_forward_queue(forward_path)?;
+    ensure_private_data_dir(&data_dir).map_err(|e| said(e, socket_file, &sock))?;
+    let _instance_lock = acquire_instance_lock(&sock).map_err(|e| said(e, socket_file, &sock))?;
+    let forward = open_forward_queue(forward_path).map_err(|e| said(e, socket_file, &sock))?;
     let (tx, mut incoming) =
         tokio::sync::mpsc::channel::<std::os::unix::net::UnixStream>(INPROC_BACKLOG);
     // Registered after the queue is made, so it is dropped before the queue
@@ -2450,27 +2541,75 @@ pub async fn run_inproc_server(
                 | tokio::sync::mpsc::error::TrySendError::Closed(s) => s,
             })
         }),
-    )?;
-    eprintln!("raven-node ipc: listening in process");
+    )
+    .map_err(|e| said(e, socket_file, &sock))?;
+    // Before the endpoint is published nothing answers on it; a socket left
+    // by a node that ended is replaced, a live one never.
+    let mut file = if socket_file {
+        let listener = remove_stale_socket(&sock)
+            .and_then(|()| bind_private_uds(&sock))
+            .map_err(|e| path_free(&e, &sock))?;
+        Some((listener, socket_identity(&sock)))
+    } else {
+        None
+    };
+    eprintln!(
+        "raven-node ipc: listening in process{}",
+        if file.is_some() {
+            " and on the profile's socket file"
+        } else {
+            ""
+        }
+    );
     let data_dir = Arc::new(data_dir);
     let slots = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
+    let mut watch = tokio::time::interval(SOCKET_WATCH_INTERVAL);
+    watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let permit = slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| "ipc connection limiter closed".to_string())?;
-        let Some(stream) = incoming.recv().await else {
-            return Err("ipc in-process endpoint closed".into());
-        };
-        let stream = match stream
-            .set_nonblocking(true)
-            .and_then(|()| UnixStream::from_std(stream))
-        {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("raven-node ipc: in-process connection refused: {e}");
-                continue;
+        let stream = loop {
+            let next = tokio::select! {
+                got = incoming.recv() => match got {
+                    Some(stream) => Next::InProcess(stream),
+                    None => return Err("ipc in-process endpoint closed".into()),
+                },
+                (stream, _) = accept_on(file.as_ref().map(|(listener, _)| listener)) => {
+                    Next::File(stream)
+                }
+                _ = watch.tick(), if file.is_some() => Next::Look,
+            };
+            match next {
+                Next::InProcess(stream) => match stream
+                    .set_nonblocking(true)
+                    .and_then(|()| UnixStream::from_std(stream))
+                {
+                    Ok(s) => break s,
+                    Err(e) => eprintln!("raven-node ipc: in-process connection refused: {e}"),
+                },
+                Next::File(stream) => break stream,
+                // As the program does: our path was unlinked or replaced;
+                // we hold the lock, so it is ours to bind again.
+                Next::Look => {
+                    if let Some((listener, bound)) = file.as_mut() {
+                        if bound.is_none() || socket_identity(&sock) != *bound {
+                            match bind_private_uds(&sock) {
+                                Ok(fresh) => {
+                                    *listener = fresh;
+                                    *bound = socket_identity(&sock);
+                                    eprintln!("raven-node ipc: socket file bound again");
+                                }
+                                Err(e) => eprintln!(
+                                    "raven-node ipc: socket file not bound again: {}",
+                                    path_free(&e, &sock)
+                                ),
+                            }
+                        }
+                    }
+                }
             }
         };
         if !peer_uid_matches_self(&stream) {
@@ -2483,6 +2622,63 @@ pub async fn run_inproc_server(
             let _permit = permit;
             serve_one(stream, dd, fq).await;
         });
+    }
+}
+
+/// What [`run_inproc_server`]'s wait brought.
+#[cfg(all(unix, feature = "embedded"))]
+enum Next {
+    /// A connection made in process.
+    InProcess(std::os::unix::net::UnixStream),
+    /// A connection on the socket file.
+    File(UnixStream),
+    /// Time to look whether the socket file is still ours.
+    Look,
+}
+
+/// `what` (an error of the socket file's) with the file's folder put as a
+/// word: in an iOS app group that path names the group's folder, which the
+/// node's log never says. Both spellings of an Apple path count (`/var/…`
+/// is `/private/var/…`), and the longer is put first.
+#[cfg(all(unix, feature = "embedded"))]
+fn path_free(what: &str, sock: &Path) -> String {
+    let Some(dir) = sock.parent().map(Path::to_string_lossy) else {
+        return what.to_owned();
+    };
+    if dir.is_empty() || dir == "/" {
+        return what.to_owned();
+    }
+    let (long, short) = match dir.strip_prefix("/private") {
+        Some(short) => (dir.to_string(), short.to_owned()),
+        None => (format!("/private{dir}"), dir.to_string()),
+    };
+    let what = what.replace(&long, "<socket folder>");
+    if short.len() > 1 {
+        what.replace(&short, "<socket folder>")
+    } else {
+        what
+    }
+}
+
+/// An error of [`run_inproc_server`]'s, as it may be said: with the socket
+/// file served the profile lies in an iOS app group, whose folder no error
+/// names ([`path_free`]).
+#[cfg(all(unix, feature = "embedded"))]
+fn said(what: String, socket_file: bool, sock: &Path) -> String {
+    if socket_file {
+        path_free(&what, sock)
+    } else {
+        what
+    }
+}
+
+/// The next connection on `listener`; with no listener, never (a branch of
+/// a `select!` that stays quiet).
+#[cfg(all(unix, feature = "embedded"))]
+async fn accept_on(listener: Option<&UnixListener>) -> (UnixStream, tokio::net::unix::SocketAddr) {
+    match listener {
+        Some(listener) => crate::accept_retrying("raven-node ipc", || listener.accept()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2504,6 +2700,128 @@ pub async fn client_ping(sock: &Path) -> Result<IpcResponse, String> {
 mod tests {
     use super::*;
     use raven_core::ipc::{IpcRequest, IpcResponse, IPC_VERSION};
+
+    /// Keep watch: the instance lock of a profile in an app group's folder
+    /// is taken before the embedded node's start touches the profile
+    /// (`lock_early`): refused while another holds it (a move of the
+    /// profile, another node), handed to the node's server once, and let go
+    /// of when no server took it.
+    #[cfg(all(unix, feature = "embedded"))]
+    #[test]
+    fn the_early_instance_lock_is_handed_to_the_server_once() {
+        use std::os::fd::AsRawFd;
+        let _one = EARLY_LOCK_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = socket_path(dir.path());
+        let lock = raven_core::ipc::instance_lock_path(&sock);
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock)
+                .unwrap()
+        };
+        // SAFETY: file descriptors this test owns.
+        let take = |f: &std::fs::File| unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+        };
+        let free = || take(&open());
+        let early = || EARLY_LOCK.lock().unwrap().is_some();
+
+        // Another holds it: no early lock, and what is said names no folder.
+        {
+            let other = open();
+            assert!(take(&other));
+            let said = lock_early(dir.path()).unwrap_err();
+            assert!(!said.contains(dir.path().to_str().unwrap()) && !said.contains('/'));
+            assert!(!early());
+        }
+        assert!(free());
+        let first = lock_early(dir.path()).unwrap();
+        assert!(early() && !free(), "held from now on");
+        // A second start meanwhile is refused, and another start's end does
+        // not let go of this one's lock.
+        assert!(lock_early(dir.path()).is_err());
+        drop_early_lock(first + 1);
+        assert!(early() && !free());
+        // The server takes that very lock over; a second server is refused
+        // as before, and the start's own end has nothing left to let go of.
+        let held = acquire_instance_lock(&sock).unwrap();
+        assert!(!early() && !free());
+        assert!(acquire_instance_lock(&sock).is_err());
+        drop_early_lock(first);
+        assert!(!free());
+        drop(held);
+        assert!(free());
+        // One no server took is let go of by its own start's end.
+        let second = lock_early(dir.path()).unwrap();
+        assert!(second != first && !free());
+        drop_early_lock(first);
+        assert!(early() && !free());
+        drop_early_lock(second);
+        assert!(!early() && free());
+        let _ = std::fs::remove_file(&lock);
+    }
+
+    /// Keep watch: an error of the socket file the embedded node serves
+    /// keeps its reason and loses the folder's path (an iOS app group's).
+    #[cfg(all(unix, feature = "embedded"))]
+    #[test]
+    fn a_served_socket_files_errors_name_no_folder() {
+        let dir =
+            "/private/var/mobile/Containers/Shared/AppGroup/0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9";
+        let sock = Path::new(dir).join("rn-ababababab.sock");
+        for (said, kept) in [
+            (
+                format!("a live IPC server is listening on {}; refusing to unlink it", sock.display()),
+                "a live IPC server is listening on <socket folder>/rn-ababababab.sock; refusing to unlink it",
+            ),
+            (
+                format!("create {dir}/.rn0000abcd: Operation not permitted"),
+                "create <socket folder>/.rn0000abcd: Operation not permitted",
+            ),
+        ] {
+            let free = path_free(&said, &sock);
+            assert_eq!(free, kept);
+            assert!(!free.contains("AppGroup"), "{free}");
+        }
+        // The profile's folder as it was given (`/var` for `/private/var`),
+        // and the instance lock's error, which Keep watch makes likely.
+        let short = dir.strip_prefix("/private").unwrap();
+        for (said_it, kept) in [
+            (
+                format!("data dir {short}/Library/watch-node/s is not private"),
+                "data dir <socket folder>/Library/watch-node/s is not private".to_owned(),
+            ),
+            (
+                format!(
+                    "another raven-node IPC server is running for {} (lock held)",
+                    sock.display()
+                ),
+                "another raven-node IPC server is running for <socket folder>/rn-ababababab.sock \
+                 (lock held)"
+                    .to_owned(),
+            ),
+        ] {
+            let free = said(said_it, true, &sock);
+            assert_eq!(free, kept);
+            assert!(!free.contains("AppGroup"), "{free}");
+        }
+        // A short-spelled socket path, and one with no folder worth hiding.
+        let sock_short = Path::new(short).join("rn-ababababab.sock");
+        assert_eq!(
+            path_free(&format!("at {dir}/x and {short}/y"), &sock_short),
+            "at <socket folder>/x and <socket folder>/y"
+        );
+        assert_eq!(path_free("at /x.sock", Path::new("/x.sock")), "at /x.sock");
+        // Without the socket file the error is as it was.
+        assert_eq!(
+            said(format!("data dir {dir} is not private"), false, &sock),
+            format!("data dir {dir} is not private")
+        );
+    }
 
     /// E2 r9 #2 (carrier matrix C90): only a silent failure is kept for the
     /// next send's quick queue; a refusal or a closed port shows the
@@ -5365,7 +5683,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let node = runtime.spawn(run_inproc_server(profile.clone(), None));
+        // In process only, with no socket file (that is Keep watch's).
+        let node = runtime.spawn(run_inproc_server(profile.clone(), None, false));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !raven_core::ipc::inproc::is_registered(&profile) {
             assert!(std::time::Instant::now() < deadline, "the node registered");

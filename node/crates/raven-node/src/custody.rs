@@ -11843,20 +11843,23 @@ mod tests {
     /// thread's clock and gates hold).
     fn bob_fetch_pass(w: &crate::letters::tests::World, shared: &Mutex<Shared>) {
         use crate::outbox::Dialer;
-        let mut dial = |route: &OutboxRoute, expected: &str, frames: &[Vec<u8>]| {
+        let dial = |route: &OutboxRoute, expected: &str, frames: &[Vec<u8>]| {
             w.net
                 .dial(w.b.path(), route, expected, frames)
                 .map(|replies| (replies, Some(DeliveryPath::Direct)))
         };
         let mut home_changed = |_: usize| {};
         let mut io = PassIo {
-            dial: &mut dial,
+            dial: &dial,
             want: &|_| {},
             finds: &|_| Vec::new(),
             find_failed: &|_, _| {},
             home_changed: &mut home_changed,
             lan: true,
             kick: &|_| {},
+            // One turn at a time, on this thread (its clock and gates).
+            at_once: 1,
+            budget: &no_budget,
         };
         let wall = raven_core::clock::now_ms();
         fetch_pass_with(shared, w.b.path(), &w.bob, Instant::now(), wall, &mut io);

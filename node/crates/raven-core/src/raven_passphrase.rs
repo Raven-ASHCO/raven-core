@@ -417,19 +417,43 @@ fn session_item(data_dir: &Path, record_hex: &str) -> Option<Item> {
 /// its namespace (one a session start left without a head too), the prekey
 /// state.
 fn login_items(data_dir: &Path, login: &dyn LoginStore) -> Result<Vec<Item>, PassError> {
+    profile_items(data_dir, &|service| login.accounts(Kind::Session, service))
+}
+
+/// [`login_items`] with `accounts` listing the accounts of a service (Keep
+/// watch's profile move lists them in every keychain group,
+/// `crate::profile_move`).
+pub(crate) fn profile_items(
+    data_dir: &Path,
+    accounts: &dyn Fn(&'static str) -> Result<Vec<String>, String>,
+) -> Result<Vec<Item>, PassError> {
+    profile_items_as(Some(data_dir), data_dir, accounts)
+}
+
+/// [`profile_items`] of the profile whose place is `data_dir` (its keys are
+/// named for that place), with the session store read in `store`, or not
+/// at all: Keep watch's way back lists a profile's keys between its two
+/// renames, when neither place has the folder (`crate::profile_move`), by
+/// the names the keychain has. A conversation with a record in the store
+/// and no key in the keychain is then not listed (there is nothing of it to
+/// move).
+pub(crate) fn profile_items_as(
+    store: Option<&Path>,
+    data_dir: &Path,
+    accounts: &dyn Fn(&'static str) -> Result<Vec<String>, String>,
+) -> Result<Vec<Item>, PassError> {
     let mut items = vec![identity_item(data_dir), hist_item(data_dir)];
     let (service, namespace) = crate::indexed_session_store::erase_namespace(data_dir);
     let prefix = format!("{namespace}:");
     let mut records = BTreeSet::new();
-    for key in crate::indexed_session_store::erase_record_keys(data_dir).map_err(|e| {
-        PassError::Failed(format!("the conversation keys could not be listed ({e})"))
-    })? {
-        records.insert(hex::encode(key));
+    if let Some(store) = store {
+        for key in crate::indexed_session_store::erase_record_keys(store).map_err(|e| {
+            PassError::Failed(format!("the conversation keys could not be listed ({e})"))
+        })? {
+            records.insert(hex::encode(key));
+        }
     }
-    for account in login
-        .accounts(Kind::Session, service)
-        .map_err(PassError::Failed)?
-    {
+    for account in accounts(service).map_err(PassError::Failed)? {
         if let Some(record) = account.strip_prefix(&prefix) {
             records.insert(record.to_owned());
         }

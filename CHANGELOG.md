@@ -98,6 +98,41 @@ independent review.
   as a file), `raven lab attachments`, `raven lab attachment-ask HANDLE` and
   `raven lab attachment-save HANDLE --out PATH` (it prints the SHA-256 to compare with the
   sender's).
+- For Keep watch on the iPhone (lab, in no app yet), the engine can run a profile's node in one
+  program of the app and be only its client in another: with `RAVEN_NODE_SERVES_SOCKET=1` the
+  node inside an engine answers on the profile's socket file too, and an engine with
+  `RAVEN_NODE_MODE=external` starts and stops no node of its own (a start says Raven is waiting
+  for Keep watch, a stop leaves that node running, and a message written while it does not run
+  waits and goes when it runs again). A profile in the app group's folder has its socket there,
+  and `RAVEN_KEYCHAIN_ACCESS_GROUP` puts its keys in the keychain group both programs share
+  (`docs/IOS.md`, section 8.2). Nothing changes without these settings. In the client engine,
+  `node.pause` pauses only the app's own work (its watcher, its sends, its pictures pass, the
+  calls under way) while the tunnel's node runs on, within a budget of 6 s by default
+  (`budget_ms`): a send that is still looking at the friend holds nothing and waits for the resume
+  before its next store work, and looks at the friend again after it (a send about to look waits
+  first); the rest gets the budget to end, and the pause's own step that keeps messages on disk
+  waits for no lock past it. The app engine's other short history work during the pause (a held
+  message kept, a message taken in) waits for no lock past half a second before the budget ends
+  and takes none after that (`raven_core::paths::with_no_lock_after`); a message asked for then
+  is refused, and what could not be kept then is kept at the watcher's next looks after the
+  resume, each waiting for the history only a moment, and never beside a message's own row that
+  its send is writing by then. `node.resume` ends that pause and lets the waiting
+  messages go in the order they were written; both take the app's count of its trips (`seq`), so
+  one that comes late changes nothing, and a resume or a newer pause, numbered or not, ends a
+  pause's waits. A row written for nothing that cannot be taken out at once goes later instead of
+  staying as Not sent beside the message, and until then no chat shows it and no send takes it
+  for its own. A message queued here while Raven was locked on its way (Lock now during a send
+  over Tor) waits in the outbox instead of being held back and sent a second time after the
+  unlock. A friend's newer message no longer starts
+  while an older one is held back, and a message held back by a lock made elsewhere waits for the
+  unlock instead of trying again at once. `network.path`
+  sets the app's own network kind (typing warm-ups stay off on mobile data unless turned on), and
+  the command line's own starts inside it never start a program or touch the socket file. With
+  the keychain group set, a key that is only ever added and that the program keeps outside the
+  group is never made a second time inside it. The errors about the socket file, about a profile
+  folder that cannot be made and about a node of another profile in the process name no folder.
+  The client engine's send notes go into the profile's service log, marked as the app's, and
+  every line of that log goes in one write, so no line falls into another.
 - Lab builds of the engine with Tor in process have one more C function, `raven_watch_probe`: Tor
   alone with a throwaway onion service, for the iPhone app's lab tunnel to measure how much memory
   Tor takes there and whether it lives through an iPhone's sleeps (`docs/IOS.md`, section 8.1). It

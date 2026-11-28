@@ -1051,6 +1051,11 @@ impl Profile {
             // Keep warm's lab knob (the D1 harness sets it for its own
             // sender); no case sets it.
             "RAVEN_LAB_TOR_KEEP_WARM_EVERY_MS",
+            // Keep watch's: an engine that leaves its node to another
+            // process (raven-client NODE_ELSEWHERE_LAB). No case sets it,
+            // and no process here reads it (ash and raven-node do not link
+            // raven-client).
+            "RAVEN_LAB_NODE_ELSEWHERE",
         ] {
             cmd.env_remove(k);
         }

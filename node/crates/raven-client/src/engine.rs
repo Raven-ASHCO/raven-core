@@ -143,6 +143,15 @@ pub(crate) struct Inner {
     /// own (messages.rs `enqueue_send`).
     pub(crate) send_queues: Mutex<SendQueues>,
     pub(crate) watcher: Mutex<WatcherState>,
+    /// Keep watch's profile move, as this engine knows it (watch_move.rs).
+    pub(crate) moved: crate::watch_move::Moved,
+    /// Held for each beat of the watcher (node.rs `watch`): Keep watch's
+    /// `node.pause` waits on it for a beat to end, so that no beat is left
+    /// halfway through the profile's files when iOS suspends the app.
+    pub(crate) beat: Mutex<()>,
+    /// The sends' and the pictures pass's threads (node.rs `Workers`): what
+    /// Keep watch's `node.pause` waits for.
+    pub(crate) workers: crate::node::Workers,
     /// Well-formed words that did not match, per friend, this session.
     pub(crate) mismatches: Mutex<HashMap<String, u32>>,
     /// Read markers `messages.mark_read` set that could not be saved (a
@@ -169,6 +178,11 @@ impl Inner {
         if crate::embedded::mode_on() {
             crate::embedded::install();
         }
+        // Keep watch runs the node (the app's tunnel): the CLI's own starts
+        // in this process refuse instead of starting one (node.rs).
+        if crate::node::node_elsewhere() {
+            crate::node::install_elsewhere(data_dir.as_ref().ok().map(PathBuf::as_path));
+        }
         Arc::new_cyclic(|me| Inner {
             me: me.clone(),
             data_dir,
@@ -188,6 +202,9 @@ impl Inner {
             send_intake: Mutex::new(()),
             send_queues: Mutex::new(SendQueues::default()),
             watcher: Mutex::new(WatcherState::default()),
+            moved: crate::watch_move::Moved::default(),
+            beat: Mutex::new(()),
+            workers: crate::node::Workers::default(),
             mismatches: Mutex::new(HashMap::new()),
             marks_unsaved: Mutex::new(ReadMarks::new()),
             groups: Mutex::new(crate::groups::GroupWatch::default()),
@@ -216,6 +233,19 @@ impl Inner {
     }
 
     fn dispatch(&self, op: &str, args: &Args) -> OpResult {
+        // Keep watch's profile move (watch_move.rs): once the profile left
+        // its old place, nothing opens that place again; and an op on a
+        // profile in an app group's folder runs under the move's lock, only
+        // where the profile's folder is.
+        if crate::watch_move::refused_after_the_move(self, op) {
+            return Err(crate::watch_move::moved_away_error(op));
+        }
+        // Keep watch's pause waits for a call under way on the profile to
+        // end (node.rs `Workers`): from here on, before any of it runs.
+        let _at_work = counts_as_work(op).then(|| self.workers.call());
+        // Declared after the count, so let go of before it: a call the
+        // pause waited for holds nothing in the group's folder any more.
+        let _in_use = crate::watch_move::in_use(self, op)?;
         /// An operation that touches the profile.
         type ProfileOp = fn(&Inner, &Args) -> OpResult;
         let run: ProfileOp = match op {
@@ -231,6 +261,10 @@ impl Inner {
             "privacy.state" => return self.privacy_state(),
             "privacy.unlock" => return self.privacy_unlock(),
             "verify.word_hint" => return crate::contacts::word_hint(args),
+            // Keep watch's lab: the profile moved into the app group's
+            // folder (watch_move.rs; iOS debug builds only). It opens the
+            // profile's files itself, never as an op does.
+            "profile.move" => return self.profile_move(args),
             // The privacy pack's other actions are the CLI's (and the
             // terminal app's) for now: say so, change nothing.
             "privacy.lock" => return Err(not_in_the_app(op, "raven lock")),
@@ -290,7 +324,7 @@ impl Inner {
             "node.stop" => |me, _| me.node_stop(),
             // The app's lifecycle (the embedded node: docs/IOS.md).
             "node.pause" => |me, args| me.node_pause(args),
-            "node.resume" => |me, _| me.node_resume(),
+            "node.resume" => |me, args| me.node_resume(args),
             "mail.check" => |me, args| me.mail_check(args),
             "network.path" => |me, args| me.network_path(args),
             "settings.get" => |me, _| Ok(me.settings_view().to_json()),
@@ -442,8 +476,13 @@ impl Inner {
                 // read: it may be there.
                 Err(why) => return Err(identity_error(&why)),
                 Ok(None) => {
+                    // No folder named: on iOS it is the app group's
+                    // container (the app knows which folder it gave).
                     bridge::create_private_data_dir(&dir).map_err(|e| {
-                        ApiError::of(code::PROFILE_UNREADABLE, format!("{}: {e}", dir.display()))
+                        ApiError::of(
+                            code::PROFILE_UNREADABLE,
+                            format!("the profile's folder could not be made: {e}"),
+                        )
                     })?;
                     // As `raven init` and the terminal app's first run: a
                     // profile created now also picks its own LAN port while
@@ -953,6 +992,19 @@ fn runs_while_locked(op: &str) -> bool {
             | "node.stop"
             | "node.pause"
             | "node.resume"
+    )
+}
+
+/// Whether Keep watch's pause waits for this call while it is under way
+/// (node.rs `Workers`): every one but the pause itself and those that open
+/// no file of the profile (what this build is, the events in memory, the
+/// word list). The resume counts too: its start reads the profile and may
+/// open it, and a pause after it waits for that (a newer resume ends a
+/// pause's waits by itself). An unknown op counts for its refusal.
+pub(crate) fn counts_as_work(op: &str) -> bool {
+    !matches!(
+        op,
+        "node.pause" | "app.info" | "events.poll" | "events.wait" | "verify.word_hint"
     )
 }
 

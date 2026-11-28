@@ -2413,12 +2413,14 @@ def self_test() -> int:
     # mode on the loopback helper with the gates closed, Stage A only in the
     # patched arm of S.
     lab = Path('/lab/d1')
+    # (RAVEN_LAB_NODE_ELSEWHERE: the one name here that a process of this
+    # harness would act on, as its engine worker loads raven-client.)
     caller = {'PATH': '/usr/bin', 'HOME': '/Users/someone', 'RAVEN_DATA_DIR': '/x/.raven',
               'RAVEN_TOR_HELPER': '/x/raven-tor-helper', 'RAVEN_LAB_TOR_WARM': '1',
               'RAVEN_LAB_ROUTE_HINTS': '1', 'RAVEN_P2P_LISTEN': '/ip4/0.0.0.0/tcp/0',
               'HTTPS_PROXY': 'http://192.0.2.1:3128', 'RAVEN_PEER': '192.0.2.5:7420',
               'RAVEN_LAB_TOR_STAGES': '/x/stages', 'RAVEN_KEYSTORE_BACKEND': 'os',
-              KEEP_WARM_KNOB: '1'}
+              'RAVEN_LAB_NODE_ELSEWHERE': '1', KEEP_WARM_KNOB: '1'}
     common = common_env(caller, lab, 'dry', dict(SIM_DEFAULTS))
     s_base = sender_env(common, lab, 'base', DEFAULT_PATCHED)
     s_patched = sender_env(common, lab, 'patched', DEFAULT_PATCHED)

@@ -67,6 +67,10 @@ pub struct NodeConfig {
     pub service: ServiceOptions,
     /// Worker threads of the node's runtime.
     pub workers: usize,
+    /// The whole node's IPC answers on the profile's socket file as well as
+    /// in process (Keep watch: the node runs in the app's tunnel, and the
+    /// app, another program, is its client). A small node never does.
+    pub socket_file: bool,
 }
 
 impl NodeConfig {
@@ -80,6 +84,7 @@ impl NodeConfig {
         Self {
             service,
             workers: DEFAULT_WORKERS,
+            socket_file: false,
         }
     }
 
@@ -269,17 +274,15 @@ pub fn start(config: &NodeConfig) -> Result<(), String> {
 }
 
 /// The refusal while a node for another profile than `dir`'s runs in this
-/// process (`None`: none does).
+/// process (`None`: none does). No folder named: on iOS it is the app
+/// group's container.
 fn another_profile_runs(c: &mut Controller, dir: &Path) -> Option<String> {
     reap(c);
     c.running
         .as_ref()
         .filter(|r| !same_profile(&r.data_dir, dir))
-        .map(|r| {
-            format!(
-                "an embedded raven-node already runs for another profile ({}) in this process",
-                r.data_dir.display()
-            )
+        .map(|_| {
+            "an embedded raven-node already runs for another profile in this process".to_string()
         })
 }
 
@@ -301,9 +304,28 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
     // A small node gives way to the one asked for.
     stop_locked(STOP_WAIT);
     gives_way(kind);
+    // A profile in an app group's folder (the tunnel's, Keep watch): its
+    // instance lock before anything touches it, so that a move of the
+    // profile and this start never meet half way; and the profile there,
+    // since none is ever made in that folder (`paths::in_ios_app_group`).
+    // The lock is the node's thread's from here on: its server takes it
+    // over, or the thread lets go of it when it ends.
+    let early = if in_group_folder(&dir) {
+        // Held by this guard from here, then by the node's thread: let go
+        // of wherever the start ends, unless the node's server took it.
+        let early = EarlyLock(Some(crate::ipc_server::lock_early(&dir)?));
+        if !dir.is_dir() {
+            return Err(
+                "this profile is not in the app group's folder (it comes only from a move)".into(),
+            );
+        }
+        early
+    } else {
+        EarlyLock(None)
+    };
     open_profile(&dir)?;
-    // Only for a node that starts: one whose profile does not open leaves
-    // the last life to the next start.
+    // Only for a node that starts: one whose profile does not open, or
+    // whose early lock is refused, leaves the last life to the next start.
     forget_last_life();
     open_log(&dir);
     // From here the node writes to sockets whose other end may be closed:
@@ -315,10 +337,14 @@ fn start_locked(config: &NodeConfig, kind: Kind) -> Result<(), String> {
     let (done_tx, done_rx) = mpsc::channel::<String>();
     let workers = config.workers.max(1);
     let opts = config.service.clone();
+    let socket_file = config.socket_file && kind == Kind::Full;
     let thread = std::thread::Builder::new()
         .name("raven-node".into())
         .spawn(move || {
-            let end = run_on_own_runtime(opts, workers, stop_rx, kind);
+            // An early instance lock its server never took over goes with
+            // the thread, however that ends.
+            let _early = early;
+            let end = run_on_own_runtime(opts, workers, stop_rx, kind, socket_file);
             let _ = done_tx.send(end);
         })
         .map_err(|e| format!("the node's thread did not start: {e}"))?;
@@ -342,6 +368,34 @@ fn gives_way(kind: Kind) {
     if kind == Kind::Full {
         crate::custody::set_pass_deadline(None);
     }
+}
+
+/// The early instance lock of the start numbered so (`ipc_server::lock_early`),
+/// let go of when this goes unless the node's server took it over.
+struct EarlyLock(Option<u64>);
+
+impl Drop for EarlyLock {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            crate::ipc_server::drop_early_lock(start);
+        }
+    }
+}
+
+/// Whether `dir` is a profile in an iOS app group's folder
+/// (`raven_core::paths::in_ios_app_group`; a unit test stands in for iOS on
+/// its own thread).
+fn in_group_folder(dir: &Path) -> bool {
+    #[cfg(test)]
+    if AS_GROUP_FOLDER.with(std::cell::Cell::get) {
+        return true;
+    }
+    raven_core::paths::in_ios_app_group(dir)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AS_GROUP_FOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A node starts in this process, maybe not the first: what an earlier one
@@ -370,6 +424,7 @@ fn run_on_own_runtime(
     workers: usize,
     stop: tokio::sync::watch::Receiver<bool>,
     kind: Kind,
+    socket_file: bool,
 ) -> String {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -384,6 +439,7 @@ fn run_on_own_runtime(
         stop,
         mail_check_only: kind != Kind::Full,
         nearby_background: kind == Kind::Background,
+        socket_file,
     };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(run_service(opts, host))
@@ -483,6 +539,38 @@ pub fn send_note(peer: &[u8; 32], line: &str) {
 fn send_note_line(peer: &[u8; 32], line: &str) -> String {
     format!(
         "raven-node send: contact {}, {line}",
+        crate::netutil::link_tag(peer)
+    )
+}
+
+/// One note of the send path of an engine that is only the client of this
+/// profile's node, which runs in another program of the app (iOS with Keep
+/// watch: the tunnel's, docs/IOS.md 8.2): the line goes into the profile's
+/// service log all the same, after the tunnel's own lines, marked as the
+/// app's. The friend's tag is this process's own, not the tunnel's. The
+/// file is opened for each note and closed again (the tunnel's node may
+/// start that log afresh meanwhile, and the app holds nothing open there
+/// when iOS suspends it), and the line goes in one write. A note that
+/// cannot be written is lost.
+pub fn client_send_note(dir: &Path, peer: &[u8; 32], line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut text = crate::netutil::stamped(format_args!("{}", client_send_note_line(peer, line)));
+    text.push('\n');
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(LOG_FILE_NAME));
+    if let Ok(mut f) = file {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+fn client_send_note_line(peer: &[u8; 32], line: &str) -> String {
+    format!(
+        "raven-client send: contact {} (the app's tag), {line}",
         crate::netutil::link_tag(peer)
     )
 }
@@ -742,6 +830,66 @@ fn block_on_small<F: std::future::Future>(f: F) -> Result<F::Output, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep watch: a node's start never makes a profile in an app group's
+    /// folder, and is refused while a move of the profile (or another node)
+    /// holds its instance lock; nothing of the early lock is left behind,
+    /// and what is said names no folder.
+    #[test]
+    fn a_start_on_a_group_profile_takes_its_lock_first_and_makes_no_folder() {
+        use std::os::fd::AsRawFd;
+        // A start lets go of a mail check's deadline, the whole process's
+        // (`gives_way`), and is refused while a node for another profile
+        // runs here: one at a time with the tests that set that deadline or
+        // such a node.
+        let _passes = crate::custody::passes_for_tests();
+        // One test at a time on the process's one early lock.
+        let _one = crate::ipc_server::EARLY_LOCK_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        AS_GROUP_FOLDER.with(|g| g.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        // A name too long for a socket's path: this computer then keeps the
+        // socket and its lock outside the profile, as an app group's
+        // profile has them (in the group's folder), so the lock is there
+        // while the profile is not.
+        let missing = dir.path().join("Raven".repeat(24));
+        let lock = raven_core::ipc::instance_lock_path(&crate::ipc_server::socket_path(&missing));
+        assert!(!lock.starts_with(&missing));
+        let config = NodeConfig::new(&missing, "127.0.0.1:0");
+        let said = start(&config).unwrap_err();
+        assert!(said.contains("not in the app group's folder"), "{said}");
+        assert!(!said.contains(dir.path().to_str().unwrap()));
+        assert!(!missing.exists());
+        // A move holds the profile's instance lock: refused, after the
+        // moment a node that just stopped is given.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .unwrap();
+        // SAFETY: a file descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        std::fs::create_dir(&missing).unwrap();
+        let said = start(&config).unwrap_err();
+        assert!(said.contains("a move of this profile"), "{said}");
+        assert!(!said.contains(dir.path().to_str().unwrap()));
+        assert!(
+            std::fs::read_dir(&missing).unwrap().next().is_none(),
+            "the refused start touched nothing in the profile"
+        );
+        drop(held);
+        // Neither refusal left an early lock behind.
+        let start_number = crate::ipc_server::lock_early(&missing).unwrap();
+        crate::ipc_server::drop_early_lock(start_number);
+        AS_GROUP_FOLDER.with(|g| g.set(false));
+        let _ = std::fs::remove_file(&lock);
+    }
 
     /// D1 (b): a send note in the node's log names the friend by its tag,
     /// never by its key.

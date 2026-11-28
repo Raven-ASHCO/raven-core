@@ -196,11 +196,25 @@ pub(crate) struct Pending {
     /// ([`Inner::own_row_named`]): a history read before the change still
     /// holds a row under it, which is left out of the chats too.
     pub kept_before: Option<String>,
+    /// The CLI named the send's own row in this try with no row keeping
+    /// the send ([`Inner::own_row_named`]): it writes that row now, so no
+    /// keeping row is written beside it until the try ends (one written
+    /// then would show as Not sent beside the message if the app ended
+    /// before the send did).
+    pub told: bool,
     /// A photo's send (`attachments.send`): what its attachment's stored
     /// form says. `body` is that stored form, which has no key: the offer
     /// that travels is made again from the attachment's row when the
     /// send's turn comes (attachments.rs).
     pub attachment: Option<Arc<crate::attachments::Meta>>,
+}
+
+impl Pending {
+    /// Waits unsent with nothing on disk for it: not ended, not kept, no
+    /// row of its own, and not writing its own row now ([`Pending::told`]).
+    fn unkept(&self) -> bool {
+        self.job != Job::Done && self.kept.is_none() && self.bound_mid.is_none() && !self.told
+    }
 }
 
 /// What the last observation saw, to tell what changed.
@@ -222,6 +236,15 @@ struct Observed {
 pub(crate) struct MessageBook {
     next: u64,
     pub(crate) pendings: Vec<Pending>,
+    /// Rows of yours written for nothing (a keeping row its send no longer
+    /// needs) that could not go at once (the history's lock was held, or
+    /// Keep watch's pause's budget had ended): (friend, row id), taken out
+    /// at a send's end and at the watcher's beat ([`Inner::drop_orphans`]).
+    pub(crate) orphans: Vec<(String, String)>,
+    /// The ids of every such row of this run, lower case, whether it went
+    /// yet or not (a row id is never used again): no send takes one for
+    /// its own and no chat shows one ([`kept_rows`]).
+    pub(crate) gone: HashSet<String>,
     /// History row id → the session id it is shown under.
     alias: HashMap<String, String>,
     observed: Option<Observed>,
@@ -711,14 +734,16 @@ fn bind(book: &mut MessageBook, history: &[ChatHistoryEntry]) {
 }
 
 /// The history rows that keep this run's waiting sends as not sent
-/// ([`Pending::kept`]), and the ids such rows had before they took their
-/// message's own ([`Pending::kept_before`]), lower case.
+/// ([`Pending::kept`]), the ids such rows had before they took their
+/// message's own ([`Pending::kept_before`]) and the rows written for
+/// nothing ([`MessageBook::gone`]), lower case.
 fn kept_rows(book: &MessageBook) -> HashSet<String> {
     book.pendings
         .iter()
         .flat_map(|p| [p.kept.as_deref(), p.kept_before.as_deref()])
         .flatten()
         .map(str::to_ascii_lowercase)
+        .chain(book.gone.iter().cloned())
         .collect()
 }
 
@@ -1503,10 +1528,23 @@ impl Inner {
         // One send is taken in at a time, up to its keeping row (`send_intake`).
         let intake = lock(&self.send_intake);
         // The first look at the profile only notes what is there: take it
-        // before this send exists, so its receipt is always news.
-        let _ = self.refresh(Duration::from_millis(1500));
-        let snapshot: HashSet<String> = self
-            .history()?
+        // before this send exists, so its receipt is always news. Within
+        // Keep watch's pause it keeps to the pause's budget, and a send is
+        // not taken without it once the budget is nearly spent (it could
+        // take an older row of the same text for its own).
+        let read = self.within_pause(|| {
+            let _ = self.refresh(Duration::from_millis(1500));
+            self.history()
+        });
+        let history = match read {
+            Some(Ok(history)) => history,
+            Some(Err(e)) if crate::node::pause_deadline(self).is_none() => return Err(e),
+            _ => {
+                send_note(&c.pub_hex, "a send refused: the pause's time was up");
+                return Err(crate::node::client_paused_error());
+            }
+        };
+        let snapshot: HashSet<String> = history
             .iter()
             .filter(|e| e.direction == "out" && e.peer_pub_hex.eq_ignore_ascii_case(&c.pub_hex))
             .map(|e| e.message_id_hex.to_ascii_lowercase())
@@ -1531,6 +1569,7 @@ impl Inner {
                 finished: None,
                 kept: None,
                 kept_before: None,
+                told: false,
                 attachment,
             };
             if let Some(observed) = book.observed.as_mut() {
@@ -1547,8 +1586,20 @@ impl Inner {
             p
         };
         // Taken: on this computer from here on, whenever the app ends (a
-        // quit right after Send, a crash, iOS ending the app).
-        self.keep_until_sent(&pending.id);
+        // quit right after Send, a crash, iOS ending the app). A send asked
+        // as Keep watch's pause runs keeps to its budget (`within_pause`).
+        if self
+            .within_pause(|| self.keep_until_sent(&pending.id))
+            .is_none()
+        {
+            send_note(
+                &pending.peer,
+                &format!(
+                    "{} not kept at its intake: the pause's time was up",
+                    pending.id
+                ),
+            );
+        }
         drop(intake);
         self.emit(
             "send_started",
@@ -1649,6 +1700,12 @@ impl Inner {
         if queues.sealing.contains_key(peer) {
             return Ok(());
         }
+        // An older send of the friend's is held back: the newer ones wait
+        // behind it, and its release puts it before them (a resume, an
+        // unlock, the watcher's look), so none is sealed before it.
+        if queues.held.iter().any(|(_, p)| p == peer) {
+            return Ok(());
+        }
         let flying = queues.flying.get(peer).copied().unwrap_or(0);
         let Some(id) = queues.by_peer.get(peer).and_then(|q| q.front().cloned()) else {
             if flying == 0 {
@@ -1669,10 +1726,12 @@ impl Inner {
             queues.alone_runs.insert(peer.to_owned());
         }
         let (me, friend, job) = (self.me.clone(), peer.to_owned(), id.clone());
+        self.workers.starting(crate::node::Work::Send);
         let started = std::thread::Builder::new()
             .name("raven-client-send".into())
             .spawn(move || send_job(me, friend, job, alone));
         if let Err(e) = started {
+            self.workers.not_started(crate::node::Work::Send);
             // As it was: the send waits at the head of the queue.
             if let Some(queue) = queues.by_peer.get_mut(peer) {
                 queue.push_front(id);
@@ -1727,41 +1786,85 @@ impl Inner {
     }
 
     /// Whether a send would be held back now ([`Outcome::HeldBack`]): Lock
-    /// v2 holds the profile, or `node.pause` holds the app's own node.
+    /// v2 holds the profile, `node.pause` holds the app's own node, or the
+    /// node Keep watch runs is not running (it asks the node).
     pub(crate) fn sends_held_back(&self) -> bool {
-        self.locked() || crate::node::paused_here(self)
+        self.sends_held_back_with(None)
+    }
+
+    /// [`Self::sends_held_back`], with whether Keep watch's node runs as a
+    /// probe just said (`Some`), else asked here. Never called with the
+    /// send queues locked: asking that node may take a ping's timeout.
+    pub(crate) fn sends_held_back_with(&self, node_runs: Option<bool>) -> bool {
+        self.locked()
+            || crate::node::paused_here(self)
+            || crate::node::waits_for_keep_watch_with(self, node_runs)
     }
 
     /// A send the worker held back ([`Outcome::HeldBack`]; `raw` says why)
     /// waits with the others until [`Self::release_held_sends`]. A pause
     /// that ended meanwhile (its resume let the others go before this one
-    /// came back) lets it go again at once; a lock refusal always waits for
-    /// the unlock (or the watcher's next look).
+    /// came back) lets it go again at once, after the friend's older sends
+    /// still held; a lock refusal always waits for the unlock (or the
+    /// watcher's next look), also a lock this engine has not seen itself
+    /// (`raven lock` elsewhere).
     ///
     /// A held send may wait while the app is ended (iOS ends a suspended
     /// app at will): it is kept as not sent until it goes
     /// ([`Self::keep_until_sent`]).
     fn hold_send(&self, id: &str, peer: &str, raw: &str) {
         let by_lock = raw.contains(raven_core::privacy::LOCKED_V2_TEXT) || self.locked();
-        let held = {
+        // Asked before the queues are locked (a question to Keep watch's
+        // node may take its timeout).
+        let held_back = by_lock || self.sends_held_back();
+        let (held, behind_held) = {
             let mut queues = lock(&self.send_queues);
-            if by_lock
-                || self.sends_held_back()
-                || self.enqueue_locked(&mut queues, id, peer, true).is_err()
-            {
+            if held_back || self.enqueue_locked(&mut queues, id, peer, true).is_err() {
                 queues.held.push((id.to_owned(), peer.to_owned()));
-                Some(queues.held.len())
+                (Some(queues.held.len()), false)
             } else {
-                None
+                (None, queues.held.iter().any(|(_, p)| p == peer))
             }
         };
         let Some(waiting) = held else {
-            send_note(peer, &format!("{id} goes again at once"));
+            if behind_held {
+                // Its older ones go first, then it (start_sends_locked).
+                send_note(peer, &format!("{id} goes again after the held ones"));
+                self.release_held_sends();
+            } else {
+                send_note(peer, &format!("{id} goes again at once"));
+            }
             return;
         };
-        let why = if by_lock { "locked" } else { "paused" };
+        let why = if by_lock {
+            "locked"
+        } else if crate::node::paused_here(self) {
+            "paused"
+        } else if crate::node::node_elsewhere() {
+            "waiting for Keep watch"
+        } else {
+            "paused"
+        };
         send_note(peer, &format!("{id} held back ({why}), {waiting} held"));
-        self.keep_until_sent(id);
+        // Kept on disk, unless it was at its intake. Within Keep watch's
+        // pause no lock is waited for past its budget, and none is taken
+        // once it is nearly spent: iOS may suspend the app once the pause
+        // answered (`within_pause`).
+        if self.within_pause(|| self.keep_until_sent(id)).is_none() {
+            let unkept = lock(&self.book)
+                .pendings
+                .iter()
+                .any(|p| p.id == id && p.unkept());
+            if unkept {
+                send_note(peer, &format!("{id} not kept: the pause's time was up"));
+            }
+        }
+        // What held it back may have ended before it was among the held
+        // ones (a resume's release found none): it goes now. Not after a
+        // lock's refusal: the unlock lets it go.
+        if !by_lock && !self.sends_held_back() {
+            self.release_held_sends();
+        }
     }
 
     /// The node runs and the profile is open again (`node.resume`,
@@ -1770,8 +1873,24 @@ impl Inner {
     /// in the order they were written. Nothing while anything still holds
     /// them back. `true`: some went.
     pub(crate) fn release_held_sends(&self) -> bool {
+        self.release_held_sends_with(None)
+    }
+
+    /// [`Self::release_held_sends`], with whether Keep watch's node runs as
+    /// the watcher's beat just saw it (`Some`), else asked here. The
+    /// question is asked with the queues unlocked; a send held meanwhile
+    /// goes with the others, and one that goes while the node stopped
+    /// meanwhile is held again by its worker.
+    pub(crate) fn release_held_sends_with(&self, node_runs: Option<bool>) -> bool {
+        // Its own statement: the queues' guard ends here, before the question.
+        let none_held = lock(&self.send_queues).held.is_empty();
+        if none_held || self.sends_held_back_with(node_runs) {
+            return false;
+        }
         let mut queues = lock(&self.send_queues);
-        if queues.held.is_empty() || self.sends_held_back() {
+        // Keep watch's pause sets its mark with the queues locked: one that
+        // came after the look above holds them still.
+        if queues.held.is_empty() || self.client_paused() {
             return false;
         }
         let held = std::mem::take(&mut queues.held);
@@ -1834,6 +1953,7 @@ impl Inner {
                 let mut book = lock(&self.book);
                 if let Some(p) = book.pendings.iter_mut().find(|p| p.id == id) {
                     p.job = Job::Queued;
+                    p.told = false;
                     p.raw.clone_from(&raw);
                 }
             }
@@ -1844,6 +1964,7 @@ impl Inner {
             let mut book = lock(&self.book);
             if let Some(p) = book.pendings.iter_mut().find(|p| p.id == id) {
                 p.job = Job::Done;
+                p.told = false;
                 p.outcome = Some(outcome);
                 p.raw = raw;
                 p.finished = Some(Instant::now());
@@ -1851,10 +1972,20 @@ impl Inner {
         }
         self.keep_unsent(id);
         self.drop_kept(id);
+        self.drop_orphans(Duration::ZERO);
         self.invalidate_history();
         self.invalidate_contacts();
         self.invalidate_outbox();
-        let _ = self.refresh(Duration::ZERO);
+        // Not while Keep watch's pause holds this engine: its read of the
+        // history could hold the history's lock when iOS suspends the app
+        // (the first beat after the resume reads what changed). A pause
+        // that comes just after this look waits for this send's end: the
+        // look waits for no lock long (the next beat looks again).
+        if !self.client_paused() {
+            let _ = raven_core::paths::with_lock_deadline(Instant::now() + SHORT_LOCK_WAIT, || {
+                self.refresh(Duration::ZERO)
+            });
+        }
     }
 
     /// Keeps the send `id`, from the moment it is taken
@@ -1868,10 +1999,11 @@ impl Inner {
     /// of the chats while the send
     /// runs: the send ends on it when it writes nothing
     /// ([`Self::keep_unsent`]), and it goes once another row is the send's
-    /// ([`Self::drop_kept`]). Nothing for a send that ended, has its row or
-    /// is kept already, and nothing while the profile can't be opened.
+    /// ([`Self::drop_kept`]). Nothing for a send that ended, has its row,
+    /// writes it now ([`Pending::told`]) or is kept already, and nothing
+    /// while the profile can't be opened.
     pub(crate) fn keep_until_sent(&self, id: &str) {
-        let wanted = |p: &Pending| p.kept.is_none() && p.bound_mid.is_none() && p.job != Job::Done;
+        let wanted = Pending::unkept;
         let peer = {
             let book = lock(&self.book);
             match book.pendings.iter().find(|p| p.id == id) {
@@ -1927,14 +2059,24 @@ impl Inner {
                     book.alias.remove(&mid);
                 }
             }
-            (wrote && (keeps || owns), wrote && !keeps && !owns)
+            let orphan = wrote && !keeps && !owns;
+            if orphan {
+                // From this moment no send takes it and no chat shows it.
+                book.gone.insert(mid.to_ascii_lowercase());
+            }
+            (wrote && (keeps || owns), orphan)
         };
         if stands {
             send_note(&peer, &format!("{id} kept as not sent until it goes"));
         } else if orphan {
             // It ended on a row of its own meanwhile, or its keeping row
-            // took the message's id as this one was written: this one goes.
-            delete_row(&dir, &peer, &mid);
+            // took the message's id as this one was written: this one goes,
+            // later where the history's lock or the pause's budget does not
+            // let it go now (it would show as Not sent beside the message).
+            if !delete_row(&dir, &peer, &mid) {
+                lock(&self.book).orphans.push((peer.clone(), mid.clone()));
+                send_note(&peer, &format!("{id} leaves a row that goes later"));
+            }
         } else {
             send_note(&peer, &format!("{id} could not be kept as not sent"));
         }
@@ -1947,14 +2089,37 @@ impl Inner {
     /// turn comes during the pause is kept when it is held back).
     #[cfg_attr(not(feature = "embedded-node"), allow(dead_code))]
     pub(crate) fn keep_unfinished_sends(&self) {
+        self.keep_unfinished_sends_before(None);
+    }
+
+    /// [`Self::keep_unfinished_sends`] until `until` (Keep watch's pause
+    /// keeps to its budget): a send not kept by then stays as it is (each
+    /// was kept at its intake already, where its history could be written).
+    /// No lock is waited for past `until` either: a history lock held
+    /// elsewhere (the tunnel's node writes the same history) fails the keep
+    /// at that moment instead of after its own 10 s, so iOS never suspends
+    /// the app while it waits for one (0xdead10cc). It stops at `over`
+    /// too, asked before each send: a resume came, or a newer pause (which
+    /// keeps what is left within its own budget).
+    pub(crate) fn keep_unfinished_sends_until(&self, until: Instant, over: &dyn Fn() -> bool) {
+        self.keep_unfinished_sends_before(Some((until, over)));
+    }
+
+    fn keep_unfinished_sends_before(&self, until: Option<(Instant, &dyn Fn() -> bool)>) {
         let ids: Vec<String> = lock(&self.book)
             .pendings
             .iter()
-            .filter(|p| p.job != Job::Done && p.kept.is_none() && p.bound_mid.is_none())
+            .filter(|p| p.unkept())
             .map(|p| p.id.clone())
             .collect();
         for id in ids {
-            self.keep_until_sent(&id);
+            match until {
+                Some((until, over)) if Instant::now() >= until || over() => return,
+                Some((until, _)) => {
+                    raven_core::paths::with_lock_deadline(until, || self.keep_until_sent(&id));
+                }
+                None => self.keep_until_sent(&id),
+            }
         }
     }
 
@@ -1965,7 +2130,10 @@ impl Inner {
     /// writes over the same row and the history holds the message once
     /// wherever the app ends. The book changes first: no look at the
     /// history between the two shows the row as another program's message.
-    /// Nothing for a send that is not kept or has its row.
+    /// A send that is not kept writes its row as it is, and nothing keeps
+    /// it beside that row until this try ends ([`Pending::told`]: the
+    /// watcher's beat after a resume keeps what the pause left). Nothing
+    /// for a send that has its row.
     fn own_row_named(&self, id: &str, mid: &str) {
         let mid = mid.to_ascii_lowercase();
         let (peer, kept) = {
@@ -1977,6 +2145,7 @@ impl Inner {
                 return;
             }
             let Some(kept) = p.kept.take() else {
+                p.told = true;
                 return;
             };
             p.kept_before = Some(kept.clone());
@@ -1999,19 +2168,76 @@ impl Inner {
             // No row took the id: the send's own row is found as any row
             // (`bind`), and a keeping row that is still there goes when the
             // send ends on its own (`drop_kept`).
+            let kept_id = kept.to_ascii_lowercase();
             let mut book = lock(&self.book);
             book.alias.remove(&mid);
+            let mut for_nothing = false;
             if let Some(p) = book.pendings.iter_mut().find(|p| p.id == id) {
                 p.bound_mid = None;
                 p.kept_before = None;
                 if renamed.is_err() {
                     p.kept = Some(kept);
+                } else {
+                    for_nothing = true;
+                    p.told = true;
                 }
+            }
+            if for_nothing {
+                // No such row now: one whose writing is under way (the
+                // pause's keep step) is written for nothing, and no send
+                // takes it ([`MessageBook::gone`]); none is written again
+                // beside the send's own row ([`Pending::told`]).
+                book.gone.insert(kept_id);
             }
             drop(book);
             send_note(&peer, &format!("{id} writes a row of its own"));
         }
         self.invalidate_history();
+    }
+
+    /// After Keep watch's resume: the sends of this run its pause's last
+    /// moments left on this computer's memory only (taken in or ended
+    /// unsent when no history write could start any more:
+    /// [`Self::within_pause`]) are kept now, as at their intake
+    /// ([`Self::keep_until_sent`]) and at their end ([`Self::keep_unsent`]),
+    /// each with at most [`SHORT_LOCK_WAIT`] for the history's lock (the
+    /// watcher's beat runs this, and a new pause waits for the beat); none
+    /// once a new pause holds the engine. `true`: something is left for
+    /// the next beat.
+    pub(crate) fn keep_what_the_pause_left(&self) -> bool {
+        let left = |book: &MessageBook| -> (Vec<String>, Vec<String>) {
+            let unbound = book.pendings.iter().filter(|p| p.bound_mid.is_none());
+            let waiting = unbound
+                .clone()
+                .filter(|p| p.unkept())
+                .map(|p| p.id.clone())
+                .collect();
+            let ended = unbound
+                .filter(|p| {
+                    p.job == Job::Done && p.outcome.as_ref().is_some_and(Outcome::wrote_nothing)
+                })
+                .map(|p| p.id.clone())
+                .collect();
+            (waiting, ended)
+        };
+        let (waiting, ended) = left(&lock(&self.book));
+        let short = |keep: &dyn Fn()| {
+            raven_core::paths::with_lock_deadline(Instant::now() + SHORT_LOCK_WAIT, keep);
+        };
+        for id in &waiting {
+            if self.client_paused() {
+                return true;
+            }
+            short(&|| self.keep_until_sent(id));
+        }
+        for id in &ended {
+            if self.client_paused() {
+                return true;
+            }
+            short(&|| self.keep_unsent(id));
+        }
+        let (waiting, ended) = left(&lock(&self.book));
+        !(waiting.is_empty() && ended.is_empty())
     }
 
     /// The send `id` ended on a row of its own: the row that kept it while
@@ -2028,12 +2254,77 @@ impl Inner {
             let Some(mid) = p.kept.take() else {
                 return;
             };
-            (p.peer.clone(), mid)
+            let peer = p.peer.clone();
+            book.gone.insert(mid.to_ascii_lowercase());
+            (peer, mid)
         };
-        if let Ok(dir) = self.data_dir() {
-            delete_row(dir, &peer, &mid);
+        // A short wait for the history's lock: a row that cannot go now
+        // goes later (the friend's next send waits for this one's end).
+        let went = self.data_dir().is_ok_and(|dir| {
+            self.within_pause(|| {
+                raven_core::paths::with_lock_deadline(Instant::now() + SHORT_LOCK_WAIT, || {
+                    delete_row(dir, &peer, &mid)
+                })
+            })
+            .unwrap_or(false)
+        });
+        if !went {
+            lock(&self.book).orphans.push((peer, mid));
         }
         self.invalidate_history();
+    }
+
+    /// Runs `f`, a short read or write of the profile's history on a thread
+    /// of this engine, as Keep watch's pause allows
+    /// ([`crate::node::pause_deadline`]): its lock waits end
+    /// [`PAUSE_WRITE_MARGIN`] before the pause's budget does, no lock is
+    /// taken after that moment (one asked for later is refused, even a free
+    /// one, also after a wait inside the engine), and past it `f` does not
+    /// run at all: a lock taken then could still be held when the pause
+    /// answers, and iOS may suspend the app then (0xdead10cc). `None`: it
+    /// did not run.
+    fn within_pause<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let Some(until) = crate::node::pause_deadline(self) else {
+            return Some(f());
+        };
+        let last = until.checked_sub(PAUSE_WRITE_MARGIN)?;
+        if Instant::now() >= last {
+            return None;
+        }
+        Some(raven_core::paths::with_lock_deadline(last, || {
+            raven_core::paths::with_no_lock_after(last, f)
+        }))
+    }
+
+    /// The rows of yours written for nothing that could not go at once
+    /// ([`MessageBook::orphans`]) go now, with at most `wait` for the
+    /// history's lock (none at a send's end, where the friend's next send
+    /// waits, nor at the watcher's beat, which Keep watch's pause waits
+    /// for: one try each time); they stay for the next time when they
+    /// still cannot, hidden all along ([`MessageBook::gone`]). Nothing
+    /// while a pause holds the engine.
+    pub(crate) fn drop_orphans(&self, wait: Duration) {
+        if crate::node::paused_here(self) {
+            return;
+        }
+        let orphans = std::mem::take(&mut lock(&self.book).orphans);
+        if orphans.is_empty() {
+            return;
+        }
+        let keys: HashSet<(String, String)> = orphans
+            .iter()
+            .map(|(peer, mid)| (peer.to_ascii_lowercase(), mid.to_ascii_lowercase()))
+            .collect();
+        let went = self.data_dir().is_ok_and(|dir| {
+            raven_core::paths::with_lock_deadline(Instant::now() + wait, || {
+                raven_core::chat_history::ChatHistory::delete_outbound_rows(dir, &keys).is_ok()
+            })
+        });
+        if went {
+            self.invalidate_history();
+        } else {
+            lock(&self.book).orphans.extend(orphans);
+        }
     }
 
     /// A send of this run that queued and wrote nothing (not sent, the
@@ -2070,13 +2361,15 @@ impl Inner {
                 return;
             }
         }
-        if self.open().is_err() {
-            return;
-        }
-        let Ok(dir) = self.data_dir() else {
-            return;
-        };
-        let Ok(mid) = bridge::record_not_sent(dir, &peer, &body, written) else {
+        // Within Keep watch's pause: no lock waited for past its budget, and
+        // nothing written once it is nearly spent (the send then stays this
+        // run's only, as when the row can't be written).
+        let recorded = self.within_pause(|| {
+            self.open().ok()?;
+            let dir = self.data_dir().ok()?;
+            bridge::record_not_sent(dir, &peer, &body, written).ok()
+        });
+        let Some(Some(mid)) = recorded else {
             return;
         };
         {
@@ -2098,6 +2391,15 @@ impl Inner {
         body: &str,
         attachment: Option<&raven_core::attachment::link::Handle>,
     ) -> (Outcome, String) {
+        // Keep watch's pause (the app in the background): held back before
+        // anything of the profile is read (its files may be locked by
+        // nothing of this app now).
+        if self.client_paused() {
+            return (
+                Outcome::HeldBack,
+                crate::node::CLIENT_PAUSED_TEXT.to_owned(),
+            );
+        }
         // The profile as an operation opens it: refused while an erase or a
         // key change is unfinished (profile.rs).
         if let Err(e) = self.open() {
@@ -2243,6 +2545,7 @@ impl Inner {
                     let mut book = lock(&self.book);
                     if let Some(p) = book.pendings.iter_mut().find(|p| p.id == view.id) {
                         p.job = Job::Queued;
+                        p.told = false;
                         p.outcome = None;
                         p.raw.clear();
                         p.finished = None;
@@ -2670,15 +2973,26 @@ pub(crate) fn deadline_words(expires_at_ms: u64, now_ms: u64) -> String {
 /// and the W4v-f-1 live test could not tell where one stopped): the friend
 /// is named by the tag the node's log gives it, never by its key or
 /// address, and never with the text. Only where the node runs in this
-/// process (the iPhone app): elsewhere raven-node keeps its own log.
+/// process (the iPhone app), or where this engine is the client of the
+/// tunnel's node (Keep watch: the line goes into the profile's service log
+/// as the app's, `node::client_send_note`); elsewhere raven-node keeps its
+/// own log.
 pub(crate) fn send_note(peer_hex: &str, line: &str) {
     #[cfg(feature = "embedded-node")]
-    if crate::node::embedded_mode() {
-        let key = hex::decode(peer_hex.trim())
-            .ok()
-            .and_then(|k| <[u8; 32]>::try_from(k).ok());
-        if let Some(key) = key {
-            raven_node::embedded::send_note(&key, &format!("engine: {line}"));
+    {
+        let embedded = crate::node::embedded_mode();
+        if embedded || crate::node::node_elsewhere() {
+            let key = hex::decode(peer_hex.trim())
+                .ok()
+                .and_then(|k| <[u8; 32]>::try_from(k).ok());
+            if let Some(key) = key {
+                let line = format!("engine: {line}");
+                if embedded {
+                    raven_node::embedded::send_note(&key, &line);
+                } else {
+                    crate::node::client_send_note(&key, &line);
+                }
+            }
         }
     }
     #[cfg(not(feature = "embedded-node"))]
@@ -2699,12 +3013,24 @@ fn outcome_word(outcome: &Outcome) -> &'static str {
     }
 }
 
-/// Takes the row `mid` of yours to `peer` out of the history (best effort:
-/// a row that stays shows as not sent).
-fn delete_row(dir: &std::path::Path, peer: &str, mid: &str) {
+/// Takes the row `mid` of yours to `peer` out of the history: whether it
+/// went (or was not there). A row that stays shows as not sent.
+fn delete_row(dir: &std::path::Path, peer: &str, mid: &str) -> bool {
     let key = (peer.to_ascii_lowercase(), mid.to_ascii_lowercase());
-    let _ = raven_core::chat_history::ChatHistory::delete_outbound_rows(dir, &HashSet::from([key]));
+    raven_core::chat_history::ChatHistory::delete_outbound_rows(dir, &HashSet::from([key])).is_ok()
 }
+
+/// How long a short history write at a send's end or at the watcher's beat
+/// waits for the history's lock: a keeping row's delete ([`Inner::drop_kept`];
+/// the friend's next send waits for it, and a row that cannot go then goes
+/// at a later beat, hidden meanwhile) and the keeps of what a pause left
+/// ([`Inner::keep_what_the_pause_left`]; tried again at the next beat).
+const SHORT_LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// What a write of an engine thread leaves of Keep watch's pause's budget
+/// ([`Inner::within_pause`]): a history write (load, change, save) takes
+/// far less on an iPhone.
+const PAUSE_WRITE_MARGIN: Duration = Duration::from_millis(500);
 
 /// Sends to one friend that may be on their way at once: as many batches
 /// as raven-node carries on one kept Tor link at once (its
@@ -2747,6 +3073,8 @@ fn send_job(me: std::sync::Weak<Inner>, peer: String, id: String, alone: bool) {
     let Some(inner) = me.upgrade() else {
         return;
     };
+    // At work until the send ended and the friend's next one is started.
+    let _turn = inner.workers.enter(crate::node::Work::Send);
     {
         let (me, friend, job) = (me.clone(), peer.clone(), id.clone());
         let _on_its_way = bridge::note_on_its_way(Box::new(move |over_tor| {
@@ -2763,6 +3091,7 @@ fn send_job(me: std::sync::Weak<Inner>, peer: String, id: String, alone: bool) {
             if let Some(p) = book.pendings.iter_mut().find(|p| p.id == id) {
                 if p.job != Job::Done {
                     p.job = Job::Done;
+                    p.told = false;
                     p.outcome = Some(Outcome::NotSent { meet_first: false });
                     p.raw = "the send stopped unexpectedly inside Raven".into();
                     p.finished = Some(Instant::now());
@@ -2805,6 +3134,7 @@ mod tests {
             finished: None,
             kept: None,
             kept_before: None,
+            told: false,
             attachment: None,
         }
     }
@@ -3165,7 +3495,7 @@ mod tests {
             peer: peer.clone(),
             ..pending(Job::Running, None)
         });
-        // Not kept: the send's word changes nothing.
+        // Not kept: the send's word only says that it writes its row now.
         inner.own_row_named("pending-1", &"cd".repeat(16));
         {
             let book = lock(&inner.book);
@@ -3174,13 +3504,19 @@ mod tests {
                 (&p.kept, &p.kept_before, &p.bound_mid),
                 (&None, &None, &None)
             );
+            assert!(p.told);
             assert!(book.alias.is_empty());
         }
         assert!(rows_of(dir.path()).is_empty());
 
-        // Kept, and the keeping row is gone when the send names its message:
-        // the send is unbound again and finds its row as any send does.
-        lock(&inner.book).pendings[0].job = Job::Queued;
+        // Its try ended (`run_send_job`) and it waits again: kept, and the
+        // keeping row is gone when the send names its message: the send is
+        // unbound again and finds its row as any send does.
+        {
+            let mut book = lock(&inner.book);
+            book.pendings[0].job = Job::Queued;
+            book.pendings[0].told = false;
+        }
         inner.keep_until_sent("pending-1");
         let kept = lock(&inner.book).pendings[0].kept.clone().expect("kept");
         delete_row(dir.path(), &peer, &kept);
@@ -3191,7 +3527,94 @@ mod tests {
             (&p.kept, &p.kept_before, &p.bound_mid),
             (&None, &None, &None)
         );
+        assert!(p.told, "kept again beside its own row");
         assert!(book.alias.is_empty());
+    }
+
+    /// The seventh review's last check: a send the pause's last moments left
+    /// unkept goes once the resume releases it, maybe before the watcher's
+    /// next beat. Once the CLI named its own row (no row kept the send),
+    /// neither that beat nor a pause writes a keeping row beside it: one
+    /// would show as Not sent beside the message if the app ended before
+    /// the send did. Held back after all, it is kept at once.
+    #[test]
+    fn a_send_writing_its_own_row_is_not_kept_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        lock(&inner.book).pendings.push(Pending {
+            peer: "ab".repeat(32),
+            ..pending(Job::Running, None)
+        });
+        inner.own_row_named("pending-1", &"CD".repeat(16));
+        assert!(lock(&inner.book).pendings[0].told);
+        lock(&inner.watcher).keep_after_resume = 2;
+        inner.keep_after_resume_beat();
+        assert_eq!(lock(&inner.watcher).keep_after_resume, 0, "left for a beat");
+        inner.keep_until_sent("pending-1");
+        inner.keep_unfinished_sends_until(Instant::now() + Duration::from_secs(5), &|| false);
+        assert!(rows_of(dir.path()).is_empty(), "kept beside its own row");
+        assert_eq!(lock(&inner.book).pendings[0].kept, None);
+
+        // Its next try comes during Keep watch's pause, which holds it back
+        // before anything is written: its last word is over, and it is kept.
+        {
+            let mut w = lock(&inner.watcher);
+            w.client_for_test = true;
+            w.client_paused = true;
+            w.pause_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+        lock(&inner.book).pendings[0].job = Job::Queued;
+        inner.run_send_job("pending-1");
+        let kept = {
+            let book = lock(&inner.book);
+            let p = &book.pendings[0];
+            assert!(!p.told);
+            assert_eq!(p.job, Job::Queued);
+            p.kept.clone().expect("not kept when held back")
+        };
+        let rows = rows_of(dir.path());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].0.eq_ignore_ascii_case(&kept) && rows[0].3 == "hi");
+        assert_eq!(lock(&inner.send_queues).held.len(), 1);
+    }
+
+    /// The watcher's beats after a resume try what the pause left again
+    /// while something is left, a set number of times; a new resume counts
+    /// again, and what is kept is not tried again.
+    #[test]
+    fn the_beats_after_a_resume_try_again_while_something_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        lock(&inner.book).pendings.push(Pending {
+            peer: "ab".repeat(32),
+            ..pending(Job::Queued, None)
+        });
+        let beats = || lock(&inner.watcher).keep_after_resume;
+        lock(&inner.watcher).keep_after_resume = 2;
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        inner.keep_after_resume_beat();
+        assert_eq!(beats(), 1);
+        inner.keep_after_resume_beat();
+        assert_eq!(beats(), 0);
+        drop(held);
+        inner.keep_after_resume_beat();
+        assert_eq!(
+            lock(&inner.book).pendings[0].kept,
+            None,
+            "tried after its beats"
+        );
+        {
+            let mut w = lock(&inner.watcher);
+            w.client_for_test = true;
+            w.client_paused = true;
+            w.pause_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+        assert!(inner.resume_client(None));
+        assert!(beats() > 1);
+        inner.keep_after_resume_beat();
+        assert_eq!(beats(), 0, "tried again once kept");
+        assert!(lock(&inner.book).pendings[0].kept.is_some());
     }
 
     #[test]
@@ -3200,6 +3623,317 @@ mod tests {
         lock(&inner.book).pendings.push(pending(Job::Queued, None));
         inner.keep_until_sent("pending-1");
         assert_eq!(lock(&inner.book).pendings[0].kept, None);
+    }
+
+    /// Keep watch's pause keeps the sends that have not gone on disk within
+    /// its budget, lock waits included: with the history's lock held
+    /// elsewhere (the tunnel's node writing it) the keep fails when the
+    /// budget ends, not after the lock's own 10 s, and the send is as it
+    /// was; with the lock free it is kept. The step ends at a resume or a
+    /// newer pause, asked before each send.
+    #[test]
+    fn the_pauses_keep_step_keeps_to_its_budget_and_ends_when_the_pause_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        for n in 1..=2 {
+            lock(&inner.book).pendings.push(Pending {
+                id: format!("pending-{n}"),
+                peer: "ab".repeat(32),
+                ..pending(Job::Queued, None)
+            });
+        }
+        let kept = |n: usize| lock(&inner.book).pendings[n].kept.clone();
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        let began = Instant::now();
+        inner.keep_unfinished_sends_until(began + Duration::from_millis(400), &|| false);
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        assert_eq!((kept(0), kept(1)), (None, None));
+        drop(held);
+        // Over after the first send: the second is left to the newer pause.
+        let asked = std::cell::Cell::new(0);
+        let over = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        inner.keep_unfinished_sends_until(Instant::now() + Duration::from_secs(5), &over);
+        assert!(kept(0).is_some());
+        assert_eq!(kept(1), None);
+        assert_eq!(rows_of(dir.path()).len(), 1);
+    }
+
+    /// A row written for nothing that cannot go at once (here the history's
+    /// lock is held elsewhere; Keep watch's pause nearly over does the same:
+    /// `a_write_during_the_pause_keeps_to_its_budget`) is not left behind as
+    /// a Not sent beside the message: it goes at the next chance
+    /// (`drop_orphans`, at a send's end and at the watcher's beat). Until
+    /// then no chat shows it, and no send takes it for its own: a newer
+    /// send of the same text to the same friend would lose its message
+    /// when the row goes.
+    #[test]
+    fn a_row_that_cannot_go_at_once_goes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        lock(&inner.book).pendings.push(Pending {
+            peer: peer.clone(),
+            ..pending(Job::Queued, None)
+        });
+        inner.keep_until_sent("pending-1");
+        let history = raven_core::chat_history::ChatHistory::load(dir.path())
+            .unwrap()
+            .entries;
+        assert_eq!(history.len(), 1);
+        let kept = history[0].message_id_hex.to_ascii_lowercase();
+        {
+            // It ended on a row of its own (not in this read).
+            let mut book = lock(&inner.book);
+            book.pendings[0].job = Job::Done;
+            book.pendings[0].bound_mid = Some("ef".repeat(16));
+            // A newer send of the same text to the same friend, no row yet.
+            book.pendings.push(Pending {
+                id: "pending-2".into(),
+                peer: peer.clone(),
+                ..pending(Job::Running, None)
+            });
+        }
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        raven_core::paths::with_lock_deadline(Instant::now() + Duration::from_millis(200), || {
+            inner.drop_kept("pending-1");
+        });
+        assert_eq!(lock(&inner.book).orphans.len(), 1);
+        {
+            let mut book = lock(&inner.book);
+            let shown = views(&mut book, &history, &OutboxSnap::default(), &[], 2);
+            assert!(
+                shown
+                    .iter()
+                    .all(|v| v.mid.as_deref() != Some(kept.as_str())),
+                "shown: {shown:?}"
+            );
+            assert!(
+                shown.iter().any(|v| v.id == "pending-2"),
+                "the newer send shows as itself: {shown:?}"
+            );
+            assert_eq!(book.pendings[1].bound_mid, None, "no send takes it");
+        }
+        // Still held: it waits for the next chance.
+        let began = Instant::now();
+        inner.drop_orphans(SHORT_LOCK_WAIT);
+        assert!(began.elapsed() < Duration::from_secs(4));
+        assert_eq!(lock(&inner.book).orphans.len(), 1);
+        drop(held);
+        assert_eq!(rows_of(dir.path()).len(), 1, "still there");
+        inner.drop_orphans(SHORT_LOCK_WAIT);
+        assert!(lock(&inner.book).orphans.is_empty());
+        assert!(rows_of(dir.path()).is_empty(), "gone");
+    }
+
+    /// Within Keep watch's pause (this engine the client of the tunnel's
+    /// node), the history's reads and writes on threads of this engine wait
+    /// for its lock only until [`PAUSE_WRITE_MARGIN`] before the pause's
+    /// budget ends and take no lock after that moment, a free one neither;
+    /// past it they do not start: iOS may suspend the app as soon as the
+    /// pause answered, and a lock held then ends it (0xdead10cc). Then a
+    /// send asked for is refused, a send held back waits unkept, a send
+    /// that ended unsent is not kept yet and a keeping row its send no
+    /// longer needs stays, hidden. The first beat after the resume keeps
+    /// what was left and takes the row out.
+    #[test]
+    fn a_write_during_the_pause_keeps_to_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        let old = "cd".repeat(16);
+        bridge::record_not_sent_as(dir.path(), &peer, "old", 1, &old).unwrap();
+        assert_eq!(inner.within_pause(|| 7), Some(7), "no pause");
+        let pause_for = |budget: Duration| {
+            let mut w = lock(&inner.watcher);
+            w.client_for_test = true;
+            w.client_paused = true;
+            let until = Instant::now() + budget;
+            w.pause_until = Some(until);
+            until
+        };
+        // Its lock waits end before the budget does.
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        let until = pause_for(Duration::from_millis(1500));
+        assert!(crate::node::paused_here(&inner));
+        assert_eq!(crate::node::pause_deadline(&inner), Some(until));
+        let last = until - PAUSE_WRITE_MARGIN;
+        let wrote =
+            inner.within_pause(|| bridge::record_not_sent(dir.path(), &peer, "hi", 2).is_ok());
+        let ended = Instant::now();
+        drop(held);
+        assert_eq!(wrote, Some(false));
+        assert!(
+            ended + Duration::from_millis(150) >= last && ended < until,
+            "ended {:?} before the budget's end",
+            until.saturating_duration_since(ended)
+        );
+        // No lock after that moment, a free one neither, also after a wait
+        // inside the engine.
+        let until = pause_for(Duration::from_millis(1500));
+        let last = until - PAUSE_WRITE_MARGIN;
+        let wrote = inner.within_pause(|| {
+            std::thread::sleep(
+                last.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
+            );
+            bridge::record_not_sent(dir.path(), &peer, "hi", 2)
+        });
+        let refused = wrote
+            .expect("it started in time")
+            .expect_err("a free lock was taken past the moment");
+        assert!(
+            refused.contains(raven_core::paths::NO_NEW_LOCK_TEXT),
+            "{refused}"
+        );
+        // Nearly spent: nothing starts.
+        pause_for(Duration::from_millis(300));
+        assert_eq!(inner.within_pause(|| 7), None);
+        let asked = inner.take_send(&max(true, false), "new".into(), None);
+        assert_eq!(asked.err().map(|e| e.code), Some(code::NODE_NOT_RUNNING));
+        {
+            let mut book = lock(&inner.book);
+            assert!(book.pendings.is_empty(), "a refused send was taken");
+            book.pendings.push(Pending {
+                peer: peer.clone(),
+                ..pending(Job::Queued, None)
+            });
+            // Ended on a row of its own (not in this history), its keeping
+            // row `old` no longer needed.
+            book.pendings.push(Pending {
+                id: "pending-2".into(),
+                peer: peer.clone(),
+                kept: Some(old.clone()),
+                bound_mid: Some("ef".repeat(16)),
+                ..pending(Job::Done, None)
+            });
+            book.pendings.push(Pending {
+                id: "pending-3".into(),
+                peer: peer.clone(),
+                body: "not sent".into(),
+                ..pending(Job::Done, Some(Outcome::NotSent { meet_first: false }))
+            });
+        }
+        inner.hold_send("pending-1", &peer, "");
+        inner.drop_kept("pending-2");
+        inner.keep_unsent("pending-3");
+        {
+            let book = lock(&inner.book);
+            assert_eq!(book.pendings[0].kept, None, "a held send was kept");
+            assert_eq!(book.pendings[2].bound_mid, None, "an unsent one was kept");
+            assert_eq!(book.orphans, [(peer.clone(), old.clone())]);
+            assert!(book.gone.contains(&old));
+        }
+        assert_eq!(
+            lock(&inner.send_queues).held,
+            [("pending-1".to_owned(), peer.clone())]
+        );
+        assert_eq!(rows_of(dir.path()).len(), 1, "written or taken out");
+        // The row waits for the resume.
+        inner.drop_orphans(Duration::ZERO);
+        assert_eq!(lock(&inner.book).orphans.len(), 1);
+        assert!(inner.resume_client(Some(1)));
+        assert!(crate::node::pause_deadline(&inner).is_none());
+        assert_eq!(inner.within_pause(|| 7), Some(7), "resumed");
+        // The first beat after it.
+        assert!(std::mem::take(&mut lock(&inner.watcher).keep_after_resume) > 0);
+        assert!(!inner.keep_what_the_pause_left(), "something is left");
+        inner.drop_orphans(Duration::ZERO);
+        let (held_kept, unsent) = {
+            let book = lock(&inner.book);
+            assert!(book.orphans.is_empty());
+            (
+                book.pendings[0].kept.clone(),
+                book.pendings[2].bound_mid.clone(),
+            )
+        };
+        let rows = rows_of(dir.path());
+        let has = |mid: &Option<String>, text: &str| {
+            mid.as_ref().is_some_and(|m| {
+                rows.iter()
+                    .any(|r| r.0.eq_ignore_ascii_case(m) && r.3 == text)
+            })
+        };
+        assert!(has(&held_kept, "hi"), "the held send is not kept: {rows:?}");
+        assert!(
+            has(&unsent, "not sent"),
+            "the unsent one is not kept: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.0.eq_ignore_ascii_case(&old)),
+            "the row is still there"
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+    }
+
+    /// What a pause left is kept at the watcher's beats after the resume,
+    /// each keep waiting for the history's lock only a moment: while the
+    /// lock is held elsewhere it is left for the next beat, and nothing is
+    /// tried while a new pause holds the engine.
+    #[test]
+    fn what_a_pause_left_waits_for_the_history_only_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        lock(&inner.book).pendings.push(Pending {
+            peer: "ab".repeat(32),
+            ..pending(Job::Queued, None)
+        });
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        let began = Instant::now();
+        assert!(inner.keep_what_the_pause_left(), "nothing was left");
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(lock(&inner.book).pendings[0].kept, None);
+        drop(held);
+        {
+            let mut w = lock(&inner.watcher);
+            w.client_for_test = true;
+            w.client_paused = true;
+            w.pause_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+        assert!(inner.keep_what_the_pause_left(), "nothing was left");
+        assert_eq!(lock(&inner.book).pendings[0].kept, None, "kept in a pause");
+        assert!(inner.resume_client(None));
+        assert!(!inner.keep_what_the_pause_left(), "something is left");
+        assert!(lock(&inner.book).pendings[0].kept.is_some());
+    }
+
+    /// Keep watch's pause itself, with a message not kept yet and the
+    /// history's lock held elsewhere (the tunnel's node writing it): it
+    /// answers within its budget, and the message is as it was until the
+    /// resume, after which it can be kept.
+    #[test]
+    fn the_pause_answers_within_its_budget_while_the_history_is_held_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        lock(&inner.book).pendings.push(Pending {
+            peer: "ab".repeat(32),
+            ..pending(Job::Queued, None)
+        });
+        let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
+            .unwrap();
+        let began = Instant::now();
+        let st = inner.pause_client(dir.path(), Duration::from_millis(800), Some(1));
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}: {st}");
+        assert!(st["stale"].is_null(), "{st}");
+        assert_eq!(lock(&inner.book).pendings[0].kept, None);
+        drop(held);
+        assert!(inner.resume_client(Some(2)));
+        inner.keep_until_sent("pending-1");
+        assert!(lock(&inner.book).pendings[0].kept.is_some());
     }
 
     #[test]
@@ -3225,6 +3959,55 @@ mod tests {
             state_of(Some("cancelled"), None, Some(&running), 2).0,
             State::Failed
         );
+    }
+
+    /// The profile was locked elsewhere (`raven lock`) and this engine has
+    /// not seen it yet: the send its worker held back for the lock waits
+    /// for the unlock, and is not let go again at once (and so again and
+    /// again: a send, a refusal, a hold, until the watcher's next look).
+    #[test]
+    fn a_send_held_by_a_lock_seen_only_in_its_refusal_waits_for_the_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        lock(&inner.book).pendings.push(Pending {
+            peer: peer.clone(),
+            ..pending(Job::Queued, None)
+        });
+        assert!(!inner.locked());
+        inner.hold_send("pending-1", &peer, raven_core::privacy::LOCKED_V2_TEXT);
+        let queues = lock(&inner.send_queues);
+        assert_eq!(queues.held, [("pending-1".to_owned(), peer.clone())]);
+        assert!(
+            queues.by_peer.is_empty() && queues.flying.is_empty(),
+            "it went again: {queues:?}"
+        );
+    }
+
+    /// A friend's send that is held back keeps its place: the friend's
+    /// newer one waits behind it (its release puts it first), and no other
+    /// friend's send waits for it.
+    #[test]
+    fn a_friends_newer_send_waits_while_an_older_one_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(dir.path().to_path_buf()));
+        let peer = "ab".repeat(32);
+        let mut queues = lock(&inner.send_queues);
+        queues.held.push(("older".into(), peer.clone()));
+        inner
+            .enqueue_locked(&mut queues, "newer", &peer, false)
+            .unwrap();
+        assert!(
+            queues.flying.is_empty(),
+            "the newer one started: {queues:?}"
+        );
+        assert_eq!(queues.by_peer[&peer], ["newer"]);
+        // Released: the older one first, then the newer one.
+        let held = std::mem::take(&mut queues.held);
+        for (id, peer) in held.into_iter().rev() {
+            Inner::queue_locked(&mut queues, &id, &peer, true);
+        }
+        assert_eq!(queues.by_peer[&peer], ["older", "newer"]);
     }
 
     #[test]

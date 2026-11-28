@@ -962,6 +962,11 @@ pub(super) fn ensure_lan_daemon_as_before(
 /// embedded mode: raven-node's `embedded` host, docs/IOS.md). Once set,
 /// every start the CLI's code makes ([`ensure_node`], a send, `raven
 /// listen`'s start) goes to it instead of starting the program.
+///
+/// Or the node of an engine that may start none (Keep watch: the node runs
+/// in another program of the app, its tunnel): `running` asks that node,
+/// `start` refuses, and `in_process` is false. No start of the CLI then
+/// starts a program, removes the profile's socket file or tries its lock.
 #[cfg_attr(not(feature = "engine"), allow(dead_code))]
 pub trait EmbeddedNode: Send + Sync {
     /// A node runs for `data_dir` in this process.
@@ -969,6 +974,11 @@ pub trait EmbeddedNode: Send + Sync {
     /// Start it for `data_dir`, its LAN listener on `listen`, and wait
     /// until its IPC answers.
     fn start(&self, data_dir: &Path, listen: &str) -> Result<(), String>;
+    /// The node runs in this process (its pid is this process's). False
+    /// for a node another program of the app runs.
+    fn in_process(&self) -> bool {
+        true
+    }
 }
 
 static EMBEDDED_NODE: std::sync::OnceLock<&'static dyn EmbeddedNode> = std::sync::OnceLock::new();
@@ -997,10 +1007,14 @@ pub(super) fn ensure_daemon_in(
 ) -> Result<Option<u32>, String> {
     // A node embedded in this process (the iOS app; engine_bridge.rs
     // `set_embedded_node`): started in process, never as a program. A node
-    // that runs is used as it is; else the same refusals as below.
+    // that runs is used as it is; else the same refusals as below. With
+    // Keep watch the hook's start always refuses (raven-client node.rs
+    // `Elsewhere`): nothing below runs, so no program is started and the
+    // tunnel's socket file and lock are never touched.
     if let Some(embedded) = embedded_node() {
         if embedded.running(data_dir) {
-            return Ok(Some(std::process::id()));
+            // Another program's node is none this caller started.
+            return Ok(embedded.in_process().then(std::process::id));
         }
         if let Some(why) = auto_start_refusal(data_dir) {
             return Err(why.to_owned());

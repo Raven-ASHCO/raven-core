@@ -1968,14 +1968,20 @@ pub(crate) mod netutil {
         *LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()) = file;
     }
 
-    /// Writes `line` to the log file when one is set; whether one is.
+    /// Writes `line` to the log file when one is set; whether one is. The
+    /// line and its end go in one write: another program of the app appends
+    /// its own lines to the same file (Keep watch: the app's send notes,
+    /// `embedded::client_send_note`), and one may not fall in between.
     #[cfg(feature = "embedded")]
     fn log_to_file(line: &str) -> bool {
         use std::io::Write as _;
         let mut file = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
         match file.as_mut() {
             Some(f) => {
-                let _ = writeln!(f, "{line}");
+                let mut whole = String::with_capacity(line.len() + 1);
+                whole.push_str(line);
+                whole.push('\n');
+                let _ = f.write_all(whole.as_bytes());
                 true
             }
             None => false,
@@ -2006,7 +2012,7 @@ pub(crate) mod netutil {
     /// start a line or steer the terminal showing the log written as an
     /// escape ([`LogSafe`]): a field from a peer, a helper or a file cannot
     /// pass for a line of its own.
-    fn stamped(line: std::fmt::Arguments<'_>) -> String {
+    pub(crate) fn stamped(line: std::fmt::Arguments<'_>) -> String {
         let ms = raven_core::clock::now_ms();
         let mut out = raven_core::local_time::utc_stamp(ms);
         out.push(' ');
@@ -6093,6 +6099,10 @@ pub(crate) enum ServiceHost {
         /// kept (Task 2 Phase B, `embedded::pause_keeping_nearby`): it
         /// runs the nearby carrier too, as a background life.
         nearby_background: bool,
+        /// The IPC server answers on the profile's socket file as well
+        /// (Keep watch, docs/IOS.md: the node runs in the app's tunnel and
+        /// the app is its client): `embedded::NodeConfig::socket_file`.
+        socket_file: bool,
     },
 }
 
@@ -6109,6 +6119,16 @@ impl ServiceHost {
             Self::Embedded {
                 mail_check_only, ..
             } => *mail_check_only,
+        }
+    }
+
+    /// Its IPC answers on the socket file too (Keep watch); the program's
+    /// always does, on that file alone.
+    #[cfg(all(unix, feature = "embedded"))]
+    fn socket_file(&self) -> bool {
+        match self {
+            Self::Process => true,
+            Self::Embedded { socket_file, .. } => *socket_file,
         }
     }
 
@@ -6228,10 +6248,12 @@ pub(crate) async fn run_service(
     }
     let data_ipc = data_dir.clone();
     let in_process = !host.is_process();
+    #[cfg(all(unix, feature = "embedded"))]
+    let socket_file = host.socket_file();
     let mut ipc_task = tokio::spawn(async move {
         #[cfg(all(unix, feature = "embedded"))]
         let served = if in_process {
-            ipc_server::run_inproc_server(data_ipc, fwd).await
+            ipc_server::run_inproc_server(data_ipc, fwd, socket_file).await
         } else {
             ipc_server::run_ipc_server(data_ipc, fwd).await
         };

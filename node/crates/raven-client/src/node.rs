@@ -28,6 +28,30 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_secs(1);
 /// The watcher stops when nobody polled for this long.
 pub(crate) const WATCH_IDLE_STOP: Duration = Duration::from_secs(30);
+/// Keep watch's `node.pause` takes at most this long in all by default
+/// (`budget_ms`): the watcher's beat under way and this engine's own work
+/// (its sends, the pictures pass) get that long to end. The app calls it
+/// once its own wait for its sends is over and the hand off is made, with
+/// at least 10 s of the time iOS gives it left (the iPhone app's
+/// `enteredBackground`).
+const CLIENT_PAUSE_BUDGET: Duration = Duration::from_secs(6);
+/// The largest `budget_ms` of Keep watch's `node.pause`.
+pub(crate) const CLIENT_PAUSE_MOST_MS: u64 = 20_000;
+/// How often Keep watch's `node.pause` looks whether the work it waits
+/// for ended.
+const CLIENT_PAUSE_LOOK: Duration = Duration::from_millis(20);
+/// The least time Keep watch's `node.pause` gives its look at the tunnel's
+/// node (one Status on the socket file, answered in milliseconds), however
+/// little of its budget is left.
+const CLIENT_PAUSE_PROBE_LEAST: Duration = Duration::from_millis(100);
+/// Keep watch's `node.pause`: a send was still under way at the end of
+/// its budget.
+const CLIENT_PAUSE_SENDING: &str = "A message was still being sent when Raven went to the \
+                                    background. Raven shows how it went when it opens again.";
+/// Keep watch's `node.pause`: other work (the watcher's look, the pictures
+/// pass, a call) was still under way at the end of its budget.
+const CLIENT_PAUSE_BUSY: &str = "Raven had not finished its work when it went to the \
+                                 background. It goes on when Raven opens again.";
 /// The longest `events.wait` (speed design M9), in ms: below
 /// [`WATCH_IDLE_STOP`], so a caller that waits again at once keeps the
 /// watcher running.
@@ -167,10 +191,15 @@ pub(crate) fn probe_of_here(
 
 /// The profile's raven-node now: one Status, [`PROBE_TIMEOUT`] at most.
 pub(crate) fn probe(data_dir: &Path) -> Probe {
+    probe_within(data_dir, PROBE_TIMEOUT)
+}
+
+/// [`probe`], waiting at most `wait` for the answer.
+fn probe_within(data_dir: &Path, wait: Duration) -> Probe {
     probe_of(&bridge::ipc_request_timeout(
         data_dir,
         &IpcRequest::status(),
-        PROBE_TIMEOUT,
+        wait,
     ))
 }
 
@@ -190,6 +219,281 @@ pub(crate) struct NodeMemory {
 pub(crate) struct WatcherState {
     pub running: bool,
     pub last_poll: Option<Instant>,
+    /// Keep watch's `node.pause` (the app goes to the background; the
+    /// tunnel's node runs on): no watcher runs until `node.resume`. Set
+    /// with the send queues locked (`Inner::pause_client`).
+    pub client_paused: bool,
+    /// The `seq` of the last Keep watch pause or resume that counted: the
+    /// app's count of its trips to the background and back. A pause or a
+    /// resume whose `seq` is not above it came late and changes nothing;
+    /// the first that has one counts, whatever it is.
+    pub client_seq: Option<u64>,
+    /// How many Keep watch pauses and resumes counted (a late one does
+    /// not), with a `seq` or without: a pause is over once another counted.
+    pub trips: u64,
+    /// When the budget of the pause that holds now ends: this engine's
+    /// history writes meanwhile keep to it, and none starts in its last
+    /// moments ([`pause_deadline`]; messages.rs `within_pause`).
+    pub pause_until: Option<Instant>,
+    /// The watcher's beats left that keep what a pause's last moments left
+    /// in memory only (messages.rs `keep_what_the_pause_left`): set by a
+    /// counted resume, and spent once nothing is left.
+    pub keep_after_resume: u8,
+    /// A unit test plays Keep watch's client engine ([`client_engine`]).
+    #[cfg(test)]
+    pub client_for_test: bool,
+}
+
+impl WatcherState {
+    /// A Keep watch pause or resume numbered `seq` comes after a later one.
+    fn came_late(&self, seq: Option<u64>) -> bool {
+        matches!((seq, self.client_seq), (Some(seq), Some(last)) if seq <= last)
+    }
+}
+
+/// The work of this engine on the profile's files: the threads that work on
+/// their own, outside any call (a send's, messages.rs `send_job`, and the
+/// pictures pass's), and the calls under way (engine.rs `dispatch`). Keep
+/// watch's `node.pause` waits for each to end, or for a send to hold
+/// nothing in the CLI's send ([`Inner::pause_client`]).
+#[derive(Default)]
+pub(crate) struct Workers(std::sync::Mutex<WorkerSet>);
+
+#[derive(Default)]
+struct WorkerSet {
+    /// Spawned, and not yet at work ([`Workers::enter`]).
+    starting: Vec<Work>,
+    at_work: Vec<(std::thread::ThreadId, Work)>,
+    /// How many calls counted so far ([`Workers::call`]), for the tests.
+    #[cfg(test)]
+    calls: usize,
+}
+
+/// What a worker of [`Workers`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// A send's thread.
+    Send,
+    /// The pictures pass's thread.
+    Pictures,
+    /// A call under way (engine.rs `counts_as_work`: all but the pause
+    /// itself and those that open no file), or a pause's keep step.
+    Call,
+}
+
+/// What [`Workers::busy`] found at work.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Busy {
+    pub(crate) sends: usize,
+    pub(crate) others: usize,
+}
+
+impl Busy {
+    pub(crate) fn none(self) -> bool {
+        self.sends == 0 && self.others == 0
+    }
+}
+
+/// One worker's time at work: it counts until this is dropped.
+pub(crate) struct WorkerTurn<'a> {
+    workers: &'a Workers,
+    id: std::thread::ThreadId,
+    work: Work,
+}
+
+impl Workers {
+    /// A worker's thread is about to be spawned: it counts from now on
+    /// (`Self::enter` on that thread, or [`Self::not_started`]).
+    pub(crate) fn starting(&self, work: Work) {
+        lock(&self.0).starting.push(work);
+    }
+
+    /// The spawn [`Self::starting`] announced failed.
+    pub(crate) fn not_started(&self, work: Work) {
+        let mut set = lock(&self.0);
+        if let Some(at) = set.starting.iter().position(|w| *w == work) {
+            set.starting.swap_remove(at);
+        }
+    }
+
+    /// First on a worker's thread: the calling thread is at work until the
+    /// turn is dropped.
+    pub(crate) fn enter(&self, work: Work) -> WorkerTurn<'_> {
+        let id = std::thread::current().id();
+        let mut set = lock(&self.0);
+        if let Some(at) = set.starting.iter().position(|w| *w == work) {
+            set.starting.swap_remove(at);
+        }
+        set.at_work.push((id, work));
+        WorkerTurn {
+            workers: self,
+            id,
+            work,
+        }
+    }
+
+    /// A call on the calling thread: at work until the turn is dropped
+    /// (nothing was announced).
+    pub(crate) fn call(&self) -> WorkerTurn<'_> {
+        let id = std::thread::current().id();
+        let mut set = lock(&self.0);
+        set.at_work.push((id, Work::Call));
+        #[cfg(test)]
+        {
+            set.calls += 1;
+        }
+        drop(set);
+        WorkerTurn {
+            workers: self,
+            id,
+            work: Work::Call,
+        }
+    }
+
+    /// How many calls counted so far.
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> usize {
+        lock(&self.0).calls
+    }
+
+    /// The workers that are spawned or at work, less the sends that hold
+    /// nothing in the CLI's send (they wait for Keep watch's pause to end,
+    /// or look at their friend).
+    pub(crate) fn busy(&self) -> Busy {
+        let set = lock(&self.0);
+        let at_work = set
+            .at_work
+            .iter()
+            .filter(|(id, _)| !bridge::send_holds_nothing(*id))
+            .map(|(_, work)| *work);
+        let mut busy = Busy::default();
+        for work in set.starting.iter().copied().chain(at_work) {
+            match work {
+                Work::Send => busy.sends += 1,
+                Work::Pictures | Work::Call => busy.others += 1,
+            }
+        }
+        busy
+    }
+}
+
+impl Drop for WorkerTurn<'_> {
+    fn drop(&mut self) {
+        let mut set = lock(&self.workers.0);
+        let turn = (self.id, self.work);
+        if let Some(at) = set.at_work.iter().position(|w| *w == turn) {
+            set.at_work.swap_remove(at);
+        }
+    }
+}
+
+/// The profile's node runs in another program of this app, which this
+/// engine may neither start nor stop: on iOS with Keep watch, the app's
+/// tunnel (`RAVEN_NODE_MODE=external`, embedded.rs). The app starts and
+/// stops it through the tunnel; the engine is its client. A debug lab
+/// build stands in for it on a desktop with [`NODE_ELSEWHERE_LAB`]
+/// (tests/embedded.rs, the Keep watch scenario).
+pub(crate) fn node_elsewhere() -> bool {
+    (cfg!(target_os = "ios") || raven_core::pair_init::lab_switch(NODE_ELSEWHERE_LAB))
+        && !embedded_mode()
+}
+
+/// Whether this engine's node answers other programs too: the engine in
+/// the app's tunnel, whose node serves the profile's socket file
+/// (`RAVEN_NODE_SERVES_SOCKET=1`, embedded.rs) and whose client the app is.
+pub(crate) fn serves_others() -> bool {
+    #[cfg(feature = "embedded-node")]
+    {
+        crate::embedded::serves_socket()
+    }
+    #[cfg(not(feature = "embedded-node"))]
+    {
+        false
+    }
+}
+
+/// `RAVEN_LAB_NODE_ELSEWHERE=1` (debug builds with `RAVEN_LAB_TEST_A=1`
+/// only; a release build reads neither): this desktop engine acts as the
+/// iPhone app's does with Keep watch on ([`node_elsewhere`]).
+pub const NODE_ELSEWHERE_LAB: &str = "RAVEN_LAB_NODE_ELSEWHERE";
+
+/// Why a start was refused while [`node_elsewhere`]: the app's tunnel has
+/// not started the node (or not yet).
+pub(crate) const ELSEWHERE_TEXT: &str =
+    "raven-node runs in Keep watch on this device, and Keep watch does not run it now";
+
+/// The CLI's own start (ash's ext.rs: a send, a retry, `raven listen`'s)
+/// in an engine whose node Keep watch runs ([`node_elsewhere`]): the
+/// tunnel's node is used while it runs, else the start refuses with
+/// [`ELSEWHERE_TEXT`] (a send then waits: `explain::held_back`). It never
+/// starts a program, removes the profile's socket file or tries its lock,
+/// which a tunnel's node that starts again may hold by then.
+struct Elsewhere;
+
+impl bridge::EmbeddedNode for Elsewhere {
+    fn running(&self, data_dir: &Path) -> bool {
+        probe(data_dir).running()
+    }
+
+    fn start(&self, _data_dir: &Path, _listen: &str) -> Result<(), String> {
+        Err(ELSEWHERE_TEXT.to_owned())
+    }
+
+    fn in_process(&self) -> bool {
+        false
+    }
+}
+
+static ELSEWHERE: Elsewhere = Elsewhere;
+
+/// How many of the watcher's beats after a resume keep what the pause's
+/// last moments left, while something is left (`keep_after_resume`).
+const KEEP_AFTER_RESUME_BEATS: u8 = 30;
+
+/// The longest a watcher's beat waits for a lock of the profile in its look
+/// (a pause that comes meanwhile waits for the beat within its budget).
+const BEAT_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Why a send waits while Keep watch's pause holds this engine
+/// ([`Inner::pause_client`]): the app is in the background.
+pub(crate) const CLIENT_PAUSED_TEXT: &str =
+    "PAUSED: Raven is in the background; Keep watch goes on, and this app sends again when it \
+     is opened";
+
+/// Points the CLI's starts in this process at [`Elsewhere`] (engine.rs,
+/// when [`node_elsewhere`]). IPC still goes to the profile's socket file:
+/// nothing here makes it in-process only. The send path's notes go into
+/// `data_dir`'s service log ([`client_send_note`]).
+pub(crate) fn install_elsewhere(data_dir: Option<&Path>) {
+    bridge::set_embedded_node(&ELSEWHERE);
+    #[cfg(feature = "embedded-node")]
+    if let Some(dir) = data_dir {
+        *CLIENT_NOTES.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+        bridge::set_send_note_sink(client_send_note);
+    }
+    #[cfg(not(feature = "embedded-node"))]
+    let _ = data_dir;
+}
+
+/// The profile whose service log takes this engine's send notes while it
+/// is the client of the tunnel's node ([`node_elsewhere`]): one profile per
+/// app process, as on iOS (the engine made last sets it).
+#[cfg(feature = "embedded-node")]
+static CLIENT_NOTES: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// One note of the send path (the engine's own and ash's) of an engine that
+/// is the client of the tunnel's node: into the profile's service log, as
+/// the app's (raven-node `client_send_note`), since the node's own log is
+/// the tunnel's and an iPhone app keeps no stdout or stderr.
+#[cfg(feature = "embedded-node")]
+pub(crate) fn client_send_note(peer: &[u8; 32], line: &str) {
+    let dir = CLIENT_NOTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(dir) = dir {
+        raven_node::embedded::client_send_note(&dir, peer, line);
+    }
 }
 
 /// Whether this engine runs its node inside the app (embedded.rs).
@@ -400,6 +704,12 @@ impl Inner {
                 explain::PASSPHRASE_MARK
             ));
         }
+        // Keep watch: the app's tunnel runs it; nothing here may start one
+        // (an iOS app starts no program, and a second node would take the
+        // profile's lock from the tunnel's).
+        if node_elsewhere() {
+            return Err(ELSEWHERE_TEXT.into());
+        }
         // Embedded: the CLI's start runs the node in this process (the
         // hook embedded.rs installed); no program is looked for.
         let program = if embedded_mode() {
@@ -426,6 +736,12 @@ impl Inner {
     /// without waiting for the gate a mail check or a start holds (audit
     /// T9: every send waited for the 20 s mail check on opening).
     pub(crate) fn ensure_node_for_send(&self) -> Result<(), String> {
+        // Keep watch's pause (the app in the background): no send starts
+        // in this engine until the resume; it waits, as one does while the
+        // app's own node is paused (`explain::held_back`).
+        if self.client_paused() {
+            return Err(CLIENT_PAUSED_TEXT.to_owned());
+        }
         if self.full_node_runs_here() {
             self.after_node_start();
             return Ok(());
@@ -465,6 +781,11 @@ impl Inner {
         if raven_core::privacy::lock_state(self.data_dir()?).locked_by_user {
             return Err(start_error(bridge::LOCKED_TEXT));
         }
+        // Keep watch's pause holds this engine's own work until
+        // `node.resume` (as the embedded node's pause refuses a start).
+        if self.client_paused() {
+            return Err(start_error(CLIENT_PAUSED_TEXT));
+        }
         let started = {
             let _gate = lock(&self.node_gate);
             self.ensure_node_locked()
@@ -500,10 +821,10 @@ impl Inner {
         }
         let now = probe(&dir);
         let started_by_app = lock(&self.node).started_by_app;
-        let managed = detect_managed().is_some();
+        let managed = detect_managed();
         let plan = stop_plan(
             cfg!(windows),
-            managed,
+            managed.is_some(),
             now.running(),
             now.pid,
             started_by_app,
@@ -518,6 +839,16 @@ impl Inner {
                 Err(e) => ("failed", e.to_string()),
             },
             StopPlan::Advise(pid) => ("advice", bridge::profile_stop_advice(&dir, pid)),
+            StopPlan::Managed if managed == Some(Managed::KeepWatch) && !now.running() => (
+                "not_running",
+                "Keep watch runs Raven on this device, and it does not run now.".to_owned(),
+            ),
+            StopPlan::Managed if managed == Some(Managed::KeepWatch) => (
+                "managed",
+                "Keep watch runs Raven on this device; it was left running. Turn Keep watch \
+                 off to stop it."
+                    .to_owned(),
+            ),
             StopPlan::Managed => (
                 "managed",
                 "Raven's background program runs as a login service, which would start it \
@@ -540,6 +871,10 @@ impl Inner {
     /// stays stopped until `node.resume`; a `node.start` meanwhile is
     /// refused, and a send is held back until the resume (messages.rs
     /// `release_held_sends`). Extra field `was_running`.
+    ///
+    /// With Keep watch the tunnel's node runs on and only this engine's own
+    /// work pauses ([`Self::pause_client`], within `budget_ms`, numbered by
+    /// `seq`; no other engine reads either).
     pub(crate) fn node_pause(&self, args: &Args) -> OpResult {
         let keep = match args.opt_str("nearby")? {
             None | Some("stop") => false,
@@ -551,6 +886,19 @@ impl Inner {
             }
         };
         let dir = self.data_dir()?.to_path_buf();
+        if node_elsewhere() {
+            let budget = match args.opt_u64("budget_ms")? {
+                None => CLIENT_PAUSE_BUDGET,
+                Some(ms) if ms <= CLIENT_PAUSE_MOST_MS => Duration::from_millis(ms),
+                Some(_) => {
+                    return Err(ApiError::bad_request(format!(
+                        "\"budget_ms\" must be at most {CLIENT_PAUSE_MOST_MS}"
+                    )))
+                }
+            };
+            let seq = args.opt_u64("seq")?;
+            return Ok(self.pause_client(&dir, budget, seq));
+        }
         #[cfg(feature = "embedded-node")]
         if embedded_mode() {
             let listen = self.listen_for_start(&dir);
@@ -593,14 +941,52 @@ impl Inner {
     }
 
     /// `node.resume` (the app is open again): the pause ends and the node
-    /// starts as `node.start` starts it.
-    pub(crate) fn node_resume(&self) -> OpResult {
+    /// starts as `node.start` starts it (with Keep watch: is looked for).
+    pub(crate) fn node_resume(&self, args: &Args) -> OpResult {
+        // Keep watch: this engine's own work goes on (the sends that wait
+        // in the CLI's send, the watcher at the next poll, the held sends
+        // now) and the tunnel's node is looked for as `node.start` looks
+        // for it. A pause under way ends its waits.
+        if node_elsewhere() {
+            let seq = args.opt_u64("seq")?;
+            if !self.resume_client(seq) {
+                // A later pause came first: the app is away again.
+                let mut status = self.node_status_op()?;
+                status["stale"] = true.into();
+                return Ok(status);
+            }
+            return self.node_start();
+        }
         #[cfg(feature = "embedded-node")]
         if embedded_mode() {
             crate::embedded::end_pause();
             return self.node_start();
         }
         Err(embedded_only_op("node.resume"))
+    }
+
+    /// Keep watch's resume of this engine's own work ([`Self::node_resume`]):
+    /// the pause's marks end, under one guard, and the sends that wait in
+    /// the CLI's send go on. `false`: it came late (a later pause came
+    /// first) and changed nothing.
+    pub(crate) fn resume_client(&self, seq: Option<u64>) -> bool {
+        let mut w = lock(&self.watcher);
+        if w.came_late(seq) {
+            return false;
+        }
+        if seq.is_some() {
+            w.client_seq = seq;
+        }
+        w.trips += 1;
+        w.pause_until = None;
+        w.keep_after_resume = KEEP_AFTER_RESUME_BEATS;
+        // Both marks under one guard, as the pause sets them: no send is
+        // ever held by one of them alone.
+        w.client_paused = false;
+        if let Ok(dir) = self.data_dir() {
+            bridge::resume_sends(dir);
+        }
+        true
     }
 
     /// `mail.check {budget_ms?}` (iOS background refresh, and the app in
@@ -680,7 +1066,10 @@ impl Inner {
                 "\"type\" must be wifi, wired, cellular, other, offline or unknown",
             )
         })?;
-        if !embedded_mode() {
+        // With Keep watch the kind is this engine's own (a typing warm-up
+        // asks it: warm.rs); the tunnel's node is in another process, and
+        // the tunnel tells it nothing yet.
+        if !embedded_mode() && !node_elsewhere() {
             return Err(embedded_only_op("network.path"));
         }
         let changed = raven_core::net_path::set(kind);
@@ -688,7 +1077,9 @@ impl Inner {
         // another Wi-Fi keeps the kind): on iOS nothing else tells it that
         // the network changed (raven-node netwatch).
         #[cfg(feature = "embedded-node")]
-        crate::embedded::network_reported();
+        if embedded_mode() {
+            crate::embedded::network_reported();
+        }
         Ok(json!({"path": kind.word(), "changed": changed}))
     }
 
@@ -724,7 +1115,8 @@ impl Inner {
     fn ensure_watcher(&self) {
         let mut w = lock(&self.watcher);
         w.last_poll = Some(Instant::now());
-        if w.running {
+        // Keep watch's pause: the watcher starts again at `node.resume`.
+        if w.running || w.client_paused {
             return;
         }
         let me = self.me.clone();
@@ -734,6 +1126,119 @@ impl Inner {
             .is_ok()
         {
             w.running = true;
+        }
+    }
+
+    /// Keep watch's pause holds this engine's own work (`node.pause` in
+    /// the client engine, until `node.resume`).
+    pub(crate) fn client_paused(&self) -> bool {
+        client_engine(self) && lock(&self.watcher).client_paused
+    }
+
+    /// Keep watch's `node.pause` (the app goes to the background): the
+    /// tunnel's node runs on, as this engine may not stop it; this engine's
+    /// own work stops, so that iOS suspends the app with nothing of it
+    /// halfway through the profile's files. They lie in the app group's
+    /// folder the tunnel's process shares, and iOS ends an app it suspends
+    /// while it holds a lock there (0xdead10cc).
+    ///
+    /// Until `node.resume` no send of this engine starts (`paused_here`;
+    /// held back, kept as not sent), none is let go from the held ones, a
+    /// send under way waits in the CLI's send after its look at the friend
+    /// and before its next store work (`bridge::pause_sends`), no pictures
+    /// pass starts and no watcher runs. Within `budget` in all: the
+    /// watcher's beat under way ends, the sends that have not gone are kept
+    /// on disk, and this engine's own work ([`Workers`]: its threads and
+    /// the calls under way) ends or holds nothing. The status as
+    /// `node.pause` answers it, with `was_running` (the tunnel's node, as
+    /// it answered first), `nearby: "stopped"` (no background node here)
+    /// and a `note` when work was still under way at the end of the budget.
+    ///
+    /// `seq` (the app's count of its trips to the background and back): a
+    /// pause whose `seq` is not above the last pause's or resume's came
+    /// after a later resume, and changes nothing (`stale: true`). A resume
+    /// or a newer pause meanwhile (with a `seq` or without) ends the waits
+    /// and the keep step: the app is open again, or the newer pause waits
+    /// and keeps on its own.
+    pub(crate) fn pause_client(&self, dir: &Path, budget: Duration, seq: Option<u64>) -> Value {
+        let until = Instant::now() + budget;
+        let trip = {
+            // With the queues locked: a release of held sends either went
+            // before (its sends are workers by now) or sees the pause.
+            let queues = lock(&self.send_queues);
+            let mut w = lock(&self.watcher);
+            if w.came_late(seq) {
+                drop(w);
+                drop(queues);
+                let mut status = self.note_probe(&probe(dir), false);
+                status["stale"] = true.into();
+                return status;
+            }
+            if seq.is_some() {
+                w.client_seq = seq;
+            }
+            w.trips += 1;
+            w.client_paused = true;
+            w.pause_until = Some(until);
+            w.last_poll = None;
+            // The CLI's sends wait with this mark, set under the same guard
+            // as `node.resume` ends both.
+            bridge::pause_sends(dir);
+            w.trips
+        };
+        // A question on the socket file, no file of the profile opened.
+        let left = until.saturating_duration_since(Instant::now());
+        let before = probe_within(dir, left.clamp(CLIENT_PAUSE_PROBE_LEAST, PROBE_TIMEOUT));
+        // This pause is over once a resume or a newer pause came.
+        let over = || {
+            let w = lock(&self.watcher);
+            !w.client_paused || w.trips != trip
+        };
+        let beat_ended = wait_until(until, || {
+            over()
+                || !matches!(
+                    self.beat.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                )
+        });
+        // A send that has not gone is kept on disk now, while the app still
+        // has time (iOS may end a suspended app at will): one kept at its
+        // intake is not written again. Not past the budget, its lock waits
+        // included; a newer pause waits for it as for a call.
+        if !over() {
+            let _keeping = self.workers.call();
+            self.keep_unfinished_sends_until(until, &over);
+        }
+        let mut busy = Busy::default();
+        let work_ended = wait_until(until, || {
+            busy = self.workers.busy();
+            over() || busy.none()
+        });
+        let mut status = self.note_probe(&before, false);
+        status["was_running"] = before.running().into();
+        status["nearby"] = "stopped".into();
+        // A resume meanwhile: the app is open again, and nothing waits for
+        // its next opening (or a newer pause says what does).
+        if !over() {
+            if !work_ended && busy.sends > 0 {
+                status["note"] = CLIENT_PAUSE_SENDING.into();
+            } else if !(beat_ended && work_ended) {
+                status["note"] = CLIENT_PAUSE_BUSY.into();
+            }
+        }
+        status
+    }
+
+    /// A beat of the watcher after Keep watch's resume: what the pause's last
+    /// moments left in memory only is kept now
+    /// ([`Inner::keep_what_the_pause_left`]), or tried again at the next
+    /// beats while something is left, at most [`KEEP_AFTER_RESUME_BEATS`]
+    /// beats after a resume (a newer resume counts again).
+    pub(crate) fn keep_after_resume_beat(&self) {
+        let tries = std::mem::take(&mut lock(&self.watcher).keep_after_resume);
+        if tries > 0 && self.keep_what_the_pause_left() {
+            let mut w = lock(&self.watcher);
+            w.keep_after_resume = w.keep_after_resume.max(tries - 1);
         }
     }
 
@@ -748,16 +1253,49 @@ impl Inner {
         // An unlock made elsewhere: the identity loads again here.
         self.reload_after_unlock();
         // Sends held back by a pause or a lock that ended (a resume or an
-        // unlock seen only now) go again.
-        self.release_held_sends();
+        // unlock seen only now) go again; whether Keep watch's node runs is
+        // what this beat's probe said (no second question to it).
+        self.release_held_sends_with(Some(p.running()));
         // The profile as an operation opens it (profile.rs): nothing is read
         // while it is closed (or locked: no identity then), and a key
-        // raven-node's start made necessary is loaded.
-        if self.cached_identity().is_some() && self.open().is_ok() {
-            let _ = self.refresh(Duration::from_millis(900));
+        // raven-node's start made necessary is loaded. Keep watch's pause,
+        // come during this beat, ends it here (it waits for the beat).
+        if self.cached_identity().is_some() && !self.client_paused() && self.open().is_ok() {
+            self.keep_after_resume_beat();
+            // Rows written for nothing that could not go at once go now,
+            // if the history's lock is free (a beat holds `beat`, which
+            // Keep watch's pause waits for).
+            self.drop_orphans(Duration::ZERO);
+            if self.client_paused() {
+                return;
+            }
+            // A pause that comes meanwhile waits for this beat: its look
+            // at the profile waits for no lock long (the next beat looks
+            // again).
+            let _ = raven_core::paths::with_lock_deadline(Instant::now() + BEAT_LOCK_WAIT, || {
+                self.refresh(Duration::from_millis(900))
+            });
+            if self.client_paused() {
+                return;
+            }
             self.refresh_groups();
             self.refresh_pictures();
         }
+    }
+}
+
+/// Asks `done` every [`CLIENT_PAUSE_LOOK`] until it says yes or `until`
+/// passes: whether it said yes (asked once more at `until`).
+fn wait_until(until: Instant, mut done: impl FnMut() -> bool) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        std::thread::sleep(CLIENT_PAUSE_LOOK.min(until - now));
     }
 }
 
@@ -778,12 +1316,53 @@ impl Inner {
 /// `node.pause` holds this profile's own node (embedded only): a send
 /// meanwhile is held back until `node.resume`.
 pub(crate) fn paused_here(inner: &Inner) -> bool {
+    // Keep watch's pause holds this engine's own sends (the tunnel's node
+    // goes on with those it has).
+    if client_engine(inner) {
+        return lock(&inner.watcher).client_paused;
+    }
     #[cfg(feature = "embedded-node")]
     if embedded_mode() {
         return inner.data_dir().is_ok_and(crate::embedded::paused_for);
     }
     let _ = inner;
     false
+}
+
+/// When the budget of Keep watch's pause that holds now ends (none without
+/// one): a held send keeps itself on disk within it (messages.rs
+/// `hold_send`), as the pause's own keep step does.
+pub(crate) fn pause_deadline(inner: &Inner) -> Option<Instant> {
+    if !client_engine(inner) {
+        return None;
+    }
+    let w = lock(&inner.watcher);
+    w.pause_until.filter(|_| w.client_paused)
+}
+
+/// Keep watch's client engine ([`node_elsewhere`]), or one a unit test
+/// plays (`WatcherState::client_for_test`: the tests run with neither iOS
+/// nor the lab switch).
+fn client_engine(inner: &Inner) -> bool {
+    #[cfg(test)]
+    if lock(&inner.watcher).client_for_test {
+        return true;
+    }
+    let _ = inner;
+    node_elsewhere()
+}
+
+/// Keep watch runs this profile's node ([`node_elsewhere`]) and it is not
+/// running now: a send meanwhile is held back until it runs again (the
+/// watcher's look lets it go: `tick`). `node_runs`: whether it runs as a
+/// probe made just now said (the watcher's beat), else (`None`) the node
+/// is asked here (a ping on the socket file; none there answers at once).
+pub(crate) fn waits_for_keep_watch_with(inner: &Inner, node_runs: Option<bool>) -> bool {
+    node_elsewhere()
+        && match node_runs {
+            Some(runs) => !runs,
+            None => inner.data_dir().is_ok_and(|dir| !probe(dir).running()),
+        }
 }
 
 /// An `events.poll` or `events.wait` answer.
@@ -804,7 +1383,17 @@ fn watch(me: Weak<Inner>) {
             };
             {
                 let mut w = lock(&inner.watcher);
-                if w.last_poll.is_none_or(|at| at.elapsed() > WATCH_IDLE_STOP) {
+                if w.client_paused || w.last_poll.is_none_or(|at| at.elapsed() > WATCH_IDLE_STOP) {
+                    w.running = false;
+                    return;
+                }
+            }
+            // One beat at a time under the gate Keep watch's pause waits on;
+            // a pause that came meanwhile ends the watcher before the beat.
+            let _beat = lock(&inner.beat);
+            {
+                let mut w = lock(&inner.watcher);
+                if w.client_paused {
                     w.running = false;
                     return;
                 }
@@ -820,6 +1409,12 @@ fn watch(me: Weak<Inner>) {
 #[cfg(feature = "embedded-node")]
 fn mail_friend_names(dir: &Path) -> Vec<String> {
     bridge::contact_names(dir, &bridge::mail_asked_keys(dir))
+}
+
+/// The refusal of what cannot be done while Keep watch's pause holds this
+/// engine (the app is in the background), as `node.start`'s.
+pub(crate) fn client_paused_error() -> ApiError {
+    start_error(CLIENT_PAUSED_TEXT)
 }
 
 /// A start that did not happen, in the user's words: `raven lock` stopped
@@ -969,10 +1564,17 @@ pub(crate) enum Managed {
     LaunchAgent,
     SystemdUser,
     ScheduledTask,
+    /// iOS: the app's Keep watch tunnel runs it ([`node_elsewhere`]); its
+    /// pid is another program's of this app, never signalled.
+    KeepWatch,
 }
 
-/// Whether Raven's installer set raven-node up to start at login. Read-only.
+/// Whether Raven's installer set raven-node up to start at login, or (iOS)
+/// Keep watch runs it. Read-only.
 pub(crate) fn detect_managed() -> Option<Managed> {
+    if node_elsewhere() {
+        return Some(Managed::KeepWatch);
+    }
     if cfg!(windows) {
         let schtasks = system_tool("schtasks.exe")?;
         let found = Command::new(schtasks)
@@ -1057,6 +1659,205 @@ mod tests {
     /// calls it).
     fn events_wait(inner: &Inner, args: Value) -> Value {
         inner.handle(&json!({"v": 1, "op": "events.wait", "args": args}).to_string())
+    }
+
+    /// What Keep watch's pause waits for: a worker counts from the moment
+    /// its spawn is announced until its turn ends; a spawn that failed
+    /// counts no more.
+    #[test]
+    fn a_worker_counts_from_its_spawn_to_the_end_of_its_turn() {
+        let workers = Workers::default();
+        let none = Busy::default();
+        let sends = |n| Busy {
+            sends: n,
+            others: 0,
+        };
+        assert_eq!(workers.busy(), none);
+        workers.starting(Work::Send);
+        assert_eq!(workers.busy(), sends(1));
+        workers.not_started(Work::Send);
+        assert_eq!(workers.busy(), none);
+        workers.starting(Work::Send);
+        std::thread::scope(|s| {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+            let workers = &workers;
+            let worker = s.spawn(move || {
+                let _turn = workers.enter(Work::Send);
+                entered_tx.send(()).unwrap();
+                let _ = end_rx.recv();
+            });
+            entered_rx.recv().unwrap();
+            // Spawned and at work: one, not two.
+            assert_eq!(workers.busy(), sends(1));
+            // A call under way counts beside it, as other work.
+            {
+                let _call = workers.call();
+                assert_eq!(
+                    workers.busy(),
+                    Busy {
+                        sends: 1,
+                        others: 1
+                    }
+                );
+            }
+            assert_eq!(workers.busy(), sends(1));
+            end_tx.send(()).unwrap();
+            worker.join().unwrap();
+        });
+        assert_eq!(workers.busy(), none);
+        // The pictures pass's spawn is its own: a send's end does not end it.
+        workers.starting(Work::Pictures);
+        workers.not_started(Work::Send);
+        assert_eq!(
+            workers.busy(),
+            Busy {
+                sends: 0,
+                others: 1
+            }
+        );
+        workers.not_started(Work::Pictures);
+        assert!(workers.busy().none());
+    }
+
+    /// Keep watch's pause ends its waits once it is over (a resume or a
+    /// newer pause came: the app's numbered trips) and then says nothing of
+    /// work under way; one that waits out its budget says what was. A pause
+    /// or a resume whose number is not above the last came late; the first
+    /// number counts, whatever it is.
+    #[test]
+    fn a_pause_is_over_at_a_resume_or_a_newer_pause() {
+        let mut w = WatcherState::default();
+        assert!(!w.came_late(None));
+        assert!(!w.came_late(Some(0)), "the first number counts");
+        w.client_seq = Some(5);
+        assert!(w.came_late(Some(5)) && w.came_late(Some(4)) && w.came_late(Some(0)));
+        assert!(!w.came_late(Some(6)) && !w.came_late(None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Err("no profile in this test".into()));
+        // A send of this engine's is about to start: the pause waits for it.
+        inner.workers.starting(Work::Send);
+        let pause_on = |budget: Duration, seq: Option<u64>| {
+            let inner = inner.clone();
+            let dir = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                let st = inner.pause_client(&dir, budget, seq);
+                (st, began.elapsed())
+            })
+        };
+        // (the pause's number, what comes next and its number): a resume or
+        // a newer pause, numbered or not, as the app's numbers may be.
+        for (seq, newer_pause, next) in [
+            (Some(10), false, Some(11)),
+            (Some(12), true, Some(13)),
+            (Some(14), true, None),
+            (None, false, None),
+            (None, true, None),
+        ] {
+            let pause = pause_on(Duration::from_secs(5), seq);
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(lock(&inner.watcher).client_paused, "{seq:?}");
+            // The real resume, or a real newer pause (it waits on its own
+            // for the send, and says so at the end of its budget).
+            let newer = if newer_pause {
+                Some(pause_on(Duration::from_millis(1_500), next))
+            } else {
+                assert!(inner.resume_client(next), "{seq:?}");
+                None
+            };
+            let (st, took) = pause.join().unwrap();
+            assert!(took < Duration::from_secs(2), "{seq:?}: {took:?}: {st}");
+            assert!(st["note"].is_null(), "{seq:?}: {st}");
+            assert!(st["stale"].is_null(), "{seq:?}: {st}");
+            if let Some(newer) = newer {
+                let (st, _) = newer.join().unwrap();
+                assert!(
+                    st["note"]
+                        .as_str()
+                        .is_some_and(|n| n.contains("still being sent")),
+                    "{seq:?}: {st}"
+                );
+                assert!(lock(&inner.watcher).client_paused);
+                assert!(inner.resume_client(None));
+            }
+            let w = lock(&inner.watcher);
+            assert!(!w.client_paused && w.pause_until.is_none(), "{seq:?}");
+        }
+        // Nothing ends this one: it waits out its budget, and says so.
+        let st = inner.pause_client(dir.path(), Duration::from_millis(300), Some(20));
+        assert!(
+            st["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("still being sent")),
+            "{st}"
+        );
+        // A late one changes nothing, a late resume neither.
+        let st = inner.pause_client(dir.path(), Duration::from_millis(300), Some(19));
+        assert_eq!(st["stale"], true, "{st}");
+        assert!(!inner.resume_client(Some(20)));
+        assert!(lock(&inner.watcher).client_paused);
+        assert_eq!(lock(&inner.watcher).client_seq, Some(20));
+        assert!(inner.resume_client(Some(21)));
+        inner.workers.not_started(Work::Send);
+        // This engine has no profile: the CLI's mark of the test's folder
+        // ends by hand.
+        bridge::resume_sends(dir.path());
+    }
+
+    /// Keep watch's pause waits for every call under way but itself and
+    /// those that open no file of the profile: `profile.state` opens the
+    /// profile, `privacy.unlock` writes a file and the resume's start reads
+    /// the identity, so they count; a wait for events does not (it may last
+    /// 25 s and touches only memory).
+    #[test]
+    fn the_pause_waits_for_each_call_but_those_that_open_no_file() {
+        use crate::engine::counts_as_work;
+        for op in [
+            "profile.state",
+            "privacy.unlock",
+            "privacy.state",
+            "node.resume",
+            "node.status",
+            "messages.send",
+            "mail.check",
+            "contacts.list",
+            "no.such.op",
+        ] {
+            assert!(counts_as_work(op), "{op}");
+        }
+        for op in [
+            "node.pause",
+            "app.info",
+            "events.poll",
+            "events.wait",
+            "verify.word_hint",
+        ] {
+            assert!(!counts_as_work(op), "{op}");
+        }
+        // As dispatched: a call counts from before it runs, so one answered
+        // at once (the profile's state) counts as well; the pause does not.
+        let inner = Inner::new(Err("no profile in this test".into()));
+        let call = |op: &str| inner.handle(&json!({"v": 1, "op": op, "args": {}}).to_string());
+        let before = inner.workers.calls();
+        let _ = call("profile.state");
+        assert_eq!(inner.workers.calls(), before + 1);
+        let _ = call("app.info");
+        let _ = call("node.pause");
+        assert_eq!(inner.workers.calls(), before + 1);
+        assert!(inner.workers.busy().none());
+        // A wait for events is not work the pause waits for.
+        let seq = inner.events.poll(0).seq;
+        let waiter = {
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                events_wait(&inner, json!({"after_seq": seq, "timeout_ms": 600}))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(inner.workers.busy().none());
+        waiter.join().unwrap();
     }
 
     /// Speed design M9: an app that waits for events learns of a receipt at

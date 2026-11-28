@@ -301,6 +301,14 @@ pub fn explain_send(outcome: &str, who: &str) -> (OutcomeKind, Plain) {
     (kind, plain(words, who, technical))
 }
 
+/// A send's outcome that says its message is queued here or has left this
+/// computer ([`explain_send`]: Waiting or Sent), whatever its technical
+/// part says.
+pub fn staged_or_sent(outcome: &str) -> bool {
+    let text = outcome.trim();
+    text.starts_with(bridge::QUEUED_PREFIX) || text.starts_with(bridge::UNCONFIRMED_PREFIX)
+}
+
 /// Whether a NOT SENT outcome says it can go only once the two of you meet:
 /// no secure connection with the friend, and their computer couldn't be
 /// reached to set one up.
@@ -345,10 +353,24 @@ pub fn never_reached(outcome: &str) -> bool {
 /// A send refused for a reason that ends by itself when the app is back,
 /// with nothing dialled or written: the app's own node is paused
 /// (raven-node's embedded `PAUSED_TEXT`, the iPhone app in the background)
-/// or Lock v2 holds the profile (`LOCKED_V2_TEXT`). Such a send waits for
-/// the resume or the unlock instead of ending "Not sent".
+/// or Lock v2 holds the profile (`LOCKED_V2_TEXT`), or (Keep watch) the
+/// node the app's tunnel runs is not running (node.rs `ELSEWHERE_TEXT`)
+/// or the app is in the background (node.rs `CLIENT_PAUSED_TEXT`).
+/// Such a send waits for the resume, the unlock or that node instead of
+/// ending "Not sent".
 pub fn held_back(text: &str) -> bool {
-    text.contains(raven_core::privacy::LOCKED_V2_TEXT) || paused(text)
+    // A message queued here or sent is never held back to go again,
+    // whatever its technical part names (a dial a locked or paused node
+    // answered says so there): it would reach the friend twice.
+    if staged_or_sent(text) {
+        return false;
+    }
+    text.contains(raven_core::privacy::LOCKED_V2_TEXT)
+        || paused(text)
+        // Keep watch runs the node and runs none now: the send waits for it.
+        || text.contains(crate::node::ELSEWHERE_TEXT)
+        // Keep watch's pause holds the app's own sends until the resume.
+        || text.contains(crate::node::CLIENT_PAUSED_TEXT)
 }
 
 #[cfg(feature = "embedded-node")]
@@ -395,6 +417,18 @@ fn start_refusal(text: &str) -> Option<Words> {
         bridge::ERASE_UNFINISHED_TEXT => Some((
             "An erase of this Raven profile didn't finish.",
             OPEN_DETAILS,
+        )),
+        // Keep watch (iOS): the app's tunnel runs the node, and runs none
+        // now. Plain words without hyphens or apostrophes: the iPhone app's.
+        crate::node::ELSEWHERE_TEXT => Some((
+            "Raven is waiting for Keep watch.",
+            "Keep watch starts Raven again in a moment. If it does not, turn Keep watch off and on again.",
+        )),
+        // Keep watch's pause: the app is in the background (node.resume
+        // ends it), and the tunnel's node runs on.
+        crate::node::CLIENT_PAUSED_TEXT => Some((
+            "Raven is in the background.",
+            "Open Raven to send again. Keep watch goes on meanwhile.",
         )),
         _ => None,
     }
@@ -663,6 +697,18 @@ mod tests {
             );
             assert!(held_back(&in_send), "{in_send}");
         }
+        // Keep watch: the tunnel's node does not run now, or the app is in
+        // the background; both as the CLI's start or the engine say them.
+        for waits in [crate::node::ELSEWHERE_TEXT, crate::node::CLIENT_PAUSED_TEXT] {
+            assert!(held_back(waits), "{waits}");
+            let in_send = format!(
+                "local raven-node service is not running and could not be started: {waits}"
+            );
+            assert!(held_back(&in_send), "{in_send}");
+            let words = explain_node_start(waits);
+            let plain = |w: &str| !w.contains(['-', '\u{2013}', '\u{2014}', '\'', '\u{2019}']);
+            assert!(plain(&words.headline) && plain(&words.next), "{words:?}");
+        }
         for ended in [
             bridge::LOCKED_TEXT,
             "NOT SENT, nothing queued: no secure connection with this contact yet",
@@ -670,6 +716,31 @@ mod tests {
              not come up within 30 s",
         ] {
             assert!(!held_back(ended), "{ended}");
+        }
+        // Queued here or sent, with a locked or paused node's answer to its
+        // dial in its technical part (Lock now during a send over Tor): it
+        // waits in the outbox or is there, and never goes a second time.
+        let locked_dial = format!("ipc LOCKED: {}", raven_core::privacy::LOCKED_V2_TEXT);
+        for staged in [
+            format!(
+                "{}: your message to Max is queued locally because Max could not be \
+                 reached. (technical: {locked_dial})",
+                bridge::QUEUED_PREFIX
+            ),
+            format!(
+                "{}: your message to Max is queued: Max isn't reachable now. (technical: \
+                 {locked_dial}; HORIZON_PARKED; mid=01020304)",
+                bridge::QUEUED_PREFIX
+            ),
+            format!(
+                "{}: no receipt (technical: {})",
+                bridge::UNCONFIRMED_PREFIX,
+                crate::node::CLIENT_PAUSED_TEXT
+            ),
+        ] {
+            assert!(staged_or_sent(&staged), "{staged}");
+            assert!(!held_back(&staged), "{staged}");
+            assert_ne!(explain_send(&staged, "Max").0, OutcomeKind::NotSent);
         }
     }
 
@@ -864,6 +935,13 @@ mod tests {
         assert!(explain_node_start(bridge::ERASE_UNFINISHED_TEXT)
             .technical
             .contains("raven erase"));
+        // Keep watch's refusal: its own words, never the desktop program's.
+        let waiting = explain_node_start(crate::node::ELSEWHERE_TEXT);
+        assert_eq!(
+            waiting.headline, "Raven is waiting for Keep watch.",
+            "{waiting:?}"
+        );
+        assert!(!waiting.next.contains('\''), "{waiting:?}");
         let ended = format!(
             "NOT SENT: your secure connection with Bob has ended, and a new one needs you both \
              on the same network at the same time (technical: {})",

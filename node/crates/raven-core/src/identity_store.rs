@@ -485,9 +485,22 @@ fn require_proven_first_install(
     Ok(())
 }
 
+/// iOS: a profile in an app group's folder ([`crate::paths::in_ios_app_group`])
+/// binds as the app's own profile at the same place below its container, so
+/// it shares that profile's keychain names: it comes only from a move
+/// (`crate::profile_move`, folder and records together), and none is made,
+/// adopted or opened here without them.
+const GROUP_PROFILE_ONLY_MOVED: &str =
+    "a profile in the app group's folder comes only from a move: no identity is made or taken \
+     up there";
+
 fn acquire_identity_store_lock(
     data_dir: &Path,
 ) -> Result<crate::paths::DataDirLock, IdentityStoreError> {
+    // Its folder is there or nothing opens it: the lock below would make it.
+    if crate::paths::in_ios_app_group(data_dir) && !data_dir.is_dir() {
+        return Err(IdentityStoreError::Continuity(GROUP_PROFILE_ONLY_MOVED));
+    }
     const MAX_WAIT: Duration = Duration::from_secs(60);
     acquire_identity_store_lock_with(
         data_dir,
@@ -866,6 +879,14 @@ fn keychain_get(account: &str) -> Result<Option<[u8; 32]>, IdentityStoreError> {
             .account(account)
             .load_attributes(true)
             .limit(Limit::All);
+        // iOS with Keep watch's shared group: this profile's items are in
+        // that group and are looked for there only (`crate::apple_keychain`);
+        // a copy outside it (the one a profile move keeps until it is
+        // finished, `crate::profile_move`) is not this profile's.
+        #[cfg(target_os = "ios")]
+        if let Some(group) = crate::apple_keychain::shared_access_group() {
+            query.access_group(group);
+        }
         match query.search() {
             Ok(results) => {
                 if results.len() != 1 {
@@ -1511,6 +1532,11 @@ fn load_seed_with_migrate(
 ) -> Result<Option<([u8; 32], IdentityStoreBackend)>, IdentityStoreError> {
     let path = seed_path(data_dir);
     let marker = read_marker_checked(data_dir)?;
+    // A moved profile has its record: one without it is neither given a new
+    // identity nor the one its keychain names find (another profile's).
+    if marker.is_none() && crate::paths::in_ios_app_group(data_dir) {
+        return Err(IdentityStoreError::Continuity(GROUP_PROFILE_ONLY_MOVED));
+    }
     #[cfg(not(windows))]
     let account = account_for_data_dir(data_dir);
 

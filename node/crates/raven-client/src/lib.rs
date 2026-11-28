@@ -34,6 +34,7 @@ mod profile;
 mod safety;
 mod settings;
 mod warm;
+mod watch_move;
 mod watch_probe;
 
 use std::panic::AssertUnwindSafe;
@@ -41,10 +42,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "embedded-node")]
-pub use embedded::NODE_MODE_ENV;
+pub use embedded::{NODE_MODE_ENV, SERVES_SOCKET_ENV};
 pub use envelope::code;
-pub use ffi::{raven_call, raven_free, raven_watch_probe};
-pub use node::NODE_PROGRAM_ENV;
+pub use ffi::{raven_call, raven_free, raven_profile_move, raven_watch_probe};
+pub use node::{NODE_ELSEWHERE_LAB, NODE_PROGRAM_ENV};
 
 // An iOS app may start no helper process: its node runs in the app.
 #[cfg(all(target_os = "ios", not(feature = "embedded-node")))]
@@ -103,6 +104,13 @@ static GLOBAL: OnceLock<Client> = OnceLock::new();
 /// The process's engine (the profile the CLI uses), made on first use.
 pub fn global() -> &'static Client {
     GLOBAL.get_or_init(Client::new)
+}
+
+/// `raven_profile_move` for Rust (watch_move.rs `call_at_launch`): one step
+/// of a profile's move at the app's launch, before the process's engine is
+/// made.
+pub fn profile_move_at_launch(request_json: &str) -> String {
+    watch_move::call_at_launch(request_json, GLOBAL.get().is_some())
 }
 
 /// `raven_call` for Rust: one request envelope in, one response out, on the

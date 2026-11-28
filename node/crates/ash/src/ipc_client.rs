@@ -460,8 +460,15 @@ fn connect_unix(
     connect_budget: Duration,
 ) -> Result<IpcResponse, String> {
     use std::os::unix::net::UnixStream;
+    // On iOS the only socket file is Keep watch's, in the app group's
+    // folder, whose path no error names.
+    let shown = if cfg!(target_os = "ios") {
+        "the profile's socket file".to_owned()
+    } else {
+        path.display().to_string()
+    };
     let mut stream = connect_with_retry(connect_budget, || UnixStream::connect(path))
-        .map_err(|e| ipc_connect_error(&e, &path.display().to_string()))?;
+        .map_err(|e| ipc_connect_error(&e, &shown))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     transact(&mut stream, req)

@@ -387,10 +387,12 @@ impl Settings {
     }
 
     /// May a typing warm-up use mobile data here: as set, else on for the
-    /// desktop and off for the iPhone (the embedded node; owner decision 7,
-    /// 2026-11-06).
+    /// desktop and off for the iPhone (the embedded node, or Keep watch's
+    /// client of the tunnel's node; owner decision 7, 2026-11-06).
     pub fn typing_warm_on_mobile_data(&self) -> bool {
-        self.typing_warm_on_mobile_data_for(crate::node::embedded_mode())
+        self.typing_warm_on_mobile_data_for(
+            crate::node::embedded_mode() || crate::node::node_elsewhere(),
+        )
     }
 
     /// [`Self::typing_warm_on_mobile_data`] where the node is `embedded`

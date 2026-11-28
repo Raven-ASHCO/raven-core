@@ -56,6 +56,10 @@ Why not the socket file:
 The node still takes its instance lock (`raven-node.sock.lock` in the
 profile): one node per profile, embedded or not.
 
+Keep watch is the one exception (section 8.2): there the node runs in the
+app's tunnel and the app is its client, two programs, so the tunnel's node
+answers on a socket file as well, in the app group's folder.
+
 **A write to a closed connection is an error, never the app's end.** A write
 to a socket whose other end is closed raises SIGPIPE, whose default action
 ends the process with no panic and no crash report. A Rust program ignores
@@ -104,7 +108,9 @@ not turn these features on.
 On iOS the embedded mode is the only one: building raven-client for iOS
 without `embedded-node` is a compile error. On macOS (and Linux) a build
 with the feature uses it when `RAVEN_NODE_MODE=embedded` is set; that is how
-it is tested.
+it is tested. With Keep watch the app's engine runs with
+`RAVEN_NODE_MODE=external` instead, and the tunnel's engine runs the node
+(section 8.2).
 
 ## 2. The engine's operations on iOS
 
@@ -501,6 +507,178 @@ starts another. Its answer holds numbers and the helper's fixed words,
 never an address. Release builds, and builds without Tor in process, answer
 that it is not there.
 
+### 8.2 Keep watch with the node (the engine's part built)
+
+With Keep watch on, the profile's one node runs in the tunnel's process all
+the time, and the app is its client, as a desktop app is the client of the
+`raven-node` program. With Keep watch off nothing changes: the node runs in
+the app and pauses in the background (section 3).
+
+```text
+ Raven app ── raven_call ──► engine (RAVEN_NODE_MODE=external, no node)
+                                │  IPC over the profile's socket file
+                                ▼
+ RavenWatch tunnel ── raven_call ──► engine ──► raven-node (embedded,
+                                     RAVEN_NODE_SERVES_SOCKET=1): Tor in
+                                     process, listeners, outbox, mail friends
+ the profile: in the app group's folder, which both programs open
+```
+
+What the engine does for it:
+
+- **The tunnel's engine** runs as the app's does today (embedded), with
+  `RAVEN_NODE_SERVES_SOCKET=1`: its node answers in process and on the
+  profile's socket file. It binds the file after the instance lock, as the
+  program does: a file left by a node that ended is replaced, a live one
+  never; if the path goes while the node runs, it is bound again within a
+  second. Its log says "listening in process and on the profile's socket
+  file", never the path.
+- **The app's engine** runs with `RAVEN_NODE_MODE=external`: no node in its
+  process. It reaches the tunnel's node over the socket file (`NodeStatus`
+  has the tunnel's `pid` and no `embedded`), and it starts and stops no
+  node. `node.start` finds the tunnel's node when it runs; when none runs it
+  answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") and
+  the app asks the tunnel to start it. `node.stop` leaves it running
+  (`stop: "managed"`), or says that none runs (`stop: "not_running"`, with
+  Keep watch's note). The CLI's own starts inside that engine (a send's, a
+  retry's) follow the same rule: they use the tunnel's node while it runs
+  and refuse in Keep watch's words while it does not; they never start a
+  program, remove the socket file or try its lock. A message written while
+  the tunnel's node does not run waits (Sending, kept as not sent should
+  the app end) and goes when that node runs again, at the engine's next
+  look. `mail.check` answers `NOT_AVAILABLE_YET` there: the tunnel's node
+  fetches its own mail.
+- **The app in the background.** `node.pause` in the app's engine leaves
+  the tunnel's node running and pauses only that engine, for the iOS rule
+  below (`0xdead10cc`), within one budget (`budget_ms`, 6000 by default,
+  at most 20000; the app calls it with at least 10 s of its background
+  time left; its first look at the tunnel's node takes 0.1 s at least).
+  Until `node.resume`: no watcher runs (a beat under way ends first) and
+  no pictures pass starts; a message to a friend written or due meanwhile
+  waits (Sending, kept as not sent while the budget lets it be written:
+  see below), behind the friend's older ones; a
+  send under way that is still looking at the friend (its questions go
+  over the socket file only) holds nothing, and then waits inside the
+  CLI's send before its next store work; `node.start` is refused
+  (`NODE_NOT_RUNNING`, "Raven is in the background. ...") and a typing
+  warm-up is skipped (`paused`). The sends past that point, the pictures
+  pass and the calls already under way (every call but the pause itself
+  and those that open no file of the profile: `app.info`, `events.poll`,
+  `events.wait`, `verify.word_hint`; the resume counts) get the rest of
+  the budget to end. A message not yet kept on disk is kept then, with
+  every lock wait of that step ending with the budget too: a history lock
+  the tunnel's node still holds fails the keep at that moment instead of
+  after its own 10 s. The engine's own short history work during the
+  pause (a message taken in, and the look at the history before it; a
+  held message kept; a keeping row taken out; a message that ended unsent
+  kept as Not sent) waits for no lock past half a second before the
+  budget ends and takes none after that moment, a free one neither: iOS
+  may suspend the app as soon as the pause answered. Past it that work
+  does not start: a message asked for then is refused (`NODE_NOT_RUNNING`,
+  as `node.start`), and what could not be kept is kept at the watcher's
+  next looks after the resume, each keep waiting for the history only a
+  moment (an app ended before that has lost such a message, or no longer
+  shows one that ended unsent), and not one whose send is writing the
+  message's own row by then (a keeping row beside it would show as Not
+  sent beside the message). A send that ends once the pause holds
+  does not read the history again until the resume, and the watcher's
+  look and a send's last look wait for no lock long, so that a pause that
+  comes during them does not wait for them past its budget. Not bounded so: a send already past its look (its message's
+  own row, the CLI's history write, its sessions), which the pause waits
+  for within its budget and names in its `note`, and a wait that began
+  before the pause. A row written for nothing that
+  cannot be taken out then (a keeping row its send no longer needs) is
+  left out of every chat and of every send's binding at once, and goes
+  once the pause is over (at a send's end, if the history's lock is free,
+  or at the watcher's next look), not left as Not sent beside the message
+  (an app ended before that still shows it at its next start). A resume
+  or a newer pause, numbered or not, ends the waits and the keep step; a
+  newer pause with a shorter budget than an older one's time left may
+  answer while the older one's step still runs, and says work was under
+  way (the app always asks the same budget). A wait inside the engine
+  (for the profile while another call opens it) is not cut short; that is
+  rare. A send whose look at the friend the pause came into
+  looks again after the resume (at most three looks): what it saw may be
+  hours old or from another network. A send about to look while the pause
+  holds waits first, so no look is made in the background for nothing.
+  Each look reads again whether the message can be queued (a session may
+  have ended meanwhile); the routes it tries are those it began with.
+  A group message is handed to the tunnel's node as always (it sends the
+  parked copies). The pause answers `was_running` (the tunnel's node ran,
+  as it answered first), `nearby: "stopped"` (the app has no background
+  node of its own) and a `note` when work was still under way at the end
+  of the budget (a message being sent, or other work). `node.resume` ends
+  the pause (a pause still waiting stops waiting, as it does for a newer
+  pause), lets the waiting and held sends go in the order they were
+  written (no poll is needed) and looks for the tunnel's node as
+  `node.start` does. Both take `seq`, the app's count of its trips to the
+  background and back, since the engine runs calls side by side: a pause
+  or a resume whose `seq` is not above the last one's came late, changes
+  nothing and answers `stale: true` (the first `seq` counts, whatever it
+  is). The app takes the number right as it makes the call, after its last
+  look at whether it is in front.
+  `network.path` sets the app engine's own kind of network: a typing
+  warm-up asks it, and is off on mobile data unless turned on, as with the
+  embedded node. The tunnel's node is told nothing yet.
+- **The socket file.** A profile in an app group's folder
+  (`…/Containers/Shared/AppGroup/<UUID>/…`) has its socket in the group's
+  own folder, the one place both programs reach, as
+  `rn-<10 hex digits>.sock` (on a device the whole path is 102 of the 103
+  bytes `sun_path` takes); the instance lock lies beside it. Only the
+  programs of the group can open that folder: the sandbox keeps everyone
+  else out (every app runs as the same user on iOS, so the peer check says
+  nothing there). The errors and log lines about the socket name no
+  folder: the app's engine says "the profile's socket file", and the node's
+  errors for the file it serves name none. In the iOS Simulator the group's folder is too long
+  for `sun_path` (its path holds the Mac's home folder and two UUIDs), so
+  the socket falls back to `/tmp/raven-<uid>/` as on other systems: Keep
+  watch is tried on devices only.
+- **Keys.** With `RAVEN_KEYCHAIN_ACCESS_GROUP` set to the app group's
+  identifier (both programs have the group in their entitlements), every
+  item is added to that access group and looked for there only, so the
+  tunnel opens the keys the app made. Without it, as before, the program's
+  own default group. An item the program keeps outside the shared group
+  (one made before the group was set) is never made again inside it: the
+  add is refused as a duplicate, since a second key beside the first would
+  leave a chat history unread. That rule is for the keys that are only
+  ever added (the identity's seed, the chat history's key); a value that
+  is set (the passphrase, the sessions' and the prekeys' secrets) is
+  written in the group and read from there. The tunnel cannot read the app's items outside the
+  group at all: moving them is the profile move (below), before the
+  tunnel opens such a profile.
+
+The iPhone app's lab build runs this on a device: the tunnel's node on a
+lab profile in the group's folder, and the app as its client when a lab
+switch says so (section 10). Not built yet, in this order: turning Keep
+watch on or off while the app runs (an engine chooses its mode once per
+process today, so the app would have to stop its own node and then connect
+over the file, and the other way round); moving a profile into the app
+group (its keys into the shared group, the profile binding of section 4
+for a path in the group, the old profile kept until the move is proven; an
+erase must then reach the items left outside the group too); a notice from
+the tunnel when a message comes; the Keep watch page. The send notes of the
+app's engine go into the profile's service log beside the tunnel's lines,
+as `raven-client send: contact #tag (the app's tag), ...` (its tags are its
+own, not the tunnel's; the file is opened for each note, so the app holds
+nothing open there; each line of either program goes in one write, so no
+line falls into another). Two iOS rules shape it. iOS ends an app that is suspended while
+it holds a lock on a file in a shared folder (`0xdead10cc`): the app must
+hold no store or lock open there when it leaves the screen (the engine's
+reads and sends take theirs for the moment of the operation, and the pause
+above ends the rest within its budget). A send whose message dial is
+under way keeps its session store open across the dial (an SQLite store
+in write ahead mode, which holds a shared lock on its memory file while
+it is open); the pause waits for such a send to end, and whether iOS
+counts that lock at a suspension is to be seen on a device. And Apple writes that a packet tunnel is for a VPN's
+traffic (TN3120), so running Raven's node there is a known risk at review
+(section 11).
+
+The engine's part is tested on macOS with two processes on one profile
+(`the_app_is_a_client_of_the_node_keep_watch_runs`,
+`the_cli_starts_nothing_in_an_app_keep_watch_runs`,
+`the_apps_pause_keeps_to_its_budget_beside_a_slow_send`; the lab switch
+`RAVEN_LAB_NODE_ELSEWHERE=1`, debug builds only, stands in for `external`).
+
 ## 9. Building and testing
 
 ```sh
@@ -563,6 +741,10 @@ node stays paused, `node.resume`, and a direct delivery again.
 | Raven passphrase: the switch to the vault and back (a keychain in memory) | `raven_passphrase::tests` | the same tests (not run yet) | not yet |
 | Raven passphrase against the data-protection keychain (`cku` back after a remove, marker `ios-keychain`) | – | `on_ios_the_keys_move_between_the_keychain_and_the_vault` (not run yet) | not yet |
 | Lock v2 held while the embedded node is stopped (`lock.now`, then a locked start) | `lock_v2_embedded` | not yet | not yet |
+| Keep watch: an app's engine as the client of the node another process runs (the socket file served beside in process and bound again, a start refused in Keep watch's words, a stop left, a send that waits for that node) | `the_app_is_a_client_of_the_node_keep_watch_runs` | not yet | the iPhone app's lab build on two iPhones (iOS 26 and 27), 2026-11-20: the app as the client showed the messages that came while it was closed and sent 3 (delivered) |
+| Keep watch: the app's pause and resume beside that node (its sends held, its watcher ended), its own `network.path`, the CLI's own starts in its engine (none starts a program or touches the socket file) | `the_app_is_a_client_of_the_node_keep_watch_runs`, `the_cli_starts_nothing_in_an_app_keep_watch_runs` | not yet | not yet |
+| Keep watch: the node in the tunnel with the app closed or suspended | – | – | the same lab build, 2026-11-20: Tor ready in 16 to 26 s, the tunnel at 11 to 12 MB of its 50 MB, 10 of 10 messages came with the app closed and 10 of 10 with it suspended |
+| Keep watch: the socket in an app group's folder, the shared keychain access group | `ipc::tests::an_app_groups_profile_has_its_socket_in_the_groups_folder`, `apple_keychain::access_group_tests` (the rules; the iOS code is compiled for iOS and checked there) | not yet | the same lab build: one socket file across the app's and the tunnel's sandboxes, and the tunnel opened the keys the app made |
 | `RavenClient.xcframework` (release) linked by Xcode's clang into a C program: new identity in the Keychain, node started, paused, mail check, resumed, stopped | – | `simulator_smoke.sh` | not yet |
 | netwatch reading the interfaces itself, the app's `network.path` report read at once, a new start forgetting the last one's failures | `netwatch::tests::polled_readings_tell_what_came_and_went`, `the_apps_report_is_read_at_once_and_a_new_kind_is_a_route_move`, `outbox::tests::a_new_life_is_taken_once_by_the_next_worker` (injected readings: the iOS branch itself is compiled for iOS only) | not yet | not yet |
 | Local Network permission, background refresh, file protection, App Store signing | – | – | not yet |
@@ -612,6 +794,11 @@ Open decisions:
 2. **The iOS profile binding** (section 4) changes what an iOS profile's
    keys and sealed files are bound to; a review of it before the first
    release.
+3. **Keep watch at review** (section 8.2). An app with a VPN must come from
+   an organization's developer account (App Review guideline 5.4), and
+   Apple writes that a packet tunnel is for a VPN's traffic (TN3120), while
+   Keep watch runs Raven's node there and carries no traffic. TestFlight
+   first.
 
 Decided (2026-10-30): Arti's `exit(1)` is patched into "Tor off ...
 update Raven" (section 6); Tor runs on mobile data by default, with the

@@ -22,6 +22,11 @@
 //! A short mail check while A's node runs bounds only its own wait: a fetch
 //! from a mail friend that takes longer goes on and brings the mail.
 //!
+//! Keep watch: the node of one engine answers on its profile's socket file
+//! too, and another process on that profile (the iPhone app beside its
+//! tunnel) is only its client: its pause and resume, and the CLI's own
+//! starts inside it, leave that node alone.
+//!
 //! `tor_in_process_bootstraps` (ignored: it needs the Tor network) runs
 //! real Arti in an engine's process until Tor is ready.
 
@@ -31,7 +36,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -663,6 +668,26 @@ fn message(a: &Peer, friend: &Peer, id: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The message `id` to `friend` once its state is one of `ends`, read from
+/// `messages.history` alone: no poll, so the engine's watcher does not run
+/// (what makes it go is the engine's own doing).
+fn history_state(a: &Peer, friend: &Peer, id: &str, ends: &[&str], limit: Duration) -> Value {
+    let deadline = Instant::now() + limit;
+    loop {
+        let m = message(a, friend, id);
+        if ends.contains(&m["state"].as_str().unwrap_or("")) {
+            return m;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: {id} stayed {m}\n{}",
+            a.name,
+            a.log()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// The iPhone app leaves the foreground with a send still queued (audit
 /// T4): the send's turn comes while `node.pause` holds the node. It is not
 /// refused ("Not sent" with PAUSED in its details, nothing dialled): it
@@ -974,6 +999,8 @@ fn mail_check_beside_a_send_and_a_pause() {
 struct SlowLink {
     addr: String,
     stop: Arc<AtomicBool>,
+    /// How many connections it took so far.
+    taken: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -985,11 +1012,14 @@ impl SlowLink {
         let to: SocketAddr = to.parse().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&taken);
         let thread = std::thread::spawn(move || {
             let mut links = Vec::new();
             while !stopped.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((near, _)) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
                         let stopped = Arc::clone(&stopped);
                         links.push(std::thread::spawn(move || {
                             carry(near, to, delay, &stopped);
@@ -1005,7 +1035,22 @@ impl SlowLink {
         SlowLink {
             addr,
             stop,
+            taken,
             thread: Some(thread),
+        }
+    }
+
+    /// How many connections it took so far.
+    fn links(&self) -> usize {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    /// Waits until it took `n` connections in all (at most `within`).
+    fn wait_links(&self, n: usize, within: Duration) {
+        let until = Instant::now() + within;
+        while self.links() < n {
+            assert!(Instant::now() < until, "{} links of {n}", self.links());
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -1415,6 +1460,594 @@ fn answer_to(dir: &Path, request: &[u8]) -> raven_core::ipc::IpcResponse {
     frame.resize(4 + n, 0);
     asked.read_exact(&mut frame[4..]).expect("its whole answer");
     raven_core::decode_response(&frame).unwrap()
+}
+
+/// Keep watch (docs/IOS.md): the profile's one node runs in the iPhone
+/// app's tunnel, in process and on the profile's socket file
+/// (`RAVEN_NODE_SERVES_SOCKET=1`), and the app's engine, another program on
+/// the same profile, is only its client (`RAVEN_NODE_MODE=external` on iOS;
+/// on this computer the lab switch [`raven_client::NODE_ELSEWHERE_LAB`]).
+/// The app sees that node, a message goes each way through it, and the
+/// app's start and stop leave it alone. The app's pause (it goes to the
+/// background) leaves that node running, holds the app's own sends until
+/// its resume (which lets them go in the order they were written, with no
+/// poll), refuses a start and stops the app's own watcher (a message that
+/// comes meanwhile tells the app nothing until the resume); the app tells
+/// its own engine which network it is on.
+/// Its socket file is bound again when its path goes. With the tunnel's
+/// node stopped the app starts none of its own: its stop says nothing runs,
+/// a start is refused in Keep watch's words, and a message written
+/// meanwhile waits (Sending) and goes once the tunnel's node runs again.
+#[test]
+fn the_app_is_a_client_of_the_node_keep_watch_runs() {
+    in_own_process("keep_watch_client");
+}
+
+#[test]
+#[ignore = "run in a process of its own by the_app_is_a_client_of_the_node_keep_watch_runs"]
+fn keep_watch_client() {
+    if !own_process("keep_watch_client") {
+        return;
+    }
+    embedded_env();
+    std::env::set_var("RAVEN_LAB_TEST_A", "1");
+    std::env::set_var("RAVEN_LAB_TOR", "0");
+    std::env::remove_var("RAVEN_LAB_TOR_LOOPBACK");
+    let root = common::short_dir();
+    let dir = |n: &str| root.path().join(n);
+    let b = Peer::new("B", dir("b"), Box::new(Remote::spawn(&dir("b"), &[])));
+    // The tunnel: an engine whose node answers on the socket file too.
+    let remote = Remote::spawn(&dir("a"), &[(raven_client::SERVES_SOCKET_ENV, "1")]);
+    let tunnel_pid = remote.child.id();
+    let tunnel = Peer::new("A tunnel", dir("a"), Box::new(remote));
+    tunnel.befriend(&b);
+    b.befriend(&tunnel);
+    let (la, lb) = (tunnel.start(), b.start());
+    tunnel.set_lan(&b, &lb);
+    b.set_lan(&tunnel, &la);
+    let sock = raven_core::ipc::default_socket_path(&dir("a"));
+    assert!(sock.exists(), "no socket file\n{}", tunnel.log());
+    // An embedded node that serves no file leaves none.
+    assert!(!raven_core::ipc::default_socket_path(&dir("b")).exists());
+    // Its log says so, and never where the file is.
+    let log = tunnel.log();
+    assert!(
+        log.contains("raven-node ipc: listening in process and on the profile's socket file"),
+        "{log}"
+    );
+    assert!(!log.contains(&*sock.to_string_lossy()), "{log}");
+
+    // The app: the same profile, a client only.
+    let mut app = Peer {
+        name: "A app".into(),
+        path: dir("a"),
+        engine: Box::new(Remote::spawn(
+            &dir("a"),
+            &[
+                (raven_client::NODE_MODE_ENV, "process"),
+                (raven_client::NODE_ELSEWHERE_LAB, "1"),
+            ],
+        )),
+        me: Value::Null,
+    };
+    app.me = app.ok("identity.me", json!({}));
+    assert_eq!(app.address(), tunnel.address());
+    let st = app.ok("node.status", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+    assert!(st["embedded"].is_null(), "{st}");
+    // Its start finds the tunnel's node: nothing is started.
+    let st = app.ok("node.start", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+    assert_eq!(st["started_by_app"], false, "{st}");
+
+    // A message each way, through the tunnel's node.
+    let id = app.send(&b, "from the app through Keep watch");
+    let m = app.wait_state(&b, &id, &["delivered", "failed"], Duration::from_secs(90));
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    b.wait_incoming(
+        &tunnel,
+        "from the app through Keep watch",
+        Duration::from_secs(30),
+    );
+    b.send(&tunnel, "to the app through Keep watch");
+    app.wait_incoming(&b, "to the app through Keep watch", Duration::from_secs(60));
+    // The app's send notes are in the profile's service log beside the
+    // tunnel's lines (an iPhone app keeps no stdout or stderr), marked as
+    // the app's, in counts and words only: no friend's address or key.
+    let log = tunnel.log();
+    assert!(
+        log.contains("raven-client send: contact #")
+            && log.contains("(the app's tag), engine: a send asked"),
+        "{log}"
+    );
+    assert!(!log.contains(&b.address()), "{log}");
+
+    // The app goes to the background: the tunnel's node runs on, and only
+    // the app's own work pauses (iOS suspends it with nothing of it halfway
+    // through the profile's files). Messages written meanwhile wait
+    // (Sending) and go at the resume, in the order they were written.
+    let st = app.ok("node.pause", json!({}));
+    assert_eq!(st["was_running"], true, "{st}");
+    assert_eq!(st["nearby"], "stopped", "{st}");
+    assert!(st["note"].is_null(), "{st}");
+    assert_eq!(tunnel.ok("node.status", json!({}))["running"], true);
+    // A start meanwhile is refused (the resume ends the pause), and no
+    // typing warm-up is made.
+    let refused = app.err("node.start", json!({}));
+    assert_eq!(refused["code"], "NODE_NOT_RUNNING", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Raven is in the background.")),
+        "{refused}"
+    );
+    let warm = app.ok(
+        "contacts.warm",
+        json!({"address": b.address(), "why": "typing"}),
+    );
+    assert_eq!(warm["why"], "paused", "{warm}");
+    let background: Vec<String> = (1..=3)
+        .map(|i| format!("written as the app went to the background {i}"))
+        .collect();
+    let held: Vec<String> = background.iter().map(|t| app.send(&b, t)).collect();
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        // A poll starts no watcher while paused.
+        app.ok("events.poll", json!({"after_seq": 0}));
+        for id in &held {
+            let m = message(&app, &b, id);
+            assert_eq!(m["state"], "sending", "{m}\n{}", tunnel.log());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    for text in &background {
+        assert!(!b.has_incoming(&tunnel, text), "{text}");
+    }
+    // A message that comes meanwhile is the tunnel's: nothing of the app
+    // looks (no watcher runs; only polls are made here), so no event.
+    const CAME: &str = "came while the app was in the background";
+    let seq = app.ok("events.poll", json!({"after_seq": 0}))["seq"]
+        .as_u64()
+        .unwrap();
+    b.send(&tunnel, CAME);
+    tunnel.wait_incoming(&b, CAME, Duration::from_secs(60));
+    let told = |batch: &Value| {
+        batch["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "incoming" && e["message"]["text"] == CAME)
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        let batch = app.ok("events.poll", json!({"after_seq": seq}));
+        assert!(!told(&batch), "an event while paused: {batch}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // The resume lets them go at once, with nobody polling (only the
+    // history is read): each is delivered, and B's chat shows them in the
+    // order they were written.
+    let st = app.ok("node.resume", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+    for id in &held {
+        let m = history_state(
+            &app,
+            &b,
+            id,
+            &["delivered", "failed"],
+            Duration::from_secs(90),
+        );
+        assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    }
+    for text in &background {
+        b.wait_incoming(&tunnel, text, Duration::from_secs(30));
+    }
+    let history = b.ok(
+        "messages.history",
+        json!({"address": tunnel.address(), "limit": 50}),
+    );
+    let shown: Vec<String> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["direction"] == "in")
+        .filter_map(|m| m["text"].as_str())
+        .filter(|t| t.starts_with("written as the app went to the background"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(shown, background, "B's chat: another order, or one twice");
+    // What came meanwhile is told now.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let batch = app.ok("events.poll", json!({"after_seq": seq}));
+        if told(&batch) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never told: {batch}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // The app's watcher runs again: a message that comes now is told with
+    // nothing but polls (no history read looks for it).
+    const AFTER: &str = "came after the app was opened again";
+    let seq = app.ok("events.poll", json!({"after_seq": 0}))["seq"]
+        .as_u64()
+        .unwrap();
+    b.send(&tunnel, AFTER);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let batch = app.ok("events.poll", json!({"after_seq": seq}));
+        let told_after = batch["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "incoming" && e["message"]["text"] == AFTER);
+        if told_after {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not told: the watcher did not run again\n{}",
+            tunnel.log()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    // The app numbers its trips to the background and back (`seq`), as
+    // its calls run side by side: a pause that comes after a later resume
+    // changes nothing, nor does a resume that comes after a later pause.
+    let st = app.ok("node.resume", json!({"seq": 6}));
+    assert!(st["stale"].is_null(), "{st}");
+    let st = app.ok("node.pause", json!({"seq": 5}));
+    assert_eq!(st["stale"], true, "{st}");
+    let st = app.ok("node.start", json!({}));
+    assert_eq!(st["pid"], tunnel_pid, "the app is not paused: {st}");
+    let st = app.ok("node.pause", json!({"seq": 7}));
+    assert!(st["stale"].is_null(), "{st}");
+    let st = app.ok("node.resume", json!({"seq": 7}));
+    assert_eq!(st["stale"], true, "{st}");
+    let refused = app.err("node.start", json!({}));
+    assert_eq!(
+        refused["code"], "NODE_NOT_RUNNING",
+        "still paused: {refused}"
+    );
+    let st = app.ok("node.resume", json!({"seq": 8}));
+    assert!(st["stale"].is_null(), "{st}");
+    let st = app.ok("node.start", json!({}));
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+
+    // The app says which network it is on (a typing warm-up asks it); on
+    // mobile data none is made unless it was turned on.
+    let path = app.ok("network.path", json!({"type": "cellular"}));
+    assert_eq!(path["path"], "cellular", "{path}");
+    let settings = app.ok("settings.get", json!({}));
+    assert_eq!(settings["typing_warm_on_mobile_data"], false, "{settings}");
+    let warm = app.ok(
+        "contacts.warm",
+        json!({"address": b.address(), "why": "typing"}),
+    );
+    assert_eq!(warm["why"], "mobile_data", "{warm}");
+    app.ok("network.path", json!({"type": "wifi"}));
+
+    // The app's stop leaves the tunnel's node running.
+    let st = app.ok("node.stop", json!({}));
+    assert_eq!(st["stop"], "managed", "{st}");
+    assert!(
+        st["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Keep watch")),
+        "{st}"
+    );
+    assert_eq!(tunnel.ok("node.status", json!({}))["running"], true);
+
+    // The socket file's path goes (a cleanup that took it for stale): the
+    // node binds it again within its watch, and the app reaches it.
+    std::fs::remove_file(&sock).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "not bound again\n{}",
+            tunnel.log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        tunnel
+            .log()
+            .contains("raven-node ipc: socket file bound again"),
+        "{}",
+        tunnel.log()
+    );
+    assert_eq!(app.ok("node.status", json!({}))["running"], true);
+
+    // The tunnel stops its node: the app sees it stopped and starts none.
+    tunnel.ok("node.stop", json!({}));
+    assert_eq!(app.ok("node.status", json!({}))["running"], false);
+    // The app's stop then says so, and why nothing of its own ran.
+    let st = app.ok("node.stop", json!({}));
+    assert_eq!(st["stop"], "not_running", "{st}");
+    assert!(
+        st["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Keep watch") && n.contains("does not run now")),
+        "{st}"
+    );
+    let refused = app.err("node.start", json!({}));
+    assert_eq!(refused["code"], "NODE_NOT_RUNNING", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Raven is waiting for Keep watch.")),
+        "{refused}"
+    );
+    // A message written now waits for it: Sending, not refused.
+    let waiting = app.send(&b, "written while Keep watch was starting");
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        // Polling keeps the app's watcher looking.
+        app.ok("events.poll", json!({"after_seq": 0}));
+        let m = message(&app, &b, &waiting);
+        assert_eq!(m["state"], "sending", "{m}\n{}", tunnel.log());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(!b.has_incoming(&tunnel, "written while Keep watch was starting"));
+    // The tunnel's node runs again (its socket file left by the stop is
+    // replaced): the app's watcher lets the message go.
+    let la = tunnel.start();
+    b.set_lan(&tunnel, &la);
+    let m = app.wait_state(
+        &b,
+        &waiting,
+        &["delivered", "failed"],
+        Duration::from_secs(90),
+    );
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    b.wait_incoming(
+        &tunnel,
+        "written while Keep watch was starting",
+        Duration::from_secs(30),
+    );
+    let st = app.ok("node.status", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+}
+
+/// Keep watch's pause comes while a send of the app is under way to a
+/// friend reached over a link that takes 3 s to come up (a Tor dial takes
+/// its time). A send that still looks at the friend holds nothing (its
+/// questions go over the profile's socket), so the pause does not wait for
+/// it; the send waits in the CLI's send after its look, before its next
+/// store work (iOS suspends the app with nothing of it halfway through the
+/// profile's files), so nothing reaches the friend while the app is in the
+/// background, and at the resume it goes. A send whose message is under
+/// way goes on: the pause keeps to its budget and says a message was still
+/// being sent.
+#[test]
+fn the_apps_pause_keeps_to_its_budget_beside_a_slow_send() {
+    in_own_process("keep_watch_pause_beside_a_slow_send");
+}
+
+#[test]
+#[ignore = "run in a process of its own by the_apps_pause_keeps_to_its_budget_beside_a_slow_send"]
+fn keep_watch_pause_beside_a_slow_send() {
+    if !own_process("keep_watch_pause_beside_a_slow_send") {
+        return;
+    }
+    embedded_env();
+    std::env::set_var("RAVEN_LAB_TEST_A", "1");
+    std::env::set_var("RAVEN_LAB_TOR", "0");
+    std::env::remove_var("RAVEN_LAB_TOR_LOOPBACK");
+    // Route hints (on in release builds since 2026-10) would teach A B's
+    // live LAN address beside the slow one, and the send would race both.
+    std::env::set_var("RAVEN_LAB_ROUTE_HINTS", "0");
+    let root = common::short_dir();
+    let dir = |n: &str| root.path().join(n);
+    let b = Peer::new("B", dir("b"), Box::new(Remote::spawn(&dir("b"), &[])));
+    let remote = Remote::spawn(&dir("a"), &[(raven_client::SERVES_SOCKET_ENV, "1")]);
+    let tunnel = Peer::new("A tunnel", dir("a"), Box::new(remote));
+    tunnel.befriend(&b);
+    b.befriend(&tunnel);
+    let (la, lb) = (tunnel.start(), b.start());
+    tunnel.set_lan(&b, &lb);
+    b.set_lan(&tunnel, &la);
+    let mut app = Peer {
+        name: "A app".into(),
+        path: dir("a"),
+        engine: Box::new(Remote::spawn(
+            &dir("a"),
+            &[
+                (raven_client::NODE_MODE_ENV, "process"),
+                (raven_client::NODE_ELSEWHERE_LAB, "1"),
+            ],
+        )),
+        me: Value::Null,
+    };
+    app.me = app.ok("identity.me", json!({}));
+    // A secure connection first, on the quick link.
+    let id = app.send(&b, "before the slow link");
+    let m = app.wait_state(&b, &id, &["delivered", "failed"], Duration::from_secs(90));
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+
+    // From now on B is reached over a link that takes 3 s to come up: a
+    // send's look at B takes that long, and so does its message (a link of
+    // its own).
+    let slow = SlowLink::to(&lb, Duration::from_secs(3));
+    tunnel.set_lan(&b, &slow.addr);
+    app.set_lan(&b, &slow.addr);
+
+    // The pause comes while the send looks at B.
+    const LOOKING: &str = "looking at its friend as the app went to the background";
+    let links = slow.links();
+    let id = app.send(&b, LOOKING);
+    slow.wait_links(links + 1, Duration::from_secs(20));
+    let began = Instant::now();
+    let st = app.ok("node.pause", json!({"budget_ms": 1000}));
+    let took = began.elapsed();
+    assert!(
+        took < Duration::from_millis(900),
+        "the pause waited for the look: {took:?}: {st}"
+    );
+    assert_eq!(st["was_running"], true, "{st}");
+    assert!(st["note"].is_null(), "{st}");
+    // Its look ends 3 s after it began; its message would reach B 3 s
+    // later. Nothing does while the app is in the background.
+    let until = Instant::now() + Duration::from_secs(9);
+    while Instant::now() < until {
+        assert!(
+            !b.has_incoming(&tunnel, LOOKING),
+            "sent while the app was in the background\n{}",
+            tunnel.log()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let m = message(&app, &b, &id);
+    assert_eq!(m["state"], "sending", "{m}");
+    // A budget past the largest is refused.
+    let too_long = app.err("node.pause", json!({"budget_ms": 20_001}));
+    assert_eq!(too_long["code"], "BAD_REQUEST", "{too_long}");
+    let st = app.ok("node.resume", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    let m = history_state(
+        &app,
+        &b,
+        &id,
+        &["delivered", "failed"],
+        Duration::from_secs(90),
+    );
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    b.wait_incoming(&tunnel, LOOKING, Duration::from_secs(30));
+    // The CLI's own notes of that send come through the engine's sink into
+    // the profile's service log, as the app's: it waited for the resume,
+    // and looked at B again (what it saw may be from before a suspension).
+    // Each is a whole line beside the tunnel's own.
+    let log = tunnel.log();
+    for said in [
+        "send waits: Raven is in the background",
+        "looks again: Raven was in the background meanwhile",
+    ] {
+        assert!(
+            log.contains(&format!("(the app's tag), {said}")),
+            "{said}\n{log}"
+        );
+    }
+    for line in log.lines().filter(|l| l.contains("raven-client send:")) {
+        assert!(
+            line.split_once(' ').is_some_and(|(stamp, rest)| {
+                stamp.ends_with('Z') && rest.starts_with("raven-client send: contact #")
+            }),
+            "{line}"
+        );
+    }
+
+    // The pause comes while the send's message is under way: its second
+    // link, after the look's, is coming up.
+    const SENDING: &str = "on its way as the app went to the background";
+    let links = slow.links();
+    let id = app.send(&b, SENDING);
+    slow.wait_links(links + 2, Duration::from_secs(30));
+    let began = Instant::now();
+    let st = app.ok("node.pause", json!({"budget_ms": 1000}));
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+        "the pause took {took:?}: {st}"
+    );
+    assert!(
+        st["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("still being sent")),
+        "{st}\nthe message: {}\nB has it: {}\n{}",
+        message(&app, &b, &id),
+        b.has_incoming(&tunnel, SENDING),
+        tunnel.log()
+    );
+    // It goes on: the friend has it, and the app shows it at the resume.
+    b.wait_incoming(&tunnel, SENDING, Duration::from_secs(30));
+    let st = app.ok("node.resume", json!({}));
+    assert_eq!(st["running"], true, "{st}");
+    let m = history_state(
+        &app,
+        &b,
+        &id,
+        &["delivered", "failed"],
+        Duration::from_secs(90),
+    );
+    assert_eq!(m["state"], "delivered", "{m}\n{}", tunnel.log());
+    drop(slow);
+}
+
+/// Keep watch: the CLI's own start inside the app's engine (ash's
+/// `ensure_node`, as a send, a retry or `raven listen` makes it) uses the
+/// tunnel's node while it runs, as a node this caller did not start, and
+/// refuses in Keep watch's words while it does not: it starts no program
+/// and leaves the tunnel's socket file and lock alone, so the tunnel's node
+/// starts again as before.
+#[test]
+fn the_cli_starts_nothing_in_an_app_keep_watch_runs() {
+    in_own_process("keep_watch_cli_start");
+}
+
+#[test]
+#[ignore = "run in a process of its own by the_cli_starts_nothing_in_an_app_keep_watch_runs"]
+fn keep_watch_cli_start() {
+    use ash_engine::engine::{ensure_node, NodeSlot};
+
+    if !own_process("keep_watch_cli_start") {
+        return;
+    }
+    embedded_env();
+    std::env::set_var("RAVEN_LAB_TEST_A", "1");
+    std::env::set_var("RAVEN_LAB_TOR", "0");
+    std::env::remove_var("RAVEN_LAB_TOR_LOOPBACK");
+    let root = common::short_dir();
+    let dir = root.path().join("a");
+    // The tunnel, started while this process's switches are still those of
+    // an embedded engine (a peer process takes them at its start).
+    let remote = Remote::spawn(&dir, &[(raven_client::SERVES_SOCKET_ENV, "1")]);
+    let tunnel_pid = remote.child.id();
+    let tunnel = Peer::new("A tunnel", dir.clone(), Box::new(remote));
+    tunnel.start();
+    let sock = raven_core::ipc::default_socket_path(&dir);
+    assert!(sock.exists(), "no socket file\n{}", tunnel.log());
+
+    // This process: the app on the same profile, a client only. Its engine
+    // points the CLI's starts here at the tunnel's node.
+    std::env::set_var(raven_client::NODE_MODE_ENV, "process");
+    std::env::set_var(raven_client::NODE_ELSEWHERE_LAB, "1");
+    let mut app = Peer {
+        name: "A app".into(),
+        path: dir.clone(),
+        engine: Box::new(Client::with_data_dir(&dir)),
+        me: Value::Null,
+    };
+    app.me = app.ok("identity.me", json!({}));
+    let st = app.ok("node.status", json!({}));
+    assert_eq!(st["pid"], tunnel_pid, "{st}");
+    let program = Path::new("/nonexistent/raven-node");
+    let slot = NodeSlot::new();
+    // Running: used as it is, and not as a node this caller started.
+    assert_eq!(ensure_node(&dir, program, "127.0.0.1:0", &slot), Ok(None));
+
+    // Stopped: refused in Keep watch's words; the socket file the stop
+    // left is where it was, and no node runs.
+    tunnel.ok("node.stop", json!({}));
+    let left = sock.exists();
+    let refused = ensure_node(&dir, program, "127.0.0.1:0", &slot).unwrap_err();
+    assert!(
+        refused.contains("raven-node runs in Keep watch on this device"),
+        "{refused}"
+    );
+    assert_eq!(sock.exists(), left, "the socket file was touched");
+    assert_eq!(app.ok("node.status", json!({}))["running"], false);
+
+    // The tunnel's node starts again as before, and is used again.
+    tunnel.start();
+    assert!(sock.exists(), "no socket file\n{}", tunnel.log());
+    assert_eq!(ensure_node(&dir, program, "127.0.0.1:0", &slot), Ok(None));
+    assert_eq!(app.ok("node.status", json!({}))["pid"], tunnel_pid);
 }
 
 /// Real Arti inside an engine's process (feature `tor-embedded`) until Tor

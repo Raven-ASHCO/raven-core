@@ -2260,11 +2260,43 @@ fn short_socket_path(base: &std::path::Path) -> Option<std::path::PathBuf> {
         let path = dir.join(&name);
         (path.as_os_str().len() <= UNIX_SOCKET_PATH_MAX).then_some(path)
     };
+    // iOS, Keep watch: a profile in an app group's folder is opened by the
+    // app and by its tunnel, two programs with no temporary folder in
+    // common; the folder of the group itself is the one both reach, and the
+    // only one. The system's sandbox keeps every program outside the group
+    // out of it (all apps run as the same account there, so an owner check
+    // would say nothing). That folder's path takes 83 of the 103 bytes on a
+    // device, so the socket's name there is a short one
+    // ([`app_group_socket_name`]).
+    #[cfg(target_os = "ios")]
+    if let Some(path) = app_group_root(base)
+        .map(|root| root.join(app_group_socket_name(&digest)))
+        .filter(|path| path.as_os_str().len() <= UNIX_SOCKET_PATH_MAX)
+    {
+        return Some(path);
+    }
     // Review IPC-2: a folder no other account can make or fill comes first;
     // the shared `/tmp` one is made only when there is none.
     per_user_socket_dir(current_euid())
         .and_then(fits)
         .or_else(|| private_short_socket_dir().and_then(fits))
+}
+
+// The folder of the iOS app group that a profile (`normalized_data_dir`'s
+// spelling) lies in, and a container's name (`crate::paths`, where the
+// profile's binding uses them too).
+#[cfg(all(unix, any(test, target_os = "ios")))]
+use crate::paths::app_group_root;
+#[cfg(all(unix, test))]
+use crate::paths::is_container_uuid;
+
+/// The socket's name in an app group's folder: `rn-` and the first 5 bytes of
+/// the profile's digest in hex, 18 characters (`/private/var/mobile/Containers
+/// /Shared/AppGroup/<UUID>/` is 84 bytes, so the whole path is 102 of the 103
+/// `sun_path` takes). Five bytes keep the few profiles of one app apart.
+#[cfg(all(unix, any(test, target_os = "ios")))]
+fn app_group_socket_name(digest: &[u8]) -> String {
+    format!("rn-{}.sock", hex::encode(&digest[..5]))
 }
 
 /// The folder this OS keeps for one user alone, when it is owner only
@@ -5571,6 +5603,43 @@ mod tests {
         std::fs::create_dir_all(&future_real).unwrap();
         assert_eq!(default_socket_path(&future_via_link), before);
         assert_eq!(default_socket_path(&future_real), before);
+    }
+
+    /// Keep watch (iOS): a profile in an app group's folder, which the app and
+    /// its tunnel both open, has its socket in that folder, the one place both
+    /// reach, under a name short enough for a device's path.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_groups_profile_has_its_socket_in_the_groups_folder() {
+        use std::path::{Path, PathBuf};
+        let uuid = "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9";
+        let root = format!("/private/var/mobile/Containers/Shared/AppGroup/{uuid}");
+        let profile = PathBuf::from(format!("{root}/Library/Raven/p"));
+        assert_eq!(app_group_root(&profile), Some(PathBuf::from(&root)));
+        assert_eq!(app_group_root(Path::new(&root)), Some(PathBuf::from(&root)));
+        // The simulator's group folders have the same end.
+        let simulator = format!(
+            "/Users/x/Library/Developer/CoreSimulator/Devices/{uuid}/data/Containers/Shared/\
+             AppGroup/{uuid}/Library/p"
+        );
+        assert!(app_group_root(Path::new(&simulator)).is_some());
+        // An app's own container, a name that is no UUID, no name: no group.
+        for other in [
+            format!("/private/var/mobile/Containers/Data/Application/{uuid}/Library/Raven"),
+            "/private/var/mobile/Containers/Shared/AppGroup/not-a-uuid/Library".to_owned(),
+            "/private/var/mobile/Containers/Shared/AppGroup".to_owned(),
+            format!("/private/var/mobile/Containers/Shared/{uuid}/Library"),
+        ] {
+            assert_eq!(app_group_root(Path::new(&other)), None, "{other}");
+        }
+        assert!(!is_container_uuid("0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F"));
+        assert!(!is_container_uuid("0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8FG"));
+        // The name: 18 characters, so that a device's path takes 102 bytes.
+        let name = app_group_socket_name(&[0xab; 32]);
+        assert_eq!(name, "rn-ababababab.sock");
+        let path = PathBuf::from(&root).join(&name);
+        assert_eq!(path.as_os_str().len(), 102);
+        assert!(path.as_os_str().len() <= UNIX_SOCKET_PATH_MAX);
     }
 
     /// A relative data dir resolves against the working directory (read, never

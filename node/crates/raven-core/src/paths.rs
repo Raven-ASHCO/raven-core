@@ -241,19 +241,128 @@ fn nonempty(p: Option<PathBuf>) -> Option<PathBuf> {
 /// prefix. iOS moves an app's container to a new path when the app is
 /// reinstalled or updated, and a binding to the absolute path would then
 /// make the profile unreadable; inside the container the profile keeps its
-/// place. Outside the container (no app does that): the canonical path.
+/// place. A profile in an app group's folder (Keep watch: the folder the
+/// app shares with its tunnel, [`app_group_root`]) is bound the same way to
+/// its path below that folder: the app and its tunnel, two programs with
+/// two containers, bind it alike, and a profile moved from the app's
+/// container to the same place below the group's folder keeps its binding,
+/// so the move changes no key and no sealed file (`crate::profile_move`).
+/// Anywhere else (no app does that): the canonical path.
 pub fn profile_binding_path(data_dir: &Path) -> PathBuf {
     let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     #[cfg(target_os = "ios")]
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| std::fs::canonicalize(home).ok())
     {
-        if let Ok(inside) = canonical.strip_prefix(&home) {
-            return Path::new("ios-app-container").join(inside);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| std::fs::canonicalize(home).ok());
+        if let Some(bound) = container_binding(&canonical, home.as_deref()) {
+            return bound;
+        }
+    }
+    #[cfg(all(test, unix, not(target_os = "ios")))]
+    if let Some(home) = IOS_LIKE_HOME.with(|home| home.borrow().clone()) {
+        if let Some(bound) = container_binding(&canonical, Some(&home)) {
+            return bound;
         }
     }
     canonical
+}
+
+/// The prefix of an iOS binding ([`profile_binding_path`]).
+#[cfg(any(test, target_os = "ios"))]
+const IOS_CONTAINER_BINDING: &str = "ios-app-container";
+
+/// iOS's binding of the canonical path `canonical` ([`profile_binding_path`]):
+/// its path below `home` (the program's container), else below the app
+/// group's folder it lies in, under [`IOS_CONTAINER_BINDING`]. `None`: in
+/// neither.
+#[cfg(any(test, target_os = "ios"))]
+fn container_binding(canonical: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(inside) = home.and_then(|home| canonical.strip_prefix(home).ok()) {
+        return Some(Path::new(IOS_CONTAINER_BINDING).join(inside));
+    }
+    let root = app_group_root(canonical)?;
+    let inside = canonical.strip_prefix(&root).ok()?;
+    Some(Path::new(IOS_CONTAINER_BINDING).join(inside))
+}
+
+// Desktop tests of what iOS does (`crate::profile_move`): while set, on this
+// thread only, [`profile_binding_path`] binds as iOS would with this folder
+// as the program's container. Never set outside a test.
+#[cfg(all(test, unix, not(target_os = "ios")))]
+thread_local! {
+    static IOS_LIKE_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets (or, with `None`, clears) [`IOS_LIKE_HOME`] for this thread.
+#[cfg(all(test, unix, not(target_os = "ios")))]
+pub(crate) fn bind_as_ios_for_test(home: Option<&Path>) {
+    IOS_LIKE_HOME.with(|h| *h.borrow_mut() = home.map(Path::to_path_buf));
+}
+
+/// Whether the profile folder `data_dir` lies in an iOS app group's folder
+/// (the one the app shares with its tunnel): such a profile binds as the
+/// app's own one at the same place below its container
+/// ([`profile_binding_path`]), so it is only ever put there by a move
+/// (`crate::profile_move`), never made there. Desktop tests of this crate:
+/// while [`bind_as_ios_for_test`] is set.
+pub fn in_ios_app_group(data_dir: &Path) -> bool {
+    ios_app_group_root(data_dir).is_some()
+}
+
+/// The app group's folder that the profile folder `data_dir` lies in, on
+/// iOS ([`in_ios_app_group`]); `None` for any other profile, and always off
+/// iOS.
+pub fn ios_app_group_root(data_dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "ios")]
+    {
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        app_group_root(&canonical)
+    }
+    #[cfg(all(test, unix, not(target_os = "ios")))]
+    {
+        if IOS_LIKE_HOME.with(|home| home.borrow().is_none()) {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        app_group_root(&canonical)
+    }
+    #[cfg(not(any(target_os = "ios", all(test, unix))))]
+    {
+        let _ = data_dir;
+        None
+    }
+}
+
+/// The folder of the iOS app group that `base` lies in:
+/// `…/Containers/Shared/AppGroup/<UUID>`, the folder an app shares with its
+/// extensions (`FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`).
+/// `None` for any other path. `base` is a canonical path.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn app_group_root(base: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let parts: Vec<Component<'_>> = base.components().collect();
+    let names = |at: usize| parts.get(at).and_then(|c| c.as_os_str().to_str());
+    (0..parts.len()).find_map(|i| {
+        let group = names(i + 3)?;
+        let is_group = names(i) == Some("Containers")
+            && names(i + 1) == Some("Shared")
+            && names(i + 2) == Some("AppGroup")
+            && is_container_uuid(group);
+        is_group.then(|| parts[..=i + 3].iter().collect())
+    })
+}
+
+/// A container's name as iOS writes it: a UUID, `8-4-4-4-12` hex digits.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn is_container_uuid(name: &str) -> bool {
+    let groups: Vec<&str> = name.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Refuse the unresolved-profile placeholder before anything is created.
@@ -815,6 +924,90 @@ pub(crate) fn thread_holds_raven_lock() -> bool {
 /// How long [`DataDirLock::acquire`] waits for another holder.
 const DATA_DIR_LOCK_WAIT: Duration = Duration::from_secs(10);
 
+thread_local! {
+    /// The moment this thread's waits for a Raven cross-process lock end
+    /// ([`with_lock_deadline`]).
+    static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    /// The moment after which this thread takes no new Raven cross-process
+    /// lock ([`with_no_lock_after`]).
+    static NO_LOCK_AFTER: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with every Raven cross-process lock this thread waits for
+/// ([`DataDirLock`] and the chat-history locks) waiting until `until` at
+/// most: a lock another holder still keeps then is refused as after its own
+/// wait, so no wait of `f` for one goes past that moment. Waits only: a
+/// free lock is still taken (and held through its write), and a wait
+/// inside this process (a mutex) is not cut short.
+/// For Keep watch's pause of the iPhone app (docs/IOS.md 8.2),
+/// which keeps to the time the app gives it: iOS ends an app it suspends
+/// while the app holds a file lock in the app group's folder (0xdead10cc).
+/// A deadline inside another keeps the earlier one.
+pub fn with_lock_deadline<T>(until: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = LOCK_DEADLINE.try_with(|d| d.set(was));
+        }
+    }
+    let was = LOCK_DEADLINE.with(std::cell::Cell::get);
+    let _restore = Restore(was);
+    LOCK_DEADLINE.with(|d| d.set(Some(was.map_or(until, |was| was.min(until)))));
+    f()
+}
+
+/// Runs `f` with no new Raven cross-process lock ([`DataDirLock`] and the
+/// chat-history locks) taken by this thread after `after`: one asked for
+/// then is refused at once, even a free one (a deadline of
+/// [`with_lock_deadline`] that passed still lets a free lock be taken). A
+/// lock already held is kept through its write. For Keep watch's pause of
+/// the iPhone app (docs/IOS.md 8.2): a lock taken in the pause's last
+/// moments could still be held when iOS suspends the app (0xdead10cc). A
+/// moment inside another keeps the earlier one.
+pub fn with_no_lock_after<T>(after: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = NO_LOCK_AFTER.try_with(|d| d.set(was));
+        }
+    }
+    let was = NO_LOCK_AFTER.with(std::cell::Cell::get);
+    let _restore = Restore(was);
+    NO_LOCK_AFTER.with(|d| d.set(Some(was.map_or(after, |was| was.min(after)))));
+    f()
+}
+
+/// Why a lock is refused under [`with_no_lock_after`] once its moment passed.
+pub const NO_NEW_LOCK_TEXT: &str = "not taken this late in a pause of the app";
+
+/// The refusal of a lock this thread may no longer take
+/// ([`with_no_lock_after`]), if that moment passed.
+pub(crate) fn refuse_new_lock(what: &str) -> Result<(), String> {
+    let refused = NO_LOCK_AFTER
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten()
+        .is_some_and(|after| std::time::Instant::now() >= after);
+    if refused {
+        Err(format!("{what}: {NO_NEW_LOCK_TEXT}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// `wait`, or the time left where this thread runs under
+/// [`with_lock_deadline`] (none once it passed).
+pub(crate) fn lock_wait(wait: Duration) -> Duration {
+    match LOCK_DEADLINE.try_with(std::cell::Cell::get).ok().flatten() {
+        Some(until) => wait.min(until.saturating_duration_since(std::time::Instant::now())),
+        None => wait,
+    }
+}
+
 /// Why a lock is refused when SQLite would play a journal back into it
 /// ([`refuse_replayable_lock`]).
 const REPLAYABLE_LOCK: &str = "a SQLite journal or WAL file sits next to it and it is not empty, \
@@ -881,12 +1074,16 @@ impl DataDirLock {
         lock_file_name: &str,
         wait: Duration,
     ) -> Result<Self, String> {
+        // Not in a pause's last moments (`with_no_lock_after`).
+        refuse_new_lock(&format!("data-dir lock {lock_file_name}"))?;
         let path = data_dir.join(lock_file_name);
         // Before anything in the folder is created or changed (WINLIN-1).
         refuse_replayable_lock(&path, lock_file_name)?;
         // Creates/tightens the owner-only data dir, then a 0600 lock file.
         let connection = open_private_data_dir_sqlite(&path).map_err(|e| e.to_string())?;
-        connection.busy_timeout(wait).map_err(|e| e.to_string())?;
+        connection
+            .busy_timeout(lock_wait(wait))
+            .map_err(|e| e.to_string())?;
         connection
             .execute_batch("BEGIN EXCLUSIVE")
             .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
@@ -905,6 +1102,7 @@ impl DataDirLock {
         lock_file_name: &str,
         wait: Duration,
     ) -> Result<Option<Self>, String> {
+        refuse_new_lock(&format!("data-dir lock {lock_file_name}"))?;
         let path = data_dir.join(lock_file_name);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => {}
@@ -926,7 +1124,7 @@ impl DataDirLock {
             Err(e) => return Err(format!("data-dir lock {lock_file_name}: {e}")),
         };
         connection
-            .busy_timeout(wait)
+            .busy_timeout(lock_wait(wait))
             .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
         connection
             .execute_batch("BEGIN EXCLUSIVE")
@@ -1269,6 +1467,93 @@ mod tests {
         );
         let missing = dir.path().join("not-yet");
         assert_eq!(profile_binding_path(&missing), missing);
+    }
+
+    /// iOS's rule: a profile in the program's container and one in an app
+    /// group's folder at the same place below are bound alike (so the
+    /// profile move changes no key); the container wins where both could
+    /// apply; any other path is no iOS binding.
+    #[test]
+    fn a_profile_in_an_app_group_is_bound_to_its_place_in_the_group() {
+        let uuid = "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9";
+        let home = PathBuf::from(format!(
+            "/private/var/mobile/Containers/Data/Application/{uuid}"
+        ));
+        let group = format!("/private/var/mobile/Containers/Shared/AppGroup/{uuid}");
+        let place = "Library/Application Support/Raven";
+        let in_home = container_binding(&home.join(place), Some(&home)).unwrap();
+        let in_group = container_binding(&Path::new(&group).join(place), Some(&home)).unwrap();
+        assert_eq!(in_home, Path::new("ios-app-container").join(place));
+        assert_eq!(in_group, in_home);
+        // The tunnel's own container is another HOME: the group's profile is
+        // bound alike there too.
+        let tunnel = PathBuf::from(format!(
+            "/private/var/mobile/Containers/Data/PluginKitPlugin/{uuid}"
+        ));
+        assert_eq!(
+            container_binding(&Path::new(&group).join(place), Some(&tunnel)),
+            Some(in_home.clone())
+        );
+        // Another place below the group: another binding.
+        assert_ne!(
+            container_binding(&Path::new(&group).join("Library/watch-node/s"), Some(&home)),
+            Some(in_home.clone())
+        );
+        // The group's folder itself, and the container itself.
+        assert_eq!(
+            container_binding(Path::new(&group), None),
+            Some(PathBuf::from("ios-app-container"))
+        );
+        assert_eq!(
+            container_binding(&home, Some(&home)),
+            Some(PathBuf::from("ios-app-container"))
+        );
+        // Neither: no iOS binding (the canonical path is the binding).
+        for other in [
+            "/private/var/mobile/Containers/Shared/AppGroup/not-a-uuid/Library".to_owned(),
+            format!("/private/var/mobile/Containers/Data/Application/{uuid}x/Library"),
+            "/Users/x/raven".to_owned(),
+        ] {
+            assert_eq!(
+                container_binding(Path::new(&other), Some(&home)),
+                None,
+                "{other}"
+            );
+        }
+        assert_eq!(container_binding(Path::new("/Users/x/raven"), None), None);
+    }
+
+    /// The desktop tests' stand-in for iOS binds a test's own folders as iOS
+    /// would, on that thread only, and only while it is set.
+    #[cfg(all(unix, not(target_os = "ios")))]
+    #[test]
+    fn the_desktop_stand_in_for_ios_binds_as_ios_only_while_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("Containers/Data/Application/0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9");
+        let group = root.join("Containers/Shared/AppGroup/1A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9");
+        std::fs::create_dir_all(home.join("Library/p")).unwrap();
+        std::fs::create_dir_all(group.join("Library/p")).unwrap();
+        assert_eq!(
+            profile_binding_path(&group.join("Library/p")),
+            group.join("Library/p")
+        );
+        bind_as_ios_for_test(Some(&home));
+        let bound = Path::new("ios-app-container/Library/p");
+        assert_eq!(profile_binding_path(&home.join("Library/p")), bound);
+        assert_eq!(profile_binding_path(&group.join("Library/p")), bound);
+        let elsewhere = std::thread::spawn({
+            let group = group.clone();
+            move || profile_binding_path(&group.join("Library/p"))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(elsewhere, group.join("Library/p"));
+        bind_as_ios_for_test(None);
+        assert_eq!(
+            profile_binding_path(&home.join("Library/p")),
+            home.join("Library/p")
+        );
     }
 
     /// iOS: a profile inside the app's container is bound to its place in
@@ -1993,6 +2278,90 @@ mod tests {
         let waited = DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10));
         holder.join().unwrap();
         assert!(waited.is_ok(), "{:?}", waited.err());
+    }
+
+    /// Keep watch's pause keeps to its budget (docs/IOS.md 8.2): under a
+    /// deadline a lock another holder keeps is refused once the deadline
+    /// passed, whatever wait its taker asked for, and a deadline inside
+    /// another keeps the earlier. Outside it the thread waits as before.
+    #[test]
+    fn a_lock_wait_ends_at_the_threads_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = ".probe.lock.sqlite";
+        let held = DataDirLock::acquire(dir.path(), name).unwrap();
+        let began = std::time::Instant::now();
+        let refused = with_lock_deadline(began + Duration::from_millis(300), || {
+            DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10))
+        });
+        let took = began.elapsed();
+        assert!(refused.is_err(), "the lock was taken");
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        // The inner deadline is later: the outer one, which passed, holds.
+        let began = std::time::Instant::now();
+        let refused = with_lock_deadline(began, || {
+            with_lock_deadline(began + Duration::from_secs(10), || {
+                assert_eq!(lock_wait(Duration::from_secs(10)), Duration::ZERO);
+                DataDirLock::acquire_existing_within(dir.path(), name, Duration::from_secs(10))
+            })
+        });
+        assert!(refused.is_err(), "the lock was taken");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // The deadline ended with its call: the thread waits again as asked.
+        assert_eq!(lock_wait(Duration::from_secs(10)), Duration::from_secs(10));
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let waited = DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10));
+        holder.join().unwrap();
+        assert!(waited.is_ok(), "{:?}", waited.err());
+    }
+
+    /// Keep watch's pause, its last moments (docs/IOS.md 8.2): a lock this
+    /// thread asks for after its moment is refused at once, even a free
+    /// one, in its own words, and the history's too; one asked for before
+    /// it is taken; a moment inside another keeps the earlier. Outside it
+    /// the thread takes locks as before.
+    #[test]
+    fn no_new_lock_is_taken_after_the_threads_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = ".probe.lock.sqlite";
+        let now = std::time::Instant::now();
+        let later = now + Duration::from_secs(10);
+        let taken = with_no_lock_after(later, || DataDirLock::acquire(dir.path(), name).is_ok());
+        assert!(taken, "a lock asked for before its moment was refused");
+        let began = std::time::Instant::now();
+        let refused = with_no_lock_after(later, || {
+            with_no_lock_after(now, || DataDirLock::acquire(dir.path(), name))
+        });
+        let Err(text) = refused else {
+            panic!("a free lock was taken after its moment");
+        };
+        assert!(text.contains(NO_NEW_LOCK_TEXT), "{text}");
+        assert!(began.elapsed() < Duration::from_secs(1), "it waited");
+        let existing = with_no_lock_after(now, || {
+            DataDirLock::acquire_existing_within(dir.path(), name, Duration::from_secs(10))
+        });
+        assert!(
+            existing.is_err(),
+            "an existing lock was taken after its moment"
+        );
+        let history =
+            with_no_lock_after(now, || crate::chat_history::ChatHistory::load(dir.path()));
+        let Err(text) = history else {
+            panic!("the history was read after its moment");
+        };
+        assert!(text.to_string().contains(NO_NEW_LOCK_TEXT), "{text}");
+        // The moment ended with its call.
+        assert!(DataDirLock::acquire(dir.path(), name).is_ok());
+        assert!(crate::chat_history::ChatHistory::load(dir.path()).is_ok());
     }
 
     /// A holder that crashed leaves its journal beside the empty lock:

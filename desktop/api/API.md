@@ -531,6 +531,42 @@ version is too old for the Tor network; update Raven"); the node and the app kee
 Architecture, lifecycle and limits:
 [`docs/IOS.md`](../../docs/IOS.md).
 
+**Keep watch (iOS, lab).** The node can run in the app's tunnel instead, and the app's engine is
+then its client over the profile's socket file (docs/IOS.md section 8.2). The tunnel's engine
+runs with `RAVEN_NODE_SERVES_SOCKET=1` (its node answers on the socket file as well as in
+process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In that engine
+`NodeStatus` has the tunnel's `pid` and no `embedded`; `node.start` finds the tunnel's node, or
+answers `NODE_NOT_RUNNING` ("Raven is waiting for Keep watch. ...") when none runs; `node.stop`
+leaves it running with `stop: "managed"`, or answers `stop: "not_running"` with Keep watch's
+`note` when none runs; a send while it does not run is held back as above and goes when it runs
+again. `node.pause {nearby?, budget_ms?, seq?}` (the app goes to the background) leaves the
+tunnel's node running and pauses only the app's engine, within `budget_ms` (default 6000, at most
+20000; read by this engine only): no watcher runs and no pictures pass starts, a message to a
+friend meanwhile is held back until `node.resume` (behind the friend's older ones), a send under
+way that is still looking at the friend holds nothing and then waits inside the CLI's send before
+its next store work, `node.start` is refused (`NODE_NOT_RUNNING`, "Raven is in the background.
+..."), and the sends past that point, the pictures pass and the calls already under way (all but
+the pause itself, `app.info`, `events.poll`, `events.wait` and `verify.word_hint`) get the rest of
+the budget to end; the pause's own step that keeps messages on disk waits for no lock past the
+budget, and the engine's other short history work meanwhile (a held message kept, a message taken
+in) none past half a second before it, and takes none after that (a message asked for then is
+refused with `NODE_NOT_RUNNING`). A send whose look
+at the friend the pause came into looks again after the resume (one about to look waits first).
+A group message is handed to the
+tunnel's node as always. It answers `was_running` (as the tunnel's node answered first),
+`nearby: "stopped"` and a `note` when work was still under way at the end of the budget.
+`node.resume {seq?}` ends that pause (a pause still waiting stops waiting, as for a newer pause),
+lets the waiting and held sends go in the order they were written, and looks for the tunnel's node
+as `node.start` does. `seq` (read by this engine only) is the app's count of its trips to the
+background and back, since the engine runs calls side by side: a pause or a resume whose `seq` is
+not above the last one's came late, changes nothing and answers `stale: true` (the first `seq`
+counts, whatever it is). `network.path` sets the app
+engine's own network kind (typing warm-ups read it). `mail.check` answers `NOT_AVAILABLE_YET`.
+`RAVEN_KEYCHAIN_ACCESS_GROUP` (both engines: the app group's identifier) puts the profile's
+keychain items in the access group the two programs share; a key that is only ever added (the
+identity's seed, the chat history's key) and that the program keeps outside that group is never
+added again inside it (the add is refused as a duplicate).
+
 ### Warm-ups (Tor, lab)
 
 `contacts.warm` warms the Tor path to a verified friend before the user sends (speed design M3;
