@@ -2127,6 +2127,7 @@ mod tests {
             Msg::Job(JobResult::Failed {
                 job: JobName::NodeStop,
                 plain: errors::explain_node_unavailable("panicked"),
+                ticket: None,
             }),
         ] {
             let mut app = running_earlier(OnQuit::KeepRunning);
@@ -3381,6 +3382,7 @@ mod tests {
                 Msg::Job(JobResult::Failed {
                     job: JobName::NodeStop,
                     plain: errors::explain_node_unavailable("panicked"),
+                    ticket: None,
                 }),
                 "Raven couldn't stop its background program. Lock your screen or log out.",
             ),
@@ -4225,6 +4227,7 @@ mod tests {
         let failed = Msg::Job(JobResult::Failed {
             job: JobName::NodeManaged,
             plain: errors::explain_node_unavailable("panicked"),
+            ticket: None,
         });
         assert_eq!(testkit::send(&mut app, failed), [lock_job(false)]);
         // Esc while it waits: nothing goes out, then or after the answer.
@@ -5468,6 +5471,7 @@ mod tests {
         let failed = Msg::Job(JobResult::Failed {
             job: JobName::NodeStop,
             plain: errors::explain_node_unavailable("panicked"),
+            ticket: None,
         });
         assert_eq!(testkit::send(&mut app, failed), [ERASE_JOB]);
     }
@@ -5518,6 +5522,7 @@ mod tests {
             Msg::Job(JobResult::Failed {
                 job: JobName::Erase,
                 plain: errors::explain_node_unavailable("panicked"),
+                ticket: None,
             }),
         );
         assert_eq!(

@@ -16,7 +16,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::Terminal;
-use raven_core::chat_history::{BlockList, ChatHistoryEntry};
+use raven_core::chat_history::BlockList;
 use raven_core::identity::Identity;
 use raven_core::ipc::{IpcRequest, IpcResponse, OutboxItem, P2pStatusInfo};
 use raven_core::node_policy::NodePolicy;
@@ -770,6 +770,7 @@ pub(super) fn row(
         delivery: delivery.into(),
         body: body.into(),
         id_conflict: false,
+        attachment: false,
     }
 }
 
@@ -1820,7 +1821,9 @@ fn bridge_api_pins() {
     let allowed: fn(&str) -> bool = bridge::chat_text_allowed;
     assert!(!allowed("RVNAPP/1 x") && allowed(" RVNAPP/") && allowed("hi"));
     assert_eq!(bridge::MAX_LAN_ENDPOINT_TEXT, 48 * 1024);
-    let _: fn(&Path) -> Result<Vec<ChatHistoryEntry>, String> = bridge::load_history;
+    // Each row with whether it holds an attachment (its body is then the
+    // attachment's line of words, never text to send).
+    let _: fn(&Path) -> Result<bridge::HistoryRows, String> = bridge::load_history;
     // Groups (lab): after a send or a change, raven-node's outbox is asked
     // to send what was parked, as `raven group` asks it.
     let _: fn(&Path) -> bool = bridge::outbox_kick;

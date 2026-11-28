@@ -13,6 +13,9 @@ mod controller;
 // Look-alike letters folded as the friend names are compared: `raven group`
 // compares a group label with your friends' names by it (APP-02, ASH-2).
 pub(super) use controller::fold_confusables;
+// A name as names are compared: `raven contact add` compares a new petname
+// with the saved ones by it, and `raven group` a group label.
+pub(super) use controller::name_key;
 mod delivery;
 mod display;
 #[cfg(all(test, unix))]

@@ -175,6 +175,18 @@ impl Route {
         }
     }
 
+    /// The way it went, to end a sentence with: 'via LAN direct', 'via p2p
+    /// (relayed)', 'via Tor'. Tor's own words say via already (a message's
+    /// header reads '· via Tor'), so they get no second one.
+    pub(super) fn via_words(&self) -> String {
+        let words = self.words();
+        if words.starts_with("via ") {
+            words
+        } else {
+            format!("via {words}")
+        }
+    }
+
     /// The route line's label, its parts `sep` apart: 'LAN direct ·
     /// 192.168.1.30:7420', 'p2p · relayed'. The address is raw.
     pub(super) fn label(&self, sep: &str) -> String {
@@ -235,7 +247,7 @@ impl Event {
             Event::Delivered { route, took, .. } => {
                 let via = route
                     .as_ref()
-                    .map(|route| format!(" via {}", route.words()))
+                    .map(|route| format!(" {}", route.via_words()))
                     .unwrap_or_default();
                 let took = took
                     .map(|took| format!(" in {}", took_words(took)))
@@ -586,6 +598,26 @@ mod tests {
                 "Delivered to Ali · receipt signed by Ali",
             ]
         );
+        // Over Tor the sentence says via once (it read 'via via Tor').
+        let tor = Event::Delivered {
+            peer: "aa".into(),
+            route: Some(Route {
+                carrier: Carrier::Onion,
+                dial: None,
+                path: String::new(),
+            }),
+            took: Some(Duration::from_millis(3_800)),
+        };
+        assert_eq!(
+            tor.texts("Ali", sep, NOW_MS)[0],
+            "Delivered to Ali via Tor in 3.8 s · receipt signed by Ali"
+        );
+        let relayed = Route {
+            carrier: Carrier::P2p,
+            dial: None,
+            path: "relayed".into(),
+        };
+        assert_eq!(relayed.via_words(), "via p2p (relayed)");
         let background = Event::Delivered {
             peer: "aa".into(),
             route: None,

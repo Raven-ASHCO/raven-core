@@ -250,8 +250,9 @@ pub(super) fn outbox_wrote(item: &OutboxItem) -> bool {
 /// Binds sends to the history rows that are theirs, after a history load:
 /// the oldest unbound send takes the first row of yours to the same friend
 /// that is not in its snapshot, holds the same text and is no other send's.
-/// A send that wrote nothing takes none. Returns the pairs bound now, as
-/// (send, row id).
+/// A send that wrote nothing takes none, and no send takes a row that holds
+/// an attachment: its line of words ("Photo") is not text a send typed.
+/// Returns the pairs bound now, as (send, row id).
 pub(super) fn bind(
     pending: &mut [PendingSend],
     convo: &HashMap<String, Vec<Row>>,
@@ -268,6 +269,7 @@ pub(super) fn bind(
         let found = rows.iter().map(|row| &row.view).find_map(|view| {
             let id = view.id.to_ascii_lowercase();
             (view.outgoing
+                && !view.attachment
                 && !id.is_empty()
                 && view.body == send.body
                 && !send.snapshot.contains(&id)
@@ -286,7 +288,7 @@ pub(super) fn bind(
 /// Where a message's own send job is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JobState {
-    /// Behind another job of the send worker.
+    /// Behind another job of its friend's send line.
     Queued,
     Running,
     /// Answered, or none of this session's.
@@ -355,9 +357,9 @@ pub(super) enum Waiting {
 /// 4. On hold: the outbox holds it;
 /// 5. while its own send runs, Connecting until its row is written, then
 ///    Sending (the row says queued then: the send is working on it); behind
-///    another send, Waiting to send. Field test E3: the two came the other
-///    way round ("Sending…" for half a second, then "Connecting…" while the
-///    message itself went);
+///    another send to the same friend, Waiting to send. Field test E3: the
+///    two came the other way round ("Sending…" for half a second, then
+///    "Connecting…" while the message itself went);
 /// 6. Waiting: the outbox or the history says queued, or the send did;
 /// 7. Not sent: the send said so and no row is its own.
 ///
@@ -1006,6 +1008,7 @@ mod tests {
                 delivery: "queued".into(),
                 body: body.into(),
                 id_conflict: false,
+                attachment: false,
             },
             seen_at_start: false,
             touched: None,
@@ -1077,6 +1080,16 @@ mod tests {
         let mut convo = HashMap::new();
         convo.insert("b0".repeat(32), vec![theirs]);
         assert!(bind(&mut pending, &convo).is_empty());
+        // Nor is a row that holds an attachment: its line of words is not
+        // the text a send typed. The typed "Photo" takes its own row.
+        let mut photo = out_row(11, "Photo");
+        photo.view.attachment = true;
+        let mut pending = vec![sent(12, "Photo", &[])];
+        let mut convo = HashMap::new();
+        convo.insert("b0".repeat(32), vec![photo.clone()]);
+        assert!(bind(&mut pending, &convo).is_empty());
+        convo.insert("b0".repeat(32), vec![photo, out_row(13, "Photo")]);
+        assert_eq!(bind(&mut pending, &convo), [(12, mid(13))]);
     }
 
     #[test]

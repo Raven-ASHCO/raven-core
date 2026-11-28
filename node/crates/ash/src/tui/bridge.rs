@@ -99,6 +99,27 @@ pub(super) fn outbox_kick(data_dir: &Path) -> bool {
     super::super::pair_init_lab::outbox_kick(data_dir, None)
 }
 
+/// What [`note_on_its_way`] gives back: held until the send has ended.
+pub(super) struct OnItsWay(#[allow(dead_code)] super::super::pair_init_lab::OnItsWayGuard);
+
+/// The next send of this thread tells `note` once, on this thread, when its
+/// own message is sealed and staged and its dial begins with the friend's
+/// send lock let go; `true` when it goes over Tor. From then on another
+/// send to the same friend may be sealed behind it, and over Tor raven-node
+/// carries both on one kept link (pair_init_lab.rs's `OnItsWayNote`; the
+/// app engine asks the same way, `engine_bridge::note_on_its_way`). A send
+/// that never dials its own message never tells it: its end says the same.
+pub(super) fn note_on_its_way(note: Box<dyn FnOnce(bool)>) -> OnItsWay {
+    OnItsWay(super::super::pair_init_lab::OnItsWayGuard::set(note))
+}
+
+/// What a send says when its message is on its way ([`note_on_its_way`]),
+/// said by a test's own job.
+#[cfg(test)]
+pub(super) fn say_on_its_way(over_tor: bool) {
+    super::super::pair_init_lab::tell_on_its_way_for_tests(over_tor);
+}
+
 /// The classic line menu (cli.rs's `interactive`): what a no-argument run
 /// opens when the gate says Classic, or when the user leaves the full screen
 /// for it.
@@ -1433,13 +1454,37 @@ pub(super) fn history_path(data_dir: &Path) -> PathBuf {
     raven_core::chat_history::history_path(data_dir)
 }
 
+/// The chat history's rows as [`load_history`] gives them: each with
+/// whether it holds an attachment this Raven keeps (a photo, a voice message
+/// or a file). The body of such a row is the attachment's line of words
+/// ("Photo"), as every chat view shows it: it is not text anyone typed, and
+/// it must never be sent as text.
+pub(super) type HistoryRows = Vec<(ChatHistoryEntry, bool)>;
+
 /// The profile's chat history, both directions, in the order it was written
 /// (raven-core's `ChatHistory::load`, as `ash messages` reads it). It takes
 /// the history's lock and creates its lock file, so only once the identity
 /// exists. An unreadable history is an error, never an empty one.
-pub(super) fn load_history(data_dir: &Path) -> Result<Vec<ChatHistoryEntry>, String> {
+pub(super) fn load_history(data_dir: &Path) -> Result<HistoryRows, String> {
+    use raven_core::attachment::shown::{shown, Shown};
     ChatHistory::load(data_dir)
-        .map(|history| history.shown().entries)
+        .map(|history| {
+            // A row that holds an attachment comes with its stored form
+            // (`shown_with_attachments`); its words are worked out here as
+            // `ChatHistory::shown` works them out.
+            history
+                .shown_with_attachments()
+                .entries
+                .into_iter()
+                .map(|mut entry| match shown(&entry.body, &entry.peer_petname) {
+                    Shown::Words(words) => {
+                        entry.body = words;
+                        (entry, true)
+                    }
+                    Shown::Text | Shown::Hidden => (entry, false),
+                })
+                .collect()
+        })
         .map_err(|e| sanitize_terminal_line(&e.to_string()))
 }
 
@@ -3474,7 +3519,7 @@ mod tests {
         );
         let left = load_history(dd).expect("the history");
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].peer_pub_hex, carol.pub_hex);
+        assert_eq!(left[0].0.peer_pub_hex, carol.pub_hex);
         assert!(!dd
             .join(raven_core::indexed_session_store::INDEXED_SESSION_METADATA_FILE)
             .exists());
