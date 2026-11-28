@@ -219,8 +219,13 @@ never touches Raven's login item.
   The message Send again replaces (`replaces`) is left out the same way. Anything else is
   `BAD_REQUEST` (stop a waiting message first).
 - **`messages.stop`** ends a `waiting` or `sent` message (and drops a send still queued);
-  `may_have_arrived: true` when it was already written to the friend's computer. Anything else comes
-  back unchanged (`changed: false`).
+  `may_have_arrived: true` when it was already written to the friend's computer, or may have been:
+  raven-node's outbox lists it as sent, or as one that may have left (a later try of raven-node's
+  broke while it went out, or a friend holds a copy); or its send in this run did not end in a way
+  that shows nothing of it reached the friend (not sent at all, their computer could not be reached
+  or was not listening, no usable address, raven-node not running or not answering, a stop before it
+  was sent); or, for one this run did not send, raven-node tried it or its history says it was sent.
+  Anything else comes back unchanged (`changed: false`).
 
 ### Read and unread
 

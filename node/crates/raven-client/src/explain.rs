@@ -146,6 +146,13 @@ const UNCONFIRMED: Words = (
     "It left this computer, but {whose} Raven hasn't confirmed it.",
     "Wait. Don't send it again.",
 );
+/// Waiting, and its own dial broke once its frames began to go out, or may
+/// have ([`may_have_arrived`]). Who sends it again is the message's status to
+/// say, as for [`UNCONFIRMED`].
+const MAY_HAVE_ARRIVED_WORDS: Words = (
+    "It may already be on {whose} computer: the send stopped before {whose} Raven confirmed it.",
+    "Wait. Don't send it again.",
+);
 
 /// raven-node's outbox codes (`last_error_code`), as the terminal app words
 /// them (raven-node/src/outbox.rs `mod code`, then raven-core's
@@ -308,19 +315,31 @@ pub fn needs_meeting(outcome: &str) -> bool {
         )
 }
 
+/// Whether a queued outcome says its message may already be on the friend's
+/// computer: its own dial broke once its frames began to go out, or may have (ext.rs's
+/// `may_have_arrived_text`). Its raw failure reads like an unanswered dial
+/// (a timeout), so only its start says it, before the message's quoted
+/// text, the friend's name and `(technical: ...)`.
+fn may_have_arrived(outcome: &str) -> bool {
+    outcome.trim().starts_with(bridge::MAY_HAVE_ARRIVED)
+}
+
 /// A failure where the dial never reached the friend's Raven: nothing of the
-/// message can have been written there.
+/// message can have been written there. Not one whose own dial broke once
+/// its frames began to go out ([`may_have_arrived`]), whatever its raw
+/// failure says.
 pub fn never_reached(outcome: &str) -> bool {
-    matches!(
-        bridge::classify_cause(technical_part(outcome.trim())),
-        Cause::NotListening
-            | Cause::NotReachable
-            | Cause::NameNotFound
-            | Cause::NoAddress
-            | Cause::BadAddress
-            | Cause::ServiceDown
-            | Cause::ServiceStart
-    )
+    !may_have_arrived(outcome)
+        && matches!(
+            bridge::classify_cause(technical_part(outcome.trim())),
+            Cause::NotListening
+                | Cause::NotReachable
+                | Cause::NameNotFound
+                | Cause::NoAddress
+                | Cause::BadAddress
+                | Cause::ServiceDown
+                | Cause::ServiceStart
+        )
 }
 
 /// A send refused for a reason that ends by itself when the app is back,
@@ -538,7 +557,9 @@ pub fn technical_part(text: &str) -> &str {
 
 fn send_words(text: &str, technical: &str) -> Words {
     let l = text.to_ascii_lowercase();
-    if HOLD_MARKS.iter().any(|mark| l.contains(mark)) {
+    if may_have_arrived(text) {
+        MAY_HAVE_ARRIVED_WORDS
+    } else if HOLD_MARKS.iter().any(|mark| l.contains(mark)) {
         GATE_HOLD
     } else if l.contains(UNVERIFIED_MARK) {
         if l.contains(REMOTE_LAN_MARK) {
@@ -677,6 +698,94 @@ mod tests {
             "x",
         );
         assert_eq!(kind, OutcomeKind::NotSent);
+    }
+
+    /// A queued message whose own dial broke once its frames began to go
+    /// out (the CLI's `may_have_arrived_text`): its technical part is a
+    /// write that ran out of time, a friend that couldn't be reached by its
+    /// cause, but it may already be there. Never "never reached", so a stop
+    /// never says it cannot arrive and a retry never that it is safe; the
+    /// same failure under the plain queued words still is. Only the start of
+    /// the words says it: neither the message's own quoted text nor the
+    /// technical part does. (The CLI's words, built here as it builds them,
+    /// start with the same mark: ash's own tests hold them to it.)
+    #[test]
+    fn a_message_whose_dial_broke_on_its_way_may_have_arrived() {
+        let technical = "ipc LAN_DIAL: lan write timeout; the frames may have been delivered";
+        assert_eq!(bridge::classify_cause(technical), Cause::NotReachable);
+        assert!(bridge::MAY_HAVE_ARRIVED.starts_with(bridge::QUEUED_PREFIX));
+        let broke = format!(
+            "{} Friend's computer: your message \"hi\" may have begun to go out, and the send \
+             stopped before Friend's Raven confirmed it. Do not retype it: {} in the background \
+             until Friend confirms it. (technical: {technical})",
+            bridge::MAY_HAVE_ARRIVED,
+            bridge::BACKGROUND_RETRY
+        );
+        let (kind, words) = explain_send(&broke, "Friend");
+        assert_eq!(kind, OutcomeKind::Waiting { background: true });
+        assert_eq!(
+            (words.headline.as_str(), words.next.as_str()),
+            (
+                "It may already be on Friend's computer: the send stopped before Friend's Raven \
+                 confirmed it.",
+                "Wait. Don't send it again."
+            )
+        );
+        assert!(!never_reached(&broke), "{broke}");
+        let own_text = format!(
+            "{}: your message \"{} you\" to Friend is queued locally. {} in the background. \
+             (technical: {technical})",
+            bridge::QUEUED_PREFIX,
+            bridge::MAY_HAVE_ARRIVED,
+            bridge::BACKGROUND_RETRY
+        );
+        assert!(never_reached(&own_text), "{own_text}");
+        assert_ne!(explain_send(&own_text, "Friend").1.next, words.next);
+
+        let queued = format!(
+            "{}: your message \"hi\" to Friend is queued locally. {} in the background. \
+             (technical: {technical})",
+            bridge::QUEUED_PREFIX,
+            bridge::BACKGROUND_RETRY
+        );
+        assert!(never_reached(&queued), "{queued}");
+        assert_ne!(explain_send(&queued, "Friend").1.next, words.next);
+        let quoted = format!(
+            "{}: your message is queued locally. (technical: {technical}; {} Friend's computer)",
+            bridge::QUEUED_PREFIX,
+            bridge::MAY_HAVE_ARRIVED
+        );
+        assert!(never_reached(&quoted), "{quoted}");
+    }
+
+    /// A message the CLI did not put on the wire because a link closed after
+    /// earlier frames went out, with no second try through (its
+    /// `_DIAL_LINK_LOST`; ash's own tests hold the CLI to it): it never
+    /// reached the friend, who refused nothing, although its technical part
+    /// keeps raven-node's words for the close.
+    #[test]
+    fn a_message_after_a_lost_link_never_reached_the_friend() {
+        // Over Tor with the mark of the send's Tor check, as `raven send`
+        // tells it.
+        let technical = "ONION_CHECKED_THEN_LOST: ipc ONION_DIAL: ONION_DIAL_LINK_LOST: the peer \
+                         closed the connection without replying; the frames were sent, delivery \
+                         is unconfirmed and a retry is safe";
+        assert_eq!(bridge::classify_cause(technical), Cause::NotReachable);
+        let queued = format!(
+            "{}: your message \"hi\" to Friend is queued locally because the connection to \
+             Friend was lost partway through this send. {} in the background. (technical: \
+             {technical})",
+            bridge::QUEUED_PREFIX,
+            bridge::BACKGROUND_RETRY
+        );
+        assert!(never_reached(&queued), "{queued}");
+        let (kind, words) = explain_send(&queued, "Friend");
+        assert_eq!(kind, OutcomeKind::Waiting { background: true });
+        assert!(!words.headline.contains("accept"), "{}", words.headline);
+        // The close itself, from raven-node, is still the friend's refusal.
+        let refused = technical.replace("_DIAL_LINK_LOST", "_DIAL_PEER_CLOSED");
+        assert_eq!(bridge::classify_cause(&refused), Cause::PeerRefused);
+        assert!(!never_reached(&queued.replace(technical, &refused)));
     }
 
     #[test]

@@ -575,20 +575,50 @@ fn transact<S: Read + Write>(stream: &mut S, req: &IpcRequest) -> Result<IpcResp
     raven_core::ipc::wipe_frame(&mut frame);
     written.map_err(|e| ipc_io_error(&e))?;
     stream.flush().map_err(|e| ipc_io_error(&e))?;
+    // raven-node holds the request from here: whatever keeps its answer
+    // from coming, a dial's frames may have gone (`after_the_request`).
+    let lost = |error: String| after_the_request(req, error);
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
-        .map_err(|e| ipc_io_error(&e))?;
+        .map_err(|e| lost(ipc_io_error(&e)))?;
     let n = u32::from_be_bytes(len_buf) as usize;
     if n == 0 || n > raven_core::MAX_IPC_FRAME {
-        return Err("IPC_FRAME".into());
+        return Err(lost("IPC_FRAME".into()));
     }
     let mut body = vec![0u8; n];
-    stream.read_exact(&mut body).map_err(|e| ipc_io_error(&e))?;
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| lost(ipc_io_error(&e)))?;
     let mut resp = Vec::with_capacity(4 + n);
     resp.extend_from_slice(&len_buf);
     resp.extend_from_slice(&body);
-    decode_response(&resp)
+    decode_response(&resp).map_err(lost)
+}
+
+/// `error`, which kept the answer to `req` from coming after raven-node
+/// took the request (its frame was written): it stopped meanwhile (an
+/// update, a crash, the app pausing its own raven-node), the answer did not
+/// come within the wait, or could not be read. A dial with frames
+/// (`raven send`'s message dials, not its check) may have written them, or
+/// may still, as a handler goes on after its caller stopped waiting: its
+/// error says so ([`raven_core::outbox::FRAMES_MAY_HAVE_GONE`]), so the
+/// message is never taken for one that never left. Any other request's
+/// error stays as it is.
+fn after_the_request(req: &IpcRequest, error: String) -> String {
+    let frames = match req {
+        IpcRequest::LanDial { frames_b64, .. }
+        | IpcRequest::InternetDial { frames_b64, .. }
+        | IpcRequest::P2pDial { frames_b64, .. }
+        | IpcRequest::NearbyDial { frames_b64, .. }
+        | IpcRequest::OnionDial { frames_b64, .. } => !frames_b64.is_empty(),
+        _ => false,
+    };
+    if frames && !raven_core::outbox::frames_may_have_gone(&error) {
+        format!("{error}{}", raven_core::outbox::FRAMES_MAY_HAVE_GONE)
+    } else {
+        error
+    }
 }
 
 /// Test-only IPC peers shared with the other ash modules' tests.
@@ -887,6 +917,80 @@ mod tests {
             "the OS text stays at the end: {err}"
         );
         assert!(!error_means_not_running(&err), "stuck is not absent: {err}");
+    }
+
+    /// A message dial whose answer did not come once raven-node took the
+    /// request (it stopped, the wait ran out, the answer could not be read)
+    /// may have written its frames: its error says so, after its own words.
+    /// Not before the request was written, nor for a request with no frames
+    /// (a send's check, a ping).
+    #[test]
+    fn a_dial_raven_node_took_and_did_not_answer_may_have_gone() {
+        use raven_core::outbox::{frames_may_have_gone, FRAMES_MAY_HAVE_GONE};
+        use std::io::ErrorKind;
+        struct Peer {
+            write: Option<ErrorKind>,
+            read: ErrorKind,
+        }
+        impl Read for Peer {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(self.read))
+            }
+        }
+        impl Write for Peer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.write {
+                    Some(kind) => Err(std::io::Error::from(kind)),
+                    None => Ok(buf.len()),
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dial = |frames: Vec<String>| IpcRequest::LanDial {
+            v: IPC_VERSION,
+            lan_dial: "127.0.0.1:9".into(),
+            expected_pub_hex: "ab".repeat(32),
+            frames_b64: frames,
+        };
+        let message = dial(vec!["AAAA".into()]);
+        let reads = [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+        ];
+        for read in reads {
+            let peer = |write| Peer { write, read };
+            let err = transact(&mut peer(None), &message).unwrap_err();
+            assert!(err.ends_with(FRAMES_MAY_HAVE_GONE), "{read:?}: {err}");
+            assert!(
+                err.starts_with(&ipc_io_error(&std::io::Error::from(read))),
+                "{read:?}: {err}"
+            );
+            let unwritten = transact(&mut peer(Some(ErrorKind::BrokenPipe)), &message);
+            let unwritten = unwritten.unwrap_err();
+            assert!(!frames_may_have_gone(&unwritten), "{read:?}: {unwritten}");
+            for none in [dial(Vec::new()), ping()] {
+                let err = transact(&mut peer(None), &none).unwrap_err();
+                assert!(!frames_may_have_gone(&err), "{read:?}: {err}");
+            }
+        }
+        for reply in [vec![0u8; 4], 16u32.to_be_bytes().to_vec()] {
+            let err = transact(&mut Pair::replying(reply), &message).unwrap_err();
+            assert!(err.ends_with(FRAMES_MAY_HAVE_GONE), "{err}");
+        }
+        let body = b"not json at all";
+        let mut reply = (body.len() as u32).to_be_bytes().to_vec();
+        reply.extend_from_slice(body);
+        let err = transact(&mut Pair::replying(reply.clone()), &message).unwrap_err();
+        assert!(err.ends_with(FRAMES_MAY_HAVE_GONE), "{err}");
+        let err = transact(&mut Pair::replying(reply), &ping()).unwrap_err();
+        assert!(!frames_may_have_gone(&err), "{err}");
+        // Said once, also of an error that says so already.
+        let went = format!("lan write timeout{FRAMES_MAY_HAVE_GONE}");
+        assert_eq!(after_the_request(&message, went.clone()), went);
     }
 
     /// A hang-up in any phase (write, flush, read) is "the service stopped",

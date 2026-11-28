@@ -1870,6 +1870,29 @@ pub fn is_local_network_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// What raven-node's dial error says when the dial failed, or ran out of
+/// time, once the caller's frames began to go out and before their replies
+/// came: the peer may have read them (raven-node's
+/// `netutil::with_frames_may_have_gone`, its deadline while the frames go
+/// out, and the outer bound of an outbox worker's or a `raven send` dial
+/// that carried frames).
+pub const FRAMES_MAY_HAVE_GONE: &str = "; the frames may have been delivered";
+
+/// Whether a dial's error (raven-node's, or the IPC text of `raven send`'s
+/// dial that holds it) says its frames went out, or may have: the peer
+/// closed the link, or answered what cannot be read, after them
+/// (`*_DIAL_PEER_CLOSED`, `*_DIAL_BAD_REPLY`: "the frames were sent"), its
+/// replies overflowed after them (`*_DIAL_REPLY_OVERFLOW`: "(frames were
+/// sent)", never "(no frames were sent)"), or it failed or ran out of time
+/// while they went out ([`FRAMES_MAY_HAVE_GONE`]). The peer may hold what
+/// they carried: neither raven-node's outbox nor `raven send` calls it
+/// unsent then ([`ObjectRoutes::unsent`]).
+pub fn frames_may_have_gone(error: &str) -> bool {
+    error.contains("; the frames were sent")
+        || error.contains("(frames were sent)")
+        || error.contains(FRAMES_MAY_HAVE_GONE)
+}
+
 /// How a dial error says macOS refused the connection itself: EHOSTUNREACH,
 /// which macOS (and only it among RAVEN's systems) numbers 65.
 const LOCAL_NETWORK_REFUSED_NEEDLE: &str = "no route to host (os error 65)";
@@ -3621,6 +3644,36 @@ pub fn retry_delay(failures: u32, jitter: f64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// raven-node's dial errors that say the frames went out, or may have,
+    /// as `raven send` gets them over the IPC, are known; one from before
+    /// the frames, or an overflow before them, is not.
+    #[test]
+    fn errors_that_say_a_dials_frames_may_have_gone_are_known() {
+        for gone in [
+            "ipc LAN_DIAL: LAN_DIAL_PEER_CLOSED: the peer closed the connection without replying; \
+             the frames were sent, delivery is unconfirmed and a retry is safe",
+            "ipc ONION_DIAL: ONION_DIAL_BAD_REPLY: the peer's reply could not be read (frame \
+             tag); the frames were sent, delivery is unconfirmed and a retry is safe",
+            "ipc LAN_DIAL: LAN_DIAL_REPLY_OVERFLOW: peer replies exceed one IPC response (frames \
+             were sent)",
+            "ipc LAN_DIAL: lan write timeout; the frames may have been delivered",
+            "lan dial to 192.168.0.16:7420 timed out after 40s while sending frames; the frames \
+             may have been delivered",
+        ] {
+            assert!(frames_may_have_gone(gone), "{gone}");
+        }
+        for before in [
+            "ipc LAN_DIAL: LAN_DIAL_REPLY_OVERFLOW: peer replies exceed one IPC response (no \
+             frames were sent)",
+            "ipc LAN_DIAL: lan connect: cannot connect to 127.0.0.1:9 (connection refused)",
+            "lan dial to 192.168.0.16:7420 timed out after 40s while connecting and in the Noise \
+             handshake",
+            "peer closed the connection during the handshake (3 attempts)",
+        ] {
+            assert!(!frames_may_have_gone(before), "{before}");
+        }
+    }
 
     /// Three-machine test 2026-10-25: macOS refused every LAN dial of one
     /// Mac's raven-node (its Local Network permission) with "No route to

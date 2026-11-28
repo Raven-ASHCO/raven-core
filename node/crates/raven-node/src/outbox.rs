@@ -589,6 +589,13 @@ impl Entry {
             why: String::new(),
             // Only once time ran out: until then it may still go.
             never_sent: self.never_sent && self.state == EntryState::Expired,
+            // Whatever its state, as soon as an attempt wrote it, or may
+            // have (a later one than the send the apps heard of): a
+            // message, not a contact's probe (its parked messages are the
+            // horizon's) nor an ACK.
+            may_have_left: self.kind == EndpointOutboundKind::Message
+                && !self.is_probe()
+                && (!self.never_sent || self.state == EntryState::Delivered),
             in_custody: self.in_custody,
             custody_forwarded: self.custody_forwarded && self.in_custody > 0,
             tried: self.tried.iter().map(|c| c.label().to_string()).collect(),
@@ -1121,8 +1128,12 @@ fn app_record_item(data_dir: &Path, message_id: &[u8; 16]) -> Option<OutboxItem>
 /// The long message horizon (Phase 5a, lab only): `peer`'s parked messages
 /// (everybody's for `None`) as `waiting` items in send order, each with its
 /// own deadline (`expires_at_ms`); the schedule (next attempt, attempts,
-/// last error) is their contact's probe entry's (`schedule`). Empty while
-/// the horizon is off. Blocking (store).
+/// last error) is their contact's probe entry's (`schedule`). Each says
+/// whether it may have left this computer (`may_have_left`), as the
+/// horizon step tells one it gives up at its deadline and `raven outbox
+/// cancel` tells one ([`raven_core::horizon::parked_may_have_left`]). Empty
+/// while the horizon is off.
+/// Blocking (store, route records).
 fn parked_items(
     data_dir: &Path,
     peer: Option<&[u8; 32]>,
@@ -1141,10 +1152,17 @@ fn parked_items(
             .map(|ps| ps.into_iter().map(|p| p.peer).collect())
             .unwrap_or_default(),
     };
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let evidence =
+        raven_core::outbox::object_route_evidence(data_dir, now_ms()).unwrap_or_default();
     let mut items = Vec::new();
     for p in peers {
         let probe = schedule(&p).unwrap_or_default();
         for row in store.parked_for_recipient(&p).unwrap_or_default() {
+            let may_have_left =
+                raven_core::horizon::parked_may_have_left(&row, evidence.get(&row.message_id));
             items.push(OutboxItem {
                 message_id_hex: hex::encode(row.message_id),
                 peer_pub_hex: hex::encode(p),
@@ -1154,6 +1172,7 @@ fn parked_items(
                 next_attempt_ms: probe.next_attempt_ms,
                 last_error_code: probe.last_error_code.clone(),
                 expires_at_ms: row.deadline_ms,
+                may_have_left,
                 ..OutboxItem::default()
             });
         }
@@ -2717,7 +2736,8 @@ pub(crate) struct PeerReport {
     /// Messages a dial of this attempt may have carried although no write
     /// and no friend's answer is known for them: a friend's dial that took
     /// them and gave no answer for them, or failed once its frames began to
-    /// go out; a dial the node's stop ended. They may have left this
+    /// go out; a direct dial to the contact that failed so; a dial the
+    /// node's stop ended. They may have left this
     /// computer: [`Inner::apply`] clears their [`Entry::never_sent`] (not
     /// for a report the node's stop ended, which it does not apply: the
     /// worker ends with the node, and the next start reads their route
@@ -5088,7 +5108,8 @@ fn attempt_peer_inner(
     let mut out_of_range: Vec<OutboxRoute> = Vec::new();
     let mut redialled: Vec<OutboxRoute> = Vec::new();
     // Candidates a dial may have carried although nothing says it wrote
-    // them: one the node's stop ended on the way (service_life.rs), or a
+    // them: a direct dial that failed once its frames began to go out
+    // (below), one the node's stop ended on the way (service_life.rs), or a
     // friend's dial that took them and gave no answer for them, or failed
     // once its frames began to go out ([`deposit_with_custodians`]). They
     // may have reached the contact.
@@ -5295,6 +5316,18 @@ fn attempt_peer_inner(
                 }
             }
             Err(e) => {
+                // It failed once its frames began to go out, and before
+                // their answers came (`netutil::frames_may_have_gone`: the
+                // link broke or ran out of time while they went, the
+                // contact's reply could not be read, its replies
+                // overflowed, or the worker's bound ended it): the contact
+                // may hold what it carried. Never said to have never left
+                // (`maybe_written`); it goes again, and a copy the contact
+                // kept is answered as a duplicate. A refusal it answered is
+                // written too (PEER_REFUSED, below).
+                if crate::netutil::frames_may_have_gone(&e) {
+                    maybe_written.extend(in_batch.iter().copied());
+                }
                 let why = dial_error_code(&e);
                 if planned.carrier == OutboxCarrier::Nearby
                     && why == code::NEARBY_NOT_IN_RANGE
@@ -7500,6 +7533,11 @@ pub(crate) mod test_rig {
     /// ends at once and runs nothing, as the real dialer's do
     /// (`STOPPED_FIRST`, neither counted nor logged).
     pub(crate) const STOP: u8 = 12;
+    /// Bob takes and commits the frames, then the link breaks before his
+    /// ACK comes back: a write runs out of time while they go out, and the
+    /// dial's error says they may have been delivered
+    /// (`netutil::with_frames_may_have_gone`).
+    pub(crate) const BROKE: u8 = 13;
 
     /// B's side of a dial, in process: the frames go to B's real dispatcher.
     pub(crate) struct FakeNet {
@@ -7682,7 +7720,7 @@ pub(crate) mod test_rig {
             }
             for f in frames {
                 match dispatch_frame(&self.b_dir, &self.bob, &self.a_bundle, &self.alice_pub, f) {
-                    Ok(_) if mode == ACK_LOST || mode == STOP => {}
+                    Ok(_) if mode == ACK_LOST || mode == STOP || mode == BROKE => {}
                     Ok(more) => replies.extend(more),
                     Err(_) if strict && replies.len() == 1 => {
                         return Err("LAN_DIAL_PEER_CLOSED: the peer closed the connection \
@@ -7696,6 +7734,11 @@ pub(crate) mod test_rig {
             if mode == STOP {
                 self.stopped.store(true, Ordering::SeqCst);
                 return Err(crate::service_life::STOPPED.into());
+            }
+            if mode == BROKE {
+                return Err(crate::netutil::with_frames_may_have_gone(
+                    "lan write timeout".into(),
+                ));
             }
             if mode == BAD_ACK {
                 for reply in replies.iter_mut().skip(1) {
@@ -9391,6 +9434,47 @@ mod tests {
         assert_eq!(rig.history(&mid).as_deref(), Some("delivered"));
     }
 
+    /// A parked message's item says whether it may have left this computer
+    /// (the long message horizon), as `raven outbox cancel` says it: not
+    /// while its record says it never left; it may have once its record no
+    /// longer says so (parked from its session: a direct dial that broke
+    /// after its frames clears the mark), once a carrier wrote it, or once a
+    /// friend holds a copy. In the list and in its status alike.
+    #[test]
+    fn a_parked_message_says_whether_it_may_have_left() {
+        if !lab_backends() {
+            return;
+        }
+        let _horizon = Horizon::set(true);
+        let rig = Rig::new(0xce);
+        rig.set(UP);
+        let mid = rig.stage_at("parked", now_ms(), 1_500);
+        rig.record(&mid, CarrierChoice::Auto, &[]);
+        let tracked = rig.due();
+        std::thread::sleep(Duration::from_millis(1_600));
+        let report = attempt_peer(&rig.ctx(), &rig.bob_pub, &tracked, &[]);
+        assert_eq!(only(&report), Outcome::Parked);
+        let dir = rig.a.path();
+        let may_have_left = || {
+            let (_, items) = list_anywhere(dir, None, 50).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].state, "waiting");
+            let status = status_anywhere(dir, &mid).unwrap();
+            assert_eq!(status.state, "waiting");
+            assert_eq!(items[0].may_have_left, status.may_have_left);
+            status.may_have_left
+        };
+        assert!(!may_have_left(), "it never left this computer");
+        raven_core::outbox::set_object_unsent(dir, &mid, false, now_ms()).unwrap();
+        assert!(may_have_left(), "parked from its session, no longer unsent");
+        raven_core::outbox::set_object_unsent(dir, &mid, true, now_ms()).unwrap();
+        assert!(!may_have_left());
+        let deadline = raven_core::horizon::message_deadline(now_ms());
+        raven_core::outbox::set_object_written(dir, &mid, &rig.bob_pub, deadline, now_ms())
+            .unwrap();
+        assert!(may_have_left(), "a carrier wrote it");
+    }
+
     /// P5.6: a tracked message whose row left the store unsettled after its
     /// envelope ran out (as a prune takes it with its session; the stage
     /// still there) is parked from that session; a later attempt finds it
@@ -9492,6 +9576,76 @@ mod tests {
             vec!["sealed again after a re-pair".to_string()]
         );
         assert_eq!(rig.history(&mid).as_deref(), Some("delivered"));
+    }
+
+    /// A parked message whose deadline is too close to seal it again (the
+    /// re-seal margin) is given up after the re-pair, and says whether it
+    /// never left this computer as the list said it
+    /// ([`raven_core::horizon::parked_may_have_left`]): it was always taken
+    /// for one that may have left.
+    #[test]
+    fn a_message_given_up_at_the_reseal_margin_says_whether_it_left() {
+        if !lab_backends() {
+            return;
+        }
+        let _horizon = Horizon::set(true);
+        let rig = Rig::new(0xcf);
+        let never = rig.stage_queued("never sent", 1_500);
+        let broke = rig.stage_queued("its write broke", 1_500);
+        // Handed to the queue while Bob could not be reached, as `raven
+        // send` marks them: no carrier wrote them.
+        for mid in [&never, &broke] {
+            rig.record(mid, CarrierChoice::Auto, &[]);
+            raven_core::outbox::set_object_unsent(rig.a.path(), mid, true, now_ms()).unwrap();
+        }
+        let tracked = rig.due();
+        std::thread::sleep(Duration::from_millis(1_600));
+        let report = attempt_peer(&rig.ctx(), &rig.bob_pub, &tracked, &[]);
+        assert_eq!(report.outcomes.len(), 2, "{:?}", report.outcomes);
+        assert!(
+            report.outcomes.values().all(|o| *o == Outcome::Parked),
+            "{:?}",
+            report.outcomes
+        );
+        assert_eq!(rig.dials(), 0);
+        let dir = rig.a.path();
+        // A later attempt's write broke once its frames began to go out.
+        raven_core::outbox::set_object_unsent(dir, &broke, false, now_ms()).unwrap();
+        // Their deadlines, moved inside the margin (the store keeps the
+        // earliest), and no session left to seal them into.
+        let mut store = IndexedSessionStore::open(dir).unwrap();
+        for row in store.parked_for_recipient(&rig.bob_pub).unwrap() {
+            assert!(row.from_session.is_some(), "{row:?}");
+            assert!(store
+                .park_outbound(
+                    &rig.bob_pub,
+                    &row.message_id,
+                    None,
+                    row.created_at_ms,
+                    now_ms() + 10_000,
+                    now_ms()
+                )
+                .unwrap());
+        }
+        store
+            .retire_session(
+                &rig.key,
+                &rig.bob_pub,
+                raven_core::indexed_session_store::SessionRetireCause::PeerNoSession,
+                now_ms(),
+            )
+            .unwrap();
+        drop(store);
+        rig.set(STRICT);
+        let report = rig.attempt();
+        let mut expired = report.horizon_expired.clone();
+        expired.sort();
+        let mut want = vec![(never, true), (broke, false)];
+        want.sort();
+        assert_eq!(expired, want, "{:?}", report.outcomes);
+        for mid in [&never, &broke] {
+            assert_eq!(rig.history(mid).as_deref(), Some("expired"));
+        }
     }
 
     /// P5.7: a parked message past its deadline is given up by the horizon
@@ -11778,6 +11932,71 @@ mod tests {
         assert!(!inner.entries[&[3; 32]].never_sent);
     }
 
+    /// The item says a message may have left this computer as soon as an
+    /// attempt wrote it, gave a friend a copy, or may have, whatever its
+    /// state (the apps then never call it one that never left, a later
+    /// attempt than the send they heard of too); not while nothing went
+    /// out, nor for an ACK or a contact's probe.
+    #[test]
+    fn an_item_says_whether_it_may_have_left_whatever_its_state() {
+        let t0 = Instant::now();
+        let wall = 1_000_000_000_000u64;
+        let left = |e: &Entry| e.item(t0, wall).may_have_left;
+        let queued = || Entry::from_row(&sched_row(1, 0xB0, wall + DAY), t0);
+        assert!(!left(&queued()), "nothing went out");
+        let mut waiting = queued();
+        apply_outcome(&mut waiting, unreachable(), t0, wall);
+        assert!(!left(&waiting), "its dials failed");
+        // A dial that may have carried it ([`PeerReport::maybe_written`]).
+        let mut maybe = queued();
+        maybe.never_sent = false;
+        apply_outcome(&mut maybe, unreachable(), t0, wall);
+        assert_eq!(maybe.item(t0, wall).state, "queued");
+        assert!(left(&maybe));
+        let refused = Outcome::Unreachable {
+            carrier: Some(OutboxCarrier::Lan),
+            code: code::PEER_REFUSED,
+        };
+        for went in [
+            Outcome::Sent {
+                carrier: Some(OutboxCarrier::Lan),
+                code: code::NO_ACK_YET,
+            },
+            refused,
+            Outcome::Deposited { held: 1 },
+        ] {
+            let mut e = queued();
+            apply_outcome(&mut e, went.clone(), t0, wall);
+            assert!(left(&e), "{went:?}");
+        }
+        // Written before this worker saw it (the store holds it as sent).
+        let mut sent = sched_row(2, 0xB0, wall + DAY);
+        sent.state = EntryState::Sent;
+        assert!(left(&Entry::from_row(&sent, t0)));
+        // Delivered with no write of this worker (a receipt elsewhere).
+        let mut elsewhere = queued();
+        apply_outcome(
+            &mut elsewhere,
+            Outcome::Delivered { carrier: None },
+            t0,
+            wall,
+        );
+        assert_eq!(elsewhere.state, EntryState::Delivered);
+        assert!(elsewhere.never_sent);
+        assert!(left(&elsewhere));
+        // An ACK and a contact's probe say nothing of it.
+        let mut ack = Entry::from_row(&sched_row(4, 0xB0, wall + DAY), t0);
+        ack.kind = EndpointOutboundKind::Ack;
+        ack.never_sent = false;
+        assert!(!left(&ack));
+        let mut probe = Entry::from_row(&sched_row(0xB0, 0xB0, wall + DAY), t0);
+        probe.session_id = [0u8; 32];
+        probe.state = EntryState::Waiting;
+        probe.never_sent = false;
+        assert!(probe.is_probe());
+        assert!(!left(&probe));
+    }
+
     /// Review C-time-deadlines-1: a prepared message the contact read and
     /// refused stays prepared in the store, yet after a restart (a fresh
     /// schedule from the store) its expiry does not say it never left this
@@ -13085,6 +13304,120 @@ mod tests {
             !row.never_sent,
             "said to have never left though Bob took it"
         );
+    }
+
+    /// A dial to Bob that broke once he took the message, before his ACK
+    /// came back (a write ran out of time while the frames went out: its
+    /// error says they may have been delivered, `netutil::
+    /// frames_may_have_gone`): he may hold it. The message that had never
+    /// left this computer is not called unsent again, and the worker no
+    /// longer says it never left; its other route is tried as usual. The
+    /// next round sends it again: Bob answers the copy he kept as a
+    /// duplicate, it is delivered, and he holds one copy. A dial that
+    /// failed before its frames (nothing listening) leaves it unsent and
+    /// never sent, as before.
+    #[test]
+    fn a_direct_dial_that_broke_once_its_frames_went_out_is_not_called_unsent() {
+        if !lab_backends() {
+            return;
+        }
+        let here = |port: u16| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)).to_string()
+        };
+        let (l, i) = (lan(&here(9)), inet(&here(10)));
+        let attempt = |seed: u8, mode: u8| {
+            let rig = Rig::new(seed);
+            contacts(rig.a.path(), &rig.bob_pub, &l.dial, &i.dial, true);
+            let mid = rig.stage_queued("broke", DAY);
+            rig.record(&mid, CarrierChoice::Auto, &[]);
+            // Nothing of it went on the wire yet.
+            raven_core::outbox::set_object_unsent(rig.a.path(), &mid, true, now_ms()).unwrap();
+            rig.set(DOWN);
+            rig.set_route(l.clone(), mode);
+            let ctx = rig.ctx_with(on, on);
+            let mut inner = schedule(&rig, Instant::now());
+            let (outcomes, _) = worker_round(&ctx, &mut inner);
+            let entry = inner.entries.values().next().unwrap().clone();
+            let unsent = object_route_records(rig.a.path(), now_ms()).unwrap()[&mid].unsent;
+            (rig, ctx, inner, mid, (outcomes, entry), unsent)
+        };
+
+        let (rig, ctx, mut inner, mid, (outcomes, entry), unsent) = attempt(0x71, BROKE);
+        assert_eq!(rig.dialled(), [l.clone(), i.clone()], "its other route");
+        assert_eq!(rig.bob_inbox(), ["broke"]);
+        assert!(!unsent, "called unsent though Bob took it");
+        assert!(
+            !entry.never_sent,
+            "said to have never left though Bob took it"
+        );
+        // The apps hear it from the outbox, whatever its state.
+        let item = entry.item(Instant::now(), now_ms());
+        assert!(item.may_have_left, "{item:?}");
+        assert!(
+            !outcomes
+                .values()
+                .any(|o| matches!(o, Outcome::Delivered { .. })),
+            "{outcomes:?}"
+        );
+        assert_ne!(rig.history(&mid).as_deref(), Some("delivered"));
+        // The next round: the link holds now.
+        rig.set_route(l.clone(), UP);
+        let (outcomes, _) = worker_round(&ctx, &mut inner);
+        assert!(
+            outcomes
+                .values()
+                .any(|o| matches!(o, Outcome::Delivered { .. })),
+            "{outcomes:?}"
+        );
+        assert_eq!(rig.history(&mid).as_deref(), Some("delivered"));
+        assert_eq!(rig.bob_inbox(), ["broke"], "one copy at Bob");
+
+        let (rig, _, _, _, (_, entry), unsent) = attempt(0x73, DOWN);
+        assert_eq!(rig.dialled(), [l, i]);
+        assert!(rig.bob_inbox().is_empty());
+        assert!(unsent, "its dials failed before the frames: it never left");
+        assert!(entry.never_sent);
+        assert!(!entry.item(Instant::now(), now_ms()).may_have_left);
+    }
+
+    /// A prepared message (its own send's dial failed: no unsent flag) whose
+    /// dial to Bob broke once he took it, with no stop: it may have left,
+    /// so its route record says it was written, it stays prepared, and
+    /// neither the outbox nor a cancel says it never left (CP.6, review
+    /// C-time-deadlines-1).
+    #[test]
+    fn a_prepared_message_whose_dial_broke_once_bob_took_it_may_have_left() {
+        if !lab_backends() {
+            return;
+        }
+        let here = |port: u16| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)).to_string()
+        };
+        let (l, i) = (lan(&here(9)), inet(&here(10)));
+        let rig = Rig::new(0x7b);
+        contacts(rig.a.path(), &rig.bob_pub, &l.dial, &i.dial, true);
+        let mid = rig.stage_with("broke", now_ms(), DAY, false);
+        rig.record(&mid, CarrierChoice::Auto, &[]);
+        rig.set(DOWN);
+        rig.set_route(l, BROKE);
+        let report = rig.attempt_with(&rig.ctx_with(on, on));
+        assert!(!report.stopped);
+        assert_eq!(rig.bob_inbox(), ["broke"]);
+        assert_eq!(report.maybe_written.len(), 1, "the worker's entry");
+        let record = &object_route_records(rig.a.path(), now_ms()).unwrap()[&mid];
+        assert!(record.written && !record.unsent, "{record:?}");
+        let rows = scan_store(rig.a.path()).unwrap();
+        let row = rows.iter().find(|r| r.message_id == mid).unwrap();
+        assert_eq!(row.state, EntryState::Queued, "still prepared");
+        assert!(
+            !row.never_sent,
+            "said to have never left though Bob took it"
+        );
+        // The store's view too (a list made from the store).
+        let (t0, wall) = (Instant::now(), now_ms());
+        let item = Entry::from_row(row, t0).item(t0, wall);
+        assert_eq!(item.state, "queued");
+        assert!(item.may_have_left, "{item:?}");
     }
 
     /// Two messages that never left this computer, each on its own route

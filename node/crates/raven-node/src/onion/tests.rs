@@ -3089,6 +3089,44 @@ async fn a_silent_pooled_link_is_hedged_and_the_copy_is_acked_once() {
     pool.flush();
 }
 
+/// The batch hedge, then a fresh link that cannot connect: a batch the kept
+/// link took (its circuit then went silent, so the hedge sends it again)
+/// may be at Bob's, so the dial's error says its frames may have gone,
+/// whatever the fresh link says (here Bob's onion service can no longer be
+/// found), and `raven send` never calls the message one that never left.
+/// The same failure with no kept link before it says nothing went. (The
+/// dead circuit ate the copy here: Bob holds the first message only.)
+#[tokio::test(start_paused = true)]
+async fn a_batch_the_kept_link_took_may_have_gone_when_the_fresh_link_fails() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let kill: &'static std::sync::atomic::AtomicU64 =
+        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+    let Some(f) = Friends::with(dead_circuit_knobs(Some(kill))).await else {
+        return;
+    };
+    let (pool, _gate, hedge) = test_pool_with_hedge(warm::LIMITS);
+    hedge.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(f.program_sends(pool, "before the kill").await.0, 1);
+    assert_eq!(pool.len(), 1, "the link is kept");
+    loopback::kill_circuits(kill);
+    // No fresh link connects: Bob's onion service is not found any more.
+    std::fs::remove_file(f._registry.path().join(hex::encode(f.side_b.hs_id))).unwrap();
+    let sealed = seal_as(f.a.path(), &f.alice, &f.key_ab, "after the kill", true);
+    let err = f
+        .program_dials(pool, ONION_WAITS, std::slice::from_ref(&sealed))
+        .await
+        .expect_err("the fresh link could not connect");
+    assert!(netutil::frames_may_have_gone(&err), "{err}");
+    assert_eq!(pool.len(), 0, "the silent link is not kept");
+    let err = f
+        .program_dials(pool, ONION_WAITS, std::slice::from_ref(&sealed))
+        .await
+        .expect_err("no link, kept or fresh");
+    assert!(!netutil::frames_may_have_gone(&err), "{err}");
+    assert_eq!(inbox(f._b.path()), ["before the kill"]);
+    pool.flush();
+}
+
 // ── M2 and M10: keep warm and the resume warm-up (speed design M2, M10) ────
 
 /// A keep warm of one test's own, with `limits`, the gate `gate` and its

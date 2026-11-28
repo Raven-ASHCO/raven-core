@@ -13513,6 +13513,43 @@ mod tests {
         assert_eq!(ticks(&app), [Tick::Delivered, Tick::Delivered]);
     }
 
+    /// A message whose send never reached Bob's Raven (it waits, queued)
+    /// that a later try of raven-node's may have written, its dial broken
+    /// once the frames began to go out: the outbox says it may have left
+    /// this computer while it is still queued, and from then on it is one
+    /// that may have arrived, whatever a later list says.
+    #[test]
+    fn a_later_try_that_may_have_written_it_is_no_longer_safe_to_send_again() {
+        let mut app = composing(&[]);
+        testkit::send(&mut app, testkit::node_up());
+        let (one, _) = testkit::type_and_send(&mut app, "one").expect("a send");
+        let rows = [(1, testkit::row(1, true, "queued", 0, "one"))];
+        testkit::reload(&mut app, &rows, FileStamp::default());
+        testkit::send(
+            &mut app,
+            testkit::sent(one, SendResult::Failed(testkit::queued_outcome(1, true))),
+        );
+        assert_eq!(newest_view(&app).0, WriteEvidence::NeverWritten);
+        let mut item = testkit::outbox_item(1, 1, "queued");
+        item.attempts = 1;
+        item.carrier = "lan_dial".into();
+        testkit::send(&mut app, testkit::outbox(vec![item.clone()]));
+        assert_eq!(newest_view(&app).0, WriteEvidence::NeverWritten);
+        item.attempts = 2;
+        item.may_have_left = true;
+        testkit::send(&mut app, testkit::outbox(vec![item.clone()]));
+        assert_eq!(
+            newest(&app),
+            Some(Tick::Waiting(Waiting::Retried {
+                expires_at_ms: item.expires_at_ms
+            })),
+            "still waiting"
+        );
+        assert_eq!(newest_view(&app).0, WriteEvidence::MaybeWritten);
+        item.may_have_left = false;
+        testkit::send(&mut app, testkit::outbox(vec![item]));
+        assert_eq!(newest_view(&app).0, WriteEvidence::MaybeWritten);
+    }
     #[test]
     fn waiting_says_who_sends_it_again_and_sent_is_never_typed_again() {
         let mut app = composing(&[]);

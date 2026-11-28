@@ -992,11 +992,46 @@ fn technical_part(text: &str) -> &str {
     }
 }
 
+/// Whether a queued outcome says its message may already be on the friend's
+/// computer: its own dial broke once its frames began to go out, or may have (ext.rs's
+/// `may_have_arrived_text`). Its raw failure reads like an unanswered dial
+/// (a timeout), so only its start says it, before the message's quoted
+/// text, the friend's name and `(technical: …)`.
+pub(super) fn may_have_arrived(outcome: &str) -> bool {
+    outcome.trim().starts_with(bridge::MAY_HAVE_ARRIVED)
+}
+
+/// Waiting, and its own dial broke once its frames began to go out, or may
+/// have ([`may_have_arrived`]). Who sends it again is the tick's to say
+/// (raven-node, the next send, or nobody while it is not running).
+const MAY_HAVE_ARRIVED: Why = Why::Says(
+    "It may already be on {whose} computer: the send stopped before {whose} Raven confirmed it.",
+    "Wait. Don't send it again.",
+    Action::Wait,
+);
+
+/// [`MAY_HAVE_ARRIVED`], when raven-node stopped, or did not answer in
+/// time, while it held the dial (ash's IPC client marks it; ext.rs's
+/// `node_stopped_answering`): the words say so, and where to see why. It
+/// goes on once raven-node answers again.
+const MAY_HAVE_ARRIVED_NODE_STOPPED: Why = Why::Says(
+    "It may already be on {whose} computer: Raven's background program stopped answering \
+     during the send.",
+    "Wait. Don't send it again. Press N to see why it stopped.",
+    Action::OpenNetwork,
+);
+
 /// What a send's failure is: the texts the CLI words without a cause first,
 /// then ext.rs's classifier on the raw part.
 fn send_why(text: &str, technical: &str) -> Why {
     let l = text.to_ascii_lowercase();
-    if HOLD_MARKS.iter().any(|mark| l.contains(mark)) {
+    if may_have_arrived(text) {
+        if bridge::node_stopped_answering(technical) {
+            MAY_HAVE_ARRIVED_NODE_STOPPED
+        } else {
+            MAY_HAVE_ARRIVED
+        }
+    } else if HOLD_MARKS.iter().any(|mark| l.contains(mark)) {
         Why::GateHold
     } else if l.contains(VERIFIED_ONLY_MARK) {
         VERIFIED_ONLY
@@ -1745,6 +1780,79 @@ mod tests {
         // The name the screen passes is the one used, whatever the text says.
         let (_, plain) = explain_send(&bridge::not_sent_text(&ctx, refused, false), "Ana");
         assert_eq!(plain.next, "Ask Ana to open Raven.");
+    }
+
+    /// A queued message whose own dial broke once its frames began to go
+    /// out (the CLI's `may_have_arrived_text`): its raw failure is a write
+    /// that ran out of time, which reads as a friend that couldn't be
+    /// reached, but it may already be there: the words say so, and never
+    /// to send it again. The same raw failure in the plain queued words
+    /// keeps its cause's, and only the start of the words says it: neither
+    /// the message's own quoted text nor the technical part does.
+    #[test]
+    fn a_message_whose_dial_broke_on_its_way_may_be_there_already() {
+        let ctx = bob();
+        let broke = "ipc LAN_DIAL: lan write timeout; the frames may have been delivered";
+        let there = (
+            "It may already be on Bob's computer: the send stopped before Bob's Raven confirmed it.",
+            "Wait. Don't send it again.",
+            Action::Wait,
+        );
+        for background in [true, false] {
+            let text = bridge::may_have_arrived_text(&ctx, broke, "\"hi\"", &retry(background));
+            assert!(may_have_arrived(&text), "{text}");
+            let (kind, plain) = explain_send(&text, "Bob");
+            assert_eq!(kind, OutcomeKind::Waiting { background }, "{text}");
+            assert_eq!(says(&plain), there, "{text}");
+            assert_eq!(plain.technical, broke);
+        }
+        let queued = bridge::queued_text(&ctx, broke, "\"hi\"", &retry(true));
+        assert!(!may_have_arrived(&queued), "{queued}");
+        let (_, plain) = explain_send(&queued, "Bob");
+        assert_ne!(says(&plain), there, "{queued}");
+        let quoted = bridge::queued_text(
+            &ctx,
+            &format!("{broke} ({} Bob's computer)", bridge::MAY_HAVE_ARRIVED),
+            "",
+            &retry(true),
+        );
+        assert!(!may_have_arrived(&quoted), "{quoted}");
+        for typed in [
+            "\"it may already be on your desk\"".to_string(),
+            format!("\"{}\"", bridge::MAY_HAVE_ARRIVED),
+        ] {
+            let own_text = bridge::queued_text(&ctx, broke, &typed, &retry(true));
+            assert!(!may_have_arrived(&own_text), "{own_text}");
+            assert_ne!(says(&explain_send(&own_text, "Bob").1), there, "{own_text}");
+        }
+        // raven-node stopped, or did not answer in time, while it held the
+        // dial (ash's IPC client marks it): the words say so, and where to
+        // see why.
+        for stopped in [
+            "ipc LAN_DIAL: the local raven-node service stopped during the request (the \
+             connection closed before it answered); the frames may have been delivered",
+            "ipc ONION_DIAL: raven-node did not answer in time: it is busy or stuck; try again \
+             in a moment, or run `ash doctor` (timed out); the frames may have been delivered",
+        ] {
+            let text = bridge::may_have_arrived_text(&ctx, stopped, "\"hi\"", &retry(true));
+            let (kind, plain) = explain_send(&text, "Bob");
+            assert_eq!(kind, OutcomeKind::Waiting { background: true }, "{text}");
+            assert_eq!(
+                says(&plain),
+                (
+                    "It may already be on Bob's computer: Raven's background program stopped \
+                     answering during the send.",
+                    "Wait. Don't send it again. Press N to see why it stopped.",
+                    Action::OpenNetwork,
+                ),
+                "{text}"
+            );
+            assert_eq!(plain.technical, stopped);
+        }
+        // An answer raven-node gave that could not be read: it did answer.
+        let garbled = "ipc LAN_DIAL: IPC_FRAME; the frames may have been delivered";
+        let text = bridge::may_have_arrived_text(&ctx, garbled, "\"hi\"", &retry(true));
+        assert_eq!(says(&explain_send(&text, "Bob").1), there, "{text}");
     }
 
     #[test]

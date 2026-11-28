@@ -122,6 +122,43 @@ impl Outcome {
     }
 }
 
+/// raven-node's outbox says the message was written, or may have been since
+/// its send answered, whatever its state: listed as `sent`, or as one that
+/// may have left this computer (`may_have_left`: a later attempt broke once
+/// its frames began to go out, or a friend holds a copy).
+fn written_since(outbox: Option<&OutboxItem>) -> bool {
+    outbox.is_some_and(|item| item.state == "sent" || item.may_have_left)
+}
+
+/// Whether a message of yours that a stop ends may already be on the
+/// friend's computer: raven-node's outbox says it was written, or may have
+/// been ([`written_since`]); else its send in this session got as far as
+/// the friend's Raven, or may have, whatever the outbox lists yet; else,
+/// for one this session did not send, raven-node tried it, or its history
+/// says it was sent.
+fn stop_may_have_arrived(
+    outbox: Option<&OutboxItem>,
+    state: State,
+    outcome: Option<&Outcome>,
+) -> bool {
+    written_since(outbox)
+        || match outcome {
+            Some(outcome) => !outcome.never_written(),
+            None => match outbox {
+                Some(item) => item.attempts > 0,
+                None => state == State::Sent,
+            },
+        }
+}
+
+/// Whether the same text sent again as a new message may show twice: the
+/// first may be on the friend's computer, unless its send in this session
+/// reached nothing of theirs and raven-node's outbox has not written it, or
+/// may have, since ([`written_since`]).
+fn may_arrive_twice(outbox: Option<&OutboxItem>, outcome: Option<&Outcome>) -> bool {
+    written_since(outbox) || !outcome.is_some_and(Outcome::never_written)
+}
+
 /// One message sent in this session.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
@@ -260,6 +297,23 @@ pub(crate) struct View {
 }
 
 impl View {
+    /// What its send in this session answered, once it did.
+    fn outcome(&self) -> Option<&Outcome> {
+        self.pending.as_ref().and_then(|p| p.outcome.as_ref())
+    }
+
+    /// Whether a stop says it may already be on the friend's computer
+    /// ([`stop_may_have_arrived`]).
+    fn stop_may_have_arrived(&self) -> bool {
+        stop_may_have_arrived(self.outbox.as_ref(), self.state, self.outcome())
+    }
+
+    /// Whether the same text sent again may show twice
+    /// ([`may_arrive_twice`]).
+    fn may_arrive_twice(&self) -> bool {
+        may_arrive_twice(self.outbox.as_ref(), self.outcome())
+    }
+
     /// When its receipt came, when that was noticeably later than it was
     /// written (`bridge::LATE_DELIVERY_MS`): the apps then say when (E1: a
     /// message that waited an hour said only "Delivered").
@@ -2242,11 +2296,7 @@ impl Inner {
             // again as a new message. It may arrive twice when the first one
             // was written to the friend's computer.
             _ => {
-                let may_arrive_twice = !view
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.outcome.as_ref())
-                    .is_some_and(Outcome::never_written);
+                let may_arrive_twice = view.may_arrive_twice();
                 let mut sent = match &attachment {
                     // A photo: a new message carries the same attachment,
                     // its offer made again from its row (attachments.rs).
@@ -2301,16 +2351,7 @@ impl Inner {
             return Ok(json!({"message": view.json(), "changed": false}));
         }
         let mid = view.mid.clone().unwrap_or_default();
-        let written = match &view.outbox {
-            Some(item) => item.state == "sent" || item.attempts > 0,
-            None => view.state == State::Sent,
-        };
-        let may_have_arrived = written
-            && !view
-                .pending
-                .as_ref()
-                .and_then(|p| p.outcome.as_ref())
-                .is_some_and(Outcome::never_written);
+        let may_have_arrived = view.stop_may_have_arrived();
         let dir = self.data_dir()?;
         bridge::outbox_cancel(dir, &mid).map_err(|why| {
             ApiError::new(
@@ -3626,6 +3667,113 @@ mod tests {
         let written = listed("sent", "p2p_dial", "NO_ACK_YET");
         let v = views(&mut book, &history, &written, &[], 10);
         assert_eq!(v[0].path.as_ref().map(|p| p.kind), Some("p2p"));
+    }
+
+    /// A stop says a message may have arrived, and a send again that it may
+    /// show twice, once raven-node's outbox says an attempt wrote it or may
+    /// have, whatever its send said (one that never reached the friend's
+    /// Raven) and whatever its state; its own send's words count before the
+    /// outbox lists or tries it; with neither, as before (an older
+    /// raven-node sends no `may_have_left`).
+    #[test]
+    fn a_later_write_or_its_own_send_says_it_may_have_arrived() {
+        let never = Outcome::Waiting {
+            background: true,
+            connect: true,
+        };
+        let on_its_way = Outcome::Waiting {
+            background: true,
+            connect: false,
+        };
+        let tried = OutboxItem {
+            attempts: 2,
+            ..item("queued", 0)
+        };
+        let maybe = OutboxItem {
+            may_have_left: true,
+            ..tried.clone()
+        };
+        let waiting = State::Waiting;
+        // A send that reached nothing, tried again by raven-node.
+        assert!(!stop_may_have_arrived(Some(&tried), waiting, Some(&never)));
+        assert!(!may_arrive_twice(Some(&tried), Some(&never)));
+        // One of its tries may have written it: still queued.
+        assert!(stop_may_have_arrived(Some(&maybe), waiting, Some(&never)));
+        assert!(may_arrive_twice(Some(&maybe), Some(&never)));
+        // Ended, its time run out.
+        let expired = OutboxItem {
+            may_have_left: true,
+            ..item("expired", 0)
+        };
+        assert!(may_arrive_twice(Some(&expired), Some(&never)));
+        // Written once, whatever its send said.
+        let sent = item("sent", 0);
+        assert!(stop_may_have_arrived(
+            Some(&sent),
+            State::Sent,
+            Some(&never)
+        ));
+        assert!(may_arrive_twice(Some(&sent), Some(&never)));
+        // Its own dial broke on its way: before the outbox lists or tries it.
+        let listed = item("queued", 0);
+        assert!(stop_may_have_arrived(
+            Some(&listed),
+            waiting,
+            Some(&on_its_way)
+        ));
+        assert!(stop_may_have_arrived(None, waiting, Some(&on_its_way)));
+        assert!(may_arrive_twice(None, Some(&on_its_way)));
+        // Not sent by this session: raven-node tried it, or its history
+        // says it was sent.
+        assert!(!stop_may_have_arrived(Some(&listed), waiting, None));
+        assert!(stop_may_have_arrived(Some(&tried), waiting, None));
+        assert!(stop_may_have_arrived(None, State::Sent, None));
+        assert!(!stop_may_have_arrived(None, waiting, None));
+        assert!(may_arrive_twice(None, None));
+        // Nothing was queued.
+        let not_sent = Outcome::NotSent { meet_first: false };
+        assert!(!stop_may_have_arrived(None, waiting, Some(&not_sent)));
+        assert!(!may_arrive_twice(None, Some(&not_sent)));
+    }
+
+    /// A stop and a send again read the message's own outbox item and send:
+    /// one whose send never reached the friend's Raven, which a later try of
+    /// raven-node's may have written (still queued).
+    #[test]
+    fn a_messages_stop_and_send_again_read_its_outbox_item_and_its_send() {
+        let mut book = MessageBook::default();
+        book.pendings.push(pending(
+            Job::Done,
+            Some(Outcome::Waiting {
+                background: true,
+                connect: true,
+            }),
+        ));
+        let history = vec![entry("ab", "out", "hi", "queued")];
+        let listed = |may_have_left: bool| OutboxSnap {
+            answered: true,
+            worker_running: true,
+            items: HashMap::from([(
+                "ab".to_owned(),
+                OutboxItem {
+                    attempts: 2,
+                    may_have_left,
+                    ..item("queued", 0)
+                },
+            )]),
+            ..Default::default()
+        };
+        let v = views(&mut book, &history, &listed(false), &[], 10);
+        assert_eq!(
+            (v[0].id.as_str(), v[0].state),
+            ("pending-1", State::Waiting)
+        );
+        assert!(!v[0].stop_may_have_arrived());
+        assert!(!v[0].may_arrive_twice());
+        let v = views(&mut book, &history, &listed(true), &[], 10);
+        assert_eq!(v[0].state, State::Waiting);
+        assert!(v[0].stop_may_have_arrived());
+        assert!(v[0].may_arrive_twice());
     }
 
     #[test]

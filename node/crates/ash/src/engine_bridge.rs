@@ -519,6 +519,12 @@ pub const QUEUED_PREFIX: &str = super::ext::QUEUED_PREFIX;
 pub const UNCONFIRMED_PREFIX: &str = super::ext::UNCONFIRMED_PREFIX;
 /// The words of a queued outcome that say raven-node keeps retrying it.
 pub const BACKGROUND_RETRY: &str = super::ext::BACKGROUND_RETRY;
+/// The words of a queued outcome that say its message may already be on the
+/// friend's computer: its own dial broke once its frames began to go out, or
+/// may have. They are the outcome's start: look for them there alone
+/// (`starts_with`), as the message's quoted text and the outcome's
+/// `(technical: ...)` may hold them too.
+pub const MAY_HAVE_ARRIVED: &str = super::ext::MAY_HAVE_ARRIVED;
 
 /// What the CLI refuses in typed message text before anything is sent: an
 /// escape sequence or another control character (tab and line breaks are

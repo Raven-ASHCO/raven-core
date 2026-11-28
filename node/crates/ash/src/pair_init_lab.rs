@@ -37,9 +37,10 @@ use raven_core::session_reset::{
 };
 
 use super::ext::{
-    earlier_undelivered_text, friendly_send_error, not_sent_text, offline_stage_full_text,
-    parked_text, peer_reset_unreachable_text, queue_full_text, queued_text, quoted_preview,
-    recorded_locally_failed_text, unconfirmed_text, ResetWhy, RetryNote, SendCtx,
+    earlier_undelivered_text, friendly_send_error, may_have_arrived_text, not_sent_text,
+    offline_stage_full_text, parked_text, peer_reset_unreachable_text, queue_full_text,
+    queued_text, quoted_preview, recorded_locally_failed_text, unconfirmed_text, ResetWhy,
+    RetryNote, SendCtx,
 };
 use super::trace_delivery;
 
@@ -1945,7 +1946,13 @@ const ONION_SECOND_TRY_WITHIN: Duration = Duration::from_secs(30);
 /// (the same sealed envelope; a copy that did arrive is answered as a
 /// duplicate, never shown twice), and a failure says that Tor answered
 /// ([`ONION_CHECKED_THEN_LOST`]), a link that closed after the write too
-/// (T1 c: the send's loop tells a superseded session's refusal apart).
+/// (T1 c: the send's loop tells a superseded session's refusal apart). The
+/// failure it tells is the second's, unless the first says more may have
+/// reached the friend ([`frames_reach`]): its own frames went out, or may
+/// have, and the second's did not (an earlier link's may have), or an
+/// earlier link's did and nothing of the second's. A close after the first
+/// try's write is then told as a lost link, as the second try's failure
+/// was: the link was lost, never a refusal that ends a row.
 fn dial_after_tor_check<T>(
     second_within: Duration,
     mut dial: impl FnMut() -> Result<T, String>,
@@ -1957,7 +1964,7 @@ fn dial_after_tor_check<T>(
         // write (`_DIAL_PEER_CLOSED`) is a lost Tor link far more often than
         // the friend refusing: it gets the second try too (§9), and a copy
         // that did arrive is answered as a duplicate.
-        Err(e) => {
+        Err(first) => {
             let again = if started.elapsed() < second_within {
                 if super::ext::verbose() {
                     eprintln!(
@@ -1968,16 +1975,31 @@ fn dial_after_tor_check<T>(
                 note(format!(
                     "Tor message dial: second try after {:.1} s ({:?})",
                     started.elapsed().as_secs_f64(),
-                    super::ext::classify_cause(&e)
+                    super::ext::classify_cause(&first)
                 ));
-                dial()
+                // A second try that says less may have reached the friend
+                // than the first ([`frames_reach`]: the first's own frames
+                // went out, or may have, the second's did not) hides what
+                // the friend may hold, so the send goes by the first. Its
+                // close after the write is told as a lost link (as
+                // `dial_on_links` tells an earlier link's): the second try
+                // did not get through either, so it is not the friend's
+                // refusal of a superseded session's row (T1 c), which would
+                // end the row and ask the friend again.
+                dial().map_err(|e| {
+                    if frames_reach(&first) > frames_reach(&e) {
+                        first.replace(PEER_REFUSED_CODE, LINK_LOST_CODE)
+                    } else {
+                        e
+                    }
+                })
             } else {
                 note(format!(
                     "Tor message dial: no second try, it failed after {:.1} s ({:?})",
                     started.elapsed().as_secs_f64(),
-                    super::ext::classify_cause(&e)
+                    super::ext::classify_cause(&first)
                 ));
-                Err(e)
+                Err(first)
             };
             again.map_err(|e| format!("{ONION_CHECKED_THEN_LOST}: {e}"))
         }
@@ -3134,18 +3156,23 @@ const PROBE_BACKOFF: Duration = Duration::from_millis(150);
 
 /// The daemon's text when the peer's listener closed the connection *during the
 /// handshake*: it is at its connection limit (or not a RAVEN node), and nothing
-/// of ours was sent.
+/// of ours was sent on that connection. Over Tor a kept link may have taken
+/// the frames before it: the error then says they may have gone
+/// ([`raven_core::outbox::FRAMES_MAY_HAVE_GONE`]).
 fn peer_shed_the_connection(err: &str) -> bool {
     err.contains("closed the connection during the handshake")
 }
 
 /// Run `attempt`, retrying (with doubling back-off plus a little jitter) while the
 /// peer's listener sheds load. Only for dials, whose refusal *during the
-/// handshake* proves no frame reached the peer, so repeating them cannot
-/// duplicate anything: a burst of concurrent `ash send`s all dial at once, and the
-/// listener's small per-source handshake cap used to turn the overflow into "peer
-/// unreachable" or a queued message. Any other error, and the last attempt's, is
-/// returned as is.
+/// handshake* proves the refused connection carried no frame: a burst of
+/// concurrent `ash send`s all dial at once, and the listener's small per-source
+/// handshake cap used to turn the overflow into "peer unreachable" or a queued
+/// message. A try whose frames may have gone all the same (over Tor, a kept
+/// link that took them before the fresh one was refused) is repeated too, as
+/// the peer keeps one copy of a message, and the failure that ends the retries
+/// then says the frames may have gone, whatever the last try says: the peer
+/// may hold them. Any other error, and the last attempt's, is returned as is.
 fn retry_while_peer_sheds_load<T>(
     attempts: u32,
     first_backoff: Duration,
@@ -3153,15 +3180,21 @@ fn retry_while_peer_sheds_load<T>(
     mut attempt: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     use rand::Rng;
+    use raven_core::outbox::{frames_may_have_gone, FRAMES_MAY_HAVE_GONE};
     let mut backoff = first_backoff;
     let mut n = 1;
+    let mut went = false;
     loop {
         match attempt() {
             Err(e) if peer_shed_the_connection(&e) && n < attempts => {
+                went |= frames_may_have_gone(&e);
                 let jitter = rand::thread_rng().gen_range(0..=backoff.as_millis() as u64 / 2);
                 sleep(backoff + Duration::from_millis(jitter));
                 backoff *= 2;
                 n += 1;
+            }
+            Err(e) if went && !frames_may_have_gone(&e) => {
+                return Err(format!("{e}{FRAMES_MAY_HAVE_GONE}"))
             }
             other => return other,
         }
@@ -3599,6 +3632,15 @@ const SUPERSEDED_SESSION: &str = "it was sealed under an older connection that t
 /// reason for (not a contact, no session with us, a session it no longer holds).
 const PEER_REFUSED_CODE: &str = "_DIAL_PEER_CLOSED";
 
+/// What `raven send` puts in place of [`PEER_REFUSED_CODE`] when a link closed
+/// after its frames went out and that was no refusal: an earlier link of a
+/// send's dial ([`dial_on_links`]), or a Tor try that a second try could not
+/// get through after ([`dial_after_tor_check`]). The words raven-node gave
+/// it stay ("the peer closed the connection ..."), so the apps read the code
+/// first (ext.rs's `classify_cause`): a message that reads it did not go out
+/// on that link, and the contact refused nothing.
+pub(crate) const LINK_LOST_CODE: &str = "_DIAL_LINK_LOST";
+
 fn is_peer_refusal(detail: &str) -> bool {
     detail.contains(PEER_REFUSED_CODE)
 }
@@ -3797,12 +3839,15 @@ fn send_indexed_text(
     let collect_only = std::cell::Cell::new(false);
     let carry_batch = std::cell::Cell::new(false);
     let batch_dialled = std::cell::Cell::new(false);
-    // The dial that carried them wrote their frames: it was answered, the
-    // friend refused it, or its link closed after the write.
+    // The dial that carried them wrote their frames, or may have: it was
+    // answered, the friend refused it, its link closed after the write, or
+    // it failed once its frames began to go out.
     let batch_written = std::cell::Cell::new(false);
     // T1 (c): the current dial's Tor link closed after the write, on this
     // send's session: a lost link, not the friend refusing, but its frames
-    // left this computer.
+    // left this computer. Or the dial failed once its own frames began to
+    // go out (raven-node's word, [`own_frames_may_have_gone`]): they may
+    // have left it. Either way the friend may hold its object.
     let lost_after_write = std::cell::Cell::new(false);
     let mut dial = |digest: &[u8; 32], bytes: &[u8]| {
         lost_after_write.set(false);
@@ -3962,9 +4007,19 @@ fn send_indexed_text(
                 let lost =
                     closed && carrier == DialCarrier::Onion && *dial_session.borrow() == session_id;
                 let refused = closed && !lost;
-                lost_after_write.set(lost);
-                batch_written.set(batch_written.get() || (with_batch && closed));
-                if lost {
+                // It failed once its own frames began to go out, and before
+                // their answers came: the link broke or ran out of time while
+                // they went, or the friend's reply could not be read. Not the
+                // friend refusing: the same as a lost link, its frames may
+                // have left this computer (never said to have never left),
+                // and it goes again (a copy that did arrive is answered as a
+                // duplicate). The earlier rows on its dial may have gone out
+                // with an earlier link of it too.
+                let gone = !closed && own_frames_may_have_gone(&e);
+                lost_after_write.set(lost || gone);
+                batch_written
+                    .set(batch_written.get() || (with_batch && (closed || some_frames_went(&e))));
+                if lost || gone {
                     if let Some(mid) = dial_mid.get() {
                         let _ = raven_core::outbox::set_object_unsent(data_dir, &mid, false, now);
                     }
@@ -4200,8 +4255,11 @@ fn send_indexed_text(
                 if queued_offline.replace(false) {
                     // Handed (back) to the outbox queue, nothing taken on the
                     // wire: it stays queued, ahead of this message. A prepared
-                    // row was never written by a carrier at all: say so (a
-                    // Tor link that closed after the write did write it).
+                    // row no carrier ever wrote never left this computer: say
+                    // so. One a contact read before (its record says it was
+                    // written), or whose dial here failed once its frames
+                    // began to go out, may have left it: never say so, as a
+                    // queued row reads only this mark.
                     if !resend {
                         if record.is_none() {
                             handoff.record(&row.message_id, expiry);
@@ -4209,7 +4267,7 @@ fn send_indexed_text(
                         let _ = raven_core::outbox::set_object_unsent(
                             data_dir,
                             &row.message_id,
-                            !lost_after_write.get(),
+                            never_left && !lost_after_write.get(),
                             now,
                         );
                     }
@@ -4542,19 +4600,24 @@ fn send_indexed_text(
             // worker never lists it as sent.
             let detail = dial_err.borrow().clone().unwrap_or_default();
             handoff.record_own(&outbound.message_id, expires);
-            // A Tor link that closed after the write (T1 c) did write it.
+            // A Tor link that closed after the write (T1 c) did write it, and
+            // a dial that failed once its frames began to go out may have.
             let _ = raven_core::outbox::set_object_unsent(
                 data_dir,
                 &outbound.message_id,
                 !lost_after_write.get(),
                 now,
             );
-            return Err(queued_text(
-                ctx,
-                &format!("{detail}; mid={mid}…"),
-                &quoted_preview(text),
-                &handoff.note_own(&outbound.message_id, expires),
-            ));
+            let raw = format!("{detail}; mid={mid}…");
+            let retry = handoff.note_own(&outbound.message_id, expires);
+            // Not "they did not answer": its own dial got through to them
+            // and broke while its frames went out (a refusal keeps its own
+            // words, T1 c).
+            return Err(if lost_after_write.get() && !is_peer_refusal(&detail) {
+                may_have_arrived_text(ctx, &raw, &quoted_preview(text), &retry)
+            } else {
+                queued_text(ctx, &raw, &quoted_preview(text), &retry)
+            });
         }
         trace_delivery::trace_event(
             "ash/pair_init_lab.rs:send_indexed_text",
@@ -4722,7 +4785,10 @@ fn dial_chunks(frames: &[Vec<u8>]) -> Vec<std::ops::Range<usize>> {
 /// links, one after the other: their replies together, and the last link's
 /// path. A link before the last that fails ends it: the frames after it did
 /// not go out, so its error is told as a lost link, never as a refusal of
-/// them (`_DIAL_PEER_CLOSED` would mark the last ones written).
+/// them (`_DIAL_PEER_CLOSED` would mark the last ones written). A link after
+/// the first that fails, the last one too, says the links before it went out
+/// ([`EARLIER_LINKS_WENT`]): their replies are not told, and the rows they
+/// carried may be on the friend's computer.
 fn dial_on_links(
     data_dir: &Path,
     carrier: DialCarrier,
@@ -4747,16 +4813,70 @@ fn dial_on_links(
                 all.frames.extend(reply.frames);
                 all.path = reply.path;
             }
-            Err(e) if k + 1 == chunks.len() => return Err(e),
             Err(e) => {
+                let e = if k > 0 {
+                    format!("{e} {EARLIER_LINKS_WENT}")
+                } else {
+                    e
+                };
+                if k + 1 == chunks.len() {
+                    return Err(e);
+                }
                 return Err(format!(
-                    "{} (an earlier link of this send; the frames after it did not go out)",
-                    e.replace(PEER_REFUSED_CODE, "_DIAL_LINK_LOST")
-                ))
+                    "{} {EARLIER_LINK_FAILED}",
+                    e.replace(PEER_REFUSED_CODE, LINK_LOST_CODE)
+                ));
             }
         }
     }
     Ok(all)
+}
+
+/// What [`dial_on_links`] says of a failure of a link after the first: the
+/// links before it went out and were answered, so the rows they carried may
+/// be on the friend's computer ([`some_frames_went`]), although their
+/// answers are not told. Never raven-node's word for frames that may have
+/// gone ([`raven_core::outbox::frames_may_have_gone`]): the dial's own
+/// object goes on its last link.
+const EARLIER_LINKS_WENT: &str = "(the links of this send before this one went out)";
+
+/// Whether any frame of a failed dial may be on the friend's computer: its
+/// failing link's frames went out, or may have, or an earlier link of it
+/// went out ([`EARLIER_LINKS_WENT`]). The rows it carried may have left
+/// this computer.
+fn some_frames_went(error: &str) -> bool {
+    raven_core::outbox::frames_may_have_gone(error) || error.contains(EARLIER_LINKS_WENT)
+}
+
+/// What [`dial_on_links`] says of a failure of an earlier link of a send:
+/// the frames after it, the dial's own (last) one among them, did not go
+/// out.
+const EARLIER_LINK_FAILED: &str =
+    "(an earlier link of this send; the frames after it did not go out)";
+
+/// Whether a send's dial failed once its own frames began to go out, and
+/// before their answers came (raven-node's word for it,
+/// [`raven_core::outbox::frames_may_have_gone`]): the friend may hold the
+/// object it dialled. Not when an earlier link of the dial failed
+/// ([`EARLIER_LINK_FAILED`]): that one may have carried earlier rows, never
+/// the object itself, which goes last.
+fn own_frames_may_have_gone(error: &str) -> bool {
+    raven_core::outbox::frames_may_have_gone(error) && !error.contains(EARLIER_LINK_FAILED)
+}
+
+/// How much of a failed dial may have reached the friend, by its error: 2
+/// when its own frames went out, or may have ([`own_frames_may_have_gone`]:
+/// the object it dialled, and the rows on its earlier links), 1 when only
+/// an earlier link's did ([`some_frames_went`]: rows batched before the
+/// object), 0 when nothing went out.
+fn frames_reach(error: &str) -> u8 {
+    if own_frames_may_have_gone(error) {
+        2
+    } else if some_frames_went(error) {
+        1
+    } else {
+        0
+    }
 }
 
 /// An earlier queued message collected for the new message's dial (T1 a).
@@ -4809,7 +4929,14 @@ fn finish_batch(end: BatchEnd<'_, '_>) {
     let (replies, handled, written, dialled): (Vec<Vec<u8>>, &[usize], bool, bool) = match end.dial
     {
         Some(Ok(reply)) => (reply.frames, &[], true, true),
-        Some(Err(e)) => (Vec::new(), &[], is_peer_refusal(&e), true),
+        // Refused once taken, or failed once its frames began to go out, or
+        // after an earlier link of it went out: the friend may hold them.
+        Some(Err(e)) => (
+            Vec::new(),
+            &[],
+            is_peer_refusal(&e) || some_frames_went(&e),
+            true,
+        ),
         None => (end.replies.to_vec(), end.handled, end.written, end.dialled),
     };
     for (i, ack) in ack_frames(&replies).into_iter().enumerate() {
@@ -5533,6 +5660,120 @@ mod tests {
         let e = got.unwrap_err();
         assert!(e.starts_with(ONION_CHECKED_THEN_LOST), "{e}");
         assert!(is_peer_refusal(&e), "{e}");
+    }
+
+    /// A second Tor try that fails before its frames go out hid a first
+    /// one whose frames went out, or may have: the send told the friend's
+    /// silence, and its message was called one that never left. The first
+    /// is told then (and when the second failed on an earlier link only), a
+    /// close after its write as a lost link (the second try did not get
+    /// through either: never a refusal that ends a row); any other pair
+    /// tells the second, as before.
+    #[test]
+    fn a_tor_second_try_that_fails_before_its_frames_tells_the_first() {
+        use raven_core::outbox::FRAMES_MAY_HAVE_GONE;
+        let run = |first: &str, second: &str| {
+            let mut plan =
+                vec![Err::<u8, _>(first.to_string()), Err(second.to_string())].into_iter();
+            dial_after_tor_check(
+                Duration::from_secs(30),
+                || plan.next().expect("a planned try"),
+                &mut |_| {},
+            )
+            .unwrap_err()
+        };
+        let lost = "ONION_UNREACHABLE (the onion service did not answer)";
+        let broke = format!("ipc ONION_DIAL: onion write timeout{FRAMES_MAY_HAVE_GONE}");
+        let closed = format!(
+            "ipc ONION_DIAL: ONION{PEER_REFUSED_CODE}: the peer closed the connection without \
+             replying; the frames were sent, delivery is unconfirmed and a retry is safe"
+        );
+        let told = |e: &str| {
+            e.strip_prefix(&format!("{ONION_CHECKED_THEN_LOST}: "))
+                .map(str::to_string)
+        };
+
+        assert_eq!(told(&run(&broke, lost)), Some(broke.clone()));
+        let e = run(&closed, lost);
+        assert_eq!(
+            told(&e),
+            Some(closed.replace(PEER_REFUSED_CODE, "_DIAL_LINK_LOST"))
+        );
+        assert!(!is_peer_refusal(&e), "{e}");
+        assert!(own_frames_may_have_gone(&e), "{e}");
+        // A first try whose frames went out on an earlier link only: the
+        // send's own did not, and the word stays the earlier link's.
+        let earlier = format!("{broke} {EARLIER_LINK_FAILED}");
+        let e = run(&earlier, lost);
+        assert_eq!(told(&e), Some(earlier.clone()));
+        assert!(!own_frames_may_have_gone(&e), "{e}");
+        // A second try that failed on an earlier link after a first whose
+        // own frames went out, or may have: the second's own did not go
+        // out, so the first tells; the other way round, the second.
+        assert_eq!(told(&run(&broke, &earlier)), Some(broke.clone()));
+        let e = run(&closed, &earlier);
+        assert_eq!(
+            told(&e),
+            Some(closed.replace(PEER_REFUSED_CODE, "_DIAL_LINK_LOST"))
+        );
+        assert!(own_frames_may_have_gone(&e), "{e}");
+        assert_eq!(told(&run(&earlier, &broke)), Some(broke.clone()));
+        assert_eq!(told(&run(&earlier, &earlier)), Some(earlier.clone()));
+        // A first try whose earlier links went out before a later one
+        // failed before its frames: told over a second that sent nothing.
+        let links_went = format!("{lost} {EARLIER_LINKS_WENT}");
+        assert_eq!(told(&run(&links_went, lost)), Some(links_went.clone()));
+        assert_eq!(told(&run(lost, &links_went)), Some(links_went.clone()));
+        assert_eq!(told(&run(&links_went, &broke)), Some(broke.clone()));
+        // The second tells: it failed before its frames as well, or its
+        // frames went out, or may have, too.
+        assert_eq!(told(&run(lost, lost)), Some(lost.to_string()));
+        assert_eq!(told(&run(lost, &broke)), Some(broke.clone()));
+        assert_eq!(told(&run(&broke, &closed)), Some(closed.clone()));
+        assert_eq!(told(&run(&closed, &broke)), Some(broke.clone()));
+    }
+
+    /// Whether a send's dial failed once its own frames began to go out: not
+    /// when an earlier link of the dial failed (its own did not go out), nor
+    /// when it failed before any frame.
+    #[test]
+    fn a_dial_whose_own_frames_may_have_gone_is_told_apart() {
+        use raven_core::outbox::FRAMES_MAY_HAVE_GONE;
+        let broke = format!("ipc LAN_DIAL: lan write timeout{FRAMES_MAY_HAVE_GONE}");
+        assert!(own_frames_may_have_gone(&broke));
+        assert!(own_frames_may_have_gone(
+            "ipc LAN_DIAL: LAN_DIAL_PEER_CLOSED: the peer closed the connection without \
+             replying; the frames were sent, delivery is unconfirmed and a retry is safe"
+        ));
+        assert!(!own_frames_may_have_gone(&format!(
+            "{broke} {EARLIER_LINK_FAILED}"
+        )));
+        assert!(!own_frames_may_have_gone(
+            "ipc LAN_DIAL: lan connect: cannot connect to <address> (connection refused)"
+        ));
+        assert!(!own_frames_may_have_gone(
+            "ipc LAN_DIAL: lan dial to <address> timed out after 45s while handshake"
+        ));
+        // A link after the first that failed before its frames: the links
+        // before it went out, so the rows they carried may have left this
+        // computer, but the dial's own object did not go out.
+        let refused = "ipc LAN_DIAL: lan connect: cannot connect to <address> (connection refused)";
+        let after_links = format!("{refused} {EARLIER_LINKS_WENT}");
+        assert!(!own_frames_may_have_gone(&after_links));
+        assert!(
+            !raven_core::outbox::frames_may_have_gone(&after_links),
+            "never raven-node's word"
+        );
+        assert!(some_frames_went(&after_links));
+        assert!(!some_frames_went(refused));
+        assert!(some_frames_went(&broke));
+        let earlier = format!("{refused} {EARLIER_LINKS_WENT} {EARLIER_LINK_FAILED}");
+        assert!(some_frames_went(&earlier));
+        assert_eq!(frames_reach(&broke), 2);
+        assert_eq!(frames_reach(&format!("{broke} {EARLIER_LINK_FAILED}")), 1);
+        assert_eq!(frames_reach(&after_links), 1);
+        assert_eq!(frames_reach(&earlier), 1);
+        assert_eq!(frames_reach(refused), 0);
     }
 
     /// Field test E3 round 2: a send's Tor check ended after 5.2 s with
@@ -6930,6 +7171,22 @@ mod send_path_tests {
         /// Dials with frames whose link closes once the peer took them all,
         /// before any reply comes back (a Tor circuit that dropped).
         close_after_write: AtomicUsize,
+        /// Dials with frames whose link breaks once the peer took them all,
+        /// before any reply comes back, as raven-node words a write or a
+        /// read that ran out of time then: the frames may have been
+        /// delivered.
+        break_after_write: AtomicUsize,
+        /// Once a fault after the write fired (`close_after_write`,
+        /// `break_after_write`), the peer is down: a second try fails
+        /// before its frames go out.
+        down_after_write_fault: std::sync::atomic::AtomicBool,
+        /// Dials with frames the peer answers in full, after each of which
+        /// it is down: the next link of the same send cannot connect.
+        down_after_answer: AtomicUsize,
+        /// Frame-less dials (a send's check) that fail with raven-node's
+        /// word that frames may have gone (its route hints and update
+        /// exchange go first), before it answers again.
+        break_probes: AtomicUsize,
         /// What the peer saw: the frame count of each dial that carried a
         /// message, in order.
         message_dials: std::sync::Mutex<Vec<usize>>,
@@ -7240,6 +7497,7 @@ mod send_path_tests {
                     .map_or(0, |r| r.len());
                 faults.recorded.lock().unwrap().push(records);
             }
+            let switch = mode;
             let mode = mode.load(Ordering::SeqCst);
             let shed = !frames.is_empty() && fire(&faults.shed_frame_dials);
             if mode == DOWN {
@@ -7248,6 +7506,12 @@ mod send_path_tests {
                 } else {
                     "lan connect: cannot connect to 127.0.0.1:9 (connection refused)"
                 })
+            } else if frames.is_empty() && fire(&faults.break_probes) {
+                error(&format!(
+                    "{} write timeout{}",
+                    label.to_ascii_lowercase(),
+                    raven_core::outbox::FRAMES_MAY_HAVE_GONE
+                ))
             } else if shed {
                 // The listener hung up in the middle of the handshake: nothing
                 // of ours was processed.
@@ -7280,8 +7544,24 @@ mod send_path_tests {
                         }
                     }
                 }
-                if failure.is_none() && !frames.is_empty() && fire(&faults.close_after_write) {
+                let after_write = failure.is_none() && !frames.is_empty();
+                if after_write && fire(&faults.close_after_write) {
                     failure = Some(peer_closed.clone());
+                } else if after_write && fire(&faults.break_after_write) {
+                    failure = Some(format!(
+                        "{} write timeout{}",
+                        label.to_ascii_lowercase(),
+                        raven_core::outbox::FRAMES_MAY_HAVE_GONE
+                    ));
+                }
+                if after_write
+                    && failure.is_some()
+                    && faults.down_after_write_fault.load(Ordering::SeqCst)
+                {
+                    switch.store(DOWN, Ordering::SeqCst);
+                }
+                if after_write && failure.is_none() && fire(&faults.down_after_answer) {
+                    switch.store(DOWN, Ordering::SeqCst);
                 }
                 match failure {
                     Some(text) => error(&text),
@@ -7703,6 +7983,346 @@ mod send_path_tests {
         );
     }
 
+    /// A message whose own dial broke once the friend took its frames (a
+    /// write or a read that ran out of time: raven-node says the frames may
+    /// have been delivered) was called one that never left this computer:
+    /// unsent, and "they did not answer". It may already be on the friend's
+    /// computer: not unsent, and the words say so. It goes again, and the
+    /// copy that did arrive is not shown twice. A dial that reached nobody
+    /// keeps its words, and its message never left.
+    #[test]
+    fn a_message_whose_own_dial_broke_after_the_write_may_have_arrived() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        let rig = Rig::new(0xD0);
+        rig.send("hello").unwrap();
+        rig.faults.break_after_write.store(1, Ordering::SeqCst);
+
+        let err = rig.send("broke on its way").unwrap_err();
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(err.starts_with(MAY_HAVE_ARRIVED), "{err}");
+        assert!(!err.contains("did not answer"), "{err}");
+        assert!(
+            err.contains(raven_core::outbox::FRAMES_MAY_HAVE_GONE),
+            "{err}"
+        );
+        assert_eq!(rig.bob_inbox(), vec!["broke on its way", "hello"]);
+        let waiting = rig.alice_waiting();
+        assert_eq!(waiting.len(), 1, "queued");
+        assert!(
+            alice_record(&rig, &waiting[0].message_id).is_some_and(|r| !r.unsent),
+            "it may have left this computer"
+        );
+
+        rig.send("later").unwrap();
+        assert_eq!(rig.bob_inbox(), vec!["broke on its way", "hello", "later"]);
+        assert_eq!(rig.alice_pending(), 0);
+        assert!(
+            rig.alice_history()
+                .iter()
+                .all(|(_, state)| state == "delivered"),
+            "{:?}",
+            rig.alice_history()
+        );
+
+        let down = Rig::new(0xD3);
+        down.send("hello").unwrap();
+        down.set_mode(DOWN);
+        let err = down.send("never left").unwrap_err();
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(!err.contains(MAY_HAVE_ARRIVED), "{err}");
+        let waiting = down.alice_waiting();
+        assert_eq!(waiting.len(), 1, "queued");
+        assert!(alice_record(&down, &waiting[0].message_id).is_some_and(|r| r.unsent));
+    }
+
+    /// Over Tor the same, and a second try that fails before its frames go
+    /// out (the friend is gone by then) no longer hides that the first
+    /// one's may have arrived: the send told the second's failure, and its
+    /// message was called one that never left. A close after the first's
+    /// write is told as a lost link then, not as the friend's refusal.
+    #[test]
+    fn over_tor_a_second_try_that_fails_first_keeps_the_first_tries_word() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        for (seed, close) in [(0xD6, false), (0xE0, true)] {
+            let rig = Rig::onion(seed);
+            rig.send("hello over tor").unwrap();
+            let fault = if close {
+                &rig.faults.close_after_write
+            } else {
+                &rig.faults.break_after_write
+            };
+            fault.store(1, Ordering::SeqCst);
+            rig.faults
+                .down_after_write_fault
+                .store(true, Ordering::SeqCst);
+            let before = rig.faults.message_dials().len();
+
+            let err = rig.send("on its way").unwrap_err();
+            assert_eq!(
+                rig.faults.message_dials()[before..],
+                [1, 1],
+                "{seed:#x}: the second try ran"
+            );
+            assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+            assert!(err.starts_with(MAY_HAVE_ARRIVED), "{err}");
+            assert!(err.contains(ONION_CHECKED_THEN_LOST), "{err}");
+            assert!(!is_peer_refusal(&err), "{err}");
+            assert_eq!(rig.bob_inbox(), vec!["hello over tor", "on its way"]);
+            let waiting = rig.alice_waiting();
+            assert_eq!(waiting.len(), 1, "{seed:#x}: queued");
+            assert!(
+                alice_record(&rig, &waiting[0].message_id).is_some_and(|r| !r.unsent),
+                "{seed:#x}: it may have left this computer"
+            );
+
+            rig.faults
+                .down_after_write_fault
+                .store(false, Ordering::SeqCst);
+            rig.set_mode(UP);
+            rig.send("later").unwrap();
+            assert_eq!(
+                rig.bob_inbox(),
+                vec!["hello over tor", "later", "on its way"]
+            );
+            assert_eq!(rig.alice_pending(), 0);
+        }
+    }
+
+    /// The earlier messages that went out with it on its broken dial may
+    /// have arrived too: one queued while the friend could not be reached
+    /// is no longer called unsent.
+    #[test]
+    fn earlier_messages_on_a_dial_that_broke_after_the_write_are_not_unsent() {
+        let rig = Rig::new(0xE3);
+        rig.send("hello").unwrap();
+        rig.set_mode(DOWN);
+        assert!(rig.send("held back").is_err());
+        let held = rig.alice_waiting().remove(0).message_id;
+        assert!(alice_record(&rig, &held).is_some_and(|r| r.unsent));
+        rig.set_mode(UP);
+        rig.faults.break_after_write.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("the new one").unwrap_err();
+        assert_eq!(rig.faults.message_dials()[before..], [2], "one link, both");
+        assert!(
+            err.starts_with(super::super::ext::MAY_HAVE_ARRIVED),
+            "{err}"
+        );
+        assert_eq!(rig.bob_inbox(), vec!["held back", "hello", "the new one"]);
+        let waiting = rig.alice_waiting();
+        assert_eq!(waiting.len(), 2, "both wait for their ACKs");
+        assert!(
+            waiting
+                .iter()
+                .all(|row| alice_record(&rig, &row.message_id).is_some_and(|r| !r.unsent)),
+            "both may have left this computer"
+        );
+
+        rig.send("later").unwrap();
+        assert_eq!(
+            rig.bob_inbox(),
+            vec!["held back", "hello", "later", "the new one"]
+        );
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// The earlier messages on a link of their own (the new message failed
+    /// before its dial): one whose link broke once the friend took it may
+    /// have arrived as well, never unsent.
+    #[test]
+    fn earlier_messages_on_their_own_link_that_broke_after_the_write_are_not_unsent() {
+        let rig = Rig::new(0xE6);
+        rig.send("hello").unwrap();
+        rig.set_mode(DOWN);
+        assert!(rig.send("held back").is_err());
+        let held = rig.alice_waiting().remove(0).message_id;
+        assert!(alice_record(&rig, &held).is_some_and(|r| r.unsent));
+        rig.set_mode(UP);
+        rig.faults.break_after_write.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("bad\u{1b}[31mtext").unwrap_err();
+        assert!(err.starts_with("NOT SENT: "), "{err}");
+        assert_eq!(
+            rig.faults.message_dials()[before..],
+            [1],
+            "a link of its own"
+        );
+        assert_eq!(rig.bob_inbox(), vec!["held back", "hello"]);
+        assert!(
+            alice_record(&rig, &held).is_some_and(|r| !r.unsent),
+            "it may have left this computer"
+        );
+
+        rig.send("later").unwrap();
+        assert_eq!(rig.bob_inbox(), vec!["held back", "hello", "later"]);
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// Sixteen messages queued while Bob could not be reached go first,
+    /// on the first link of the new message's dial, and stay queued in the
+    /// store until their answers come.
+    fn sixteen_queued(rig: &Rig) -> Vec<[u8; 16]> {
+        rig.send("hello").unwrap();
+        rig.set_mode(DOWN);
+        for i in 0..SEND_DIAL_FRAMES {
+            assert!(rig.send(&format!("queued {i:02}")).is_err());
+        }
+        let queued: Vec<[u8; 16]> = rig.alice_waiting().iter().map(|r| r.message_id).collect();
+        assert_eq!(queued.len(), SEND_DIAL_FRAMES);
+        assert!(queued
+            .iter()
+            .all(|mid| alice_record(rig, mid).is_some_and(|r| r.unsent)));
+        rig.set_mode(UP);
+        queued
+    }
+
+    /// The new message's row among those waiting (not one of `queued`).
+    fn new_row(rig: &Rig, queued: &[[u8; 16]]) -> [u8; 16] {
+        rig.alice_waiting()
+            .into_iter()
+            .find(|row| !queued.contains(&row.message_id))
+            .expect("the new one waits")
+            .message_id
+    }
+
+    /// A dial whose first link (the earlier messages) broke once Bob took
+    /// them, before its last link (the new message) went out: the earlier
+    /// ones may have arrived and are no longer unsent, but the new message
+    /// never left this computer: it stays unsent, and its words never say
+    /// it may already be there.
+    #[test]
+    fn a_new_message_behind_an_earlier_link_that_broke_never_may_have_arrived() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        let rig = Rig::new(0xF4);
+        let queued = sixteen_queued(&rig);
+        rig.faults.break_after_write.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("the new one").unwrap_err();
+        assert_eq!(rig.faults.message_dials()[before..], [16], "its first link");
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(!err.starts_with(MAY_HAVE_ARRIVED), "{err}");
+        assert_eq!(
+            rig.bob_inbox().len(),
+            1 + SEND_DIAL_FRAMES,
+            "the earlier ones"
+        );
+        assert!(
+            alice_record(&rig, &new_row(&rig, &queued)).is_some_and(|r| r.unsent),
+            "it never left this computer"
+        );
+        assert!(
+            queued
+                .iter()
+                .all(|mid| alice_record(&rig, mid).is_some_and(|r| !r.unsent)),
+            "they may have left this computer"
+        );
+
+        rig.send("later").unwrap();
+        assert_eq!(rig.bob_inbox().len(), SEND_DIAL_FRAMES + 3, "one copy each");
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// A dial whose first link (the earlier messages) was answered, and
+    /// whose last link (the new message) could not connect: Bob took the
+    /// earlier ones, although their answers are not told, so they are no
+    /// longer unsent; the new message never left this computer.
+    #[test]
+    fn earlier_messages_on_a_link_answered_before_a_later_one_failed_are_not_unsent() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        let rig = Rig::new(0xF6);
+        let queued = sixteen_queued(&rig);
+        rig.faults.down_after_answer.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("the new one").unwrap_err();
+        assert_eq!(rig.faults.message_dials()[before..], [16, 1], "both links");
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(!err.starts_with(MAY_HAVE_ARRIVED), "{err}");
+        assert_eq!(rig.bob_inbox().len(), 1 + SEND_DIAL_FRAMES);
+        assert!(
+            alice_record(&rig, &new_row(&rig, &queued)).is_some_and(|r| r.unsent),
+            "it never left this computer"
+        );
+        assert!(
+            queued
+                .iter()
+                .all(|mid| alice_record(&rig, mid).is_some_and(|r| !r.unsent)),
+            "Bob took them"
+        );
+
+        rig.set_mode(UP);
+        rig.send("later").unwrap();
+        assert_eq!(rig.bob_inbox().len(), SEND_DIAL_FRAMES + 3, "one copy each");
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// The earlier messages on links of their own (the new message failed
+    /// before its dial), more than one link takes: the first was answered,
+    /// the second could not connect. Bob took those of the first: they are
+    /// no longer unsent (nor, as one flag stands for the dial's rows, the
+    /// one on the link that failed: the safe side).
+    #[test]
+    fn earlier_messages_on_their_own_links_answered_before_one_failed_are_not_unsent() {
+        let rig = Rig::new(0xF8);
+        sixteen_queued(&rig);
+        rig.set_mode(DOWN);
+        assert!(rig.send("one more").is_err());
+        let queued: Vec<[u8; 16]> = rig.alice_waiting().iter().map(|r| r.message_id).collect();
+        assert_eq!(queued.len(), SEND_DIAL_FRAMES + 1);
+        rig.set_mode(UP);
+        rig.faults.down_after_answer.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("bad\u{1b}[31mtext").unwrap_err();
+        assert!(err.starts_with("NOT SENT: "), "{err}");
+        assert_eq!(
+            rig.faults.message_dials()[before..],
+            [16, 1],
+            "links of their own"
+        );
+        assert_eq!(rig.bob_inbox().len(), 1 + SEND_DIAL_FRAMES);
+        assert!(
+            queued
+                .iter()
+                .all(|mid| alice_record(&rig, mid).is_some_and(|r| !r.unsent)),
+            "Bob took the first link's"
+        );
+
+        rig.set_mode(UP);
+        rig.send("later").unwrap();
+        assert_eq!(rig.bob_inbox().len(), SEND_DIAL_FRAMES + 3, "one copy each");
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// A send's check that failed with raven-node's word that frames may
+    /// have gone (its route hints and update exchange go first) carried
+    /// none of the message: it never left this computer, and the words never
+    /// say it may already be there.
+    #[test]
+    fn a_failed_check_never_makes_the_message_one_that_may_have_arrived() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        let rig = Rig::new(0xEF);
+        rig.send("hello").unwrap();
+        rig.faults.break_probes.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("never went").unwrap_err();
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(
+            err.contains(raven_core::outbox::FRAMES_MAY_HAVE_GONE),
+            "the check's own word: {err}"
+        );
+        assert!(!err.contains(MAY_HAVE_ARRIVED), "{err}");
+        assert_eq!(rig.faults.message_dials().len(), before, "no message dial");
+        assert_eq!(rig.bob_inbox(), vec!["hello"]);
+        let waiting = rig.alice_waiting();
+        assert_eq!(waiting.len(), 1, "queued");
+        assert!(alice_record(&rig, &waiting[0].message_id).is_some_and(|r| r.unsent));
+    }
+
     /// T13 (b): a send held the friend's send lock across every Tor dial,
     /// so raven-node's outbox could not record what it got back (and the
     /// ACKs we owe the friend backed off) while it ran. The lock is held for
@@ -7755,10 +8375,7 @@ mod send_path_tests {
         // sent".
         assert_eq!(
             super::super::ext::waiting_messages_line(rig.a.path(), expired).as_deref(),
-            Some(
-                "Waiting messages: none (1 was sent but not confirmed in time and may have \
-                 arrived)."
-            )
+            Some("Waiting messages: none (1 was not confirmed in time and may have arrived).")
         );
         raven_core::horizon::set_lab_horizon_for_this_thread(None);
     }
@@ -7767,37 +8384,46 @@ mod send_path_tests {
     /// newer confirmed one (a re-pair) superseded, and whose peer refuses
     /// that row's retry once (it lost that session).
     fn superseded_rig(seed: u8) -> Rig {
-        let rig = Rig::new(seed);
+        let rig = superseded_rig_on(seed, DialCarrier::Lan);
+        rig.faults.refuse_messages.store(1, Ordering::SeqCst);
+        rig
+    }
+
+    /// The same over `carrier`, with no fault set.
+    fn superseded_rig_on(seed: u8, carrier: DialCarrier) -> Rig {
+        let rig = Rig::on(seed, carrier);
         rig.send("hello").unwrap();
         rig.set_mode(DOWN);
         let queued = rig.send("stuck on the old session").unwrap_err();
         assert!(queued.starts_with("not delivered yet"), "{queued}");
-        // A newer confirmed session with the same peer (a re-pair).
+        rig.set_mode(UP);
+        re_pair(&rig);
+        rig
+    }
+
+    /// A newer confirmed session with Bob (a re-pair): the rows of the
+    /// sessions before it are an older session's.
+    fn re_pair(rig: &Rig) {
         std::thread::sleep(Duration::from_millis(20));
         let old_sessions = rig.alice_sessions();
-        rig.set_mode(UP);
-        {
-            let bob_bundle = local_bundle(rig.b.path(), &rig.bob).unwrap();
-            let (init, key) =
-                create_initiator_pair_init(rig.a.path(), &rig.alice, &bob_bundle).unwrap();
-            let a_bundle = local_bundle(rig.a.path(), &rig.alice).unwrap();
-            let replies = dispatch_frame(
-                rig.b.path(),
-                &rig.bob,
-                &a_bundle,
-                &rig.alice.public_key_bytes(),
-                &wrap_pair_init(&rig.alice, &init).unwrap(),
-            )
+        let bob_bundle = local_bundle(rig.b.path(), &rig.bob).unwrap();
+        let (init, key) =
+            create_initiator_pair_init(rig.a.path(), &rig.alice, &bob_bundle).unwrap();
+        let a_bundle = local_bundle(rig.a.path(), &rig.alice).unwrap();
+        let replies = dispatch_frame(
+            rig.b.path(),
+            &rig.bob,
+            &a_bundle,
+            &rig.alice.public_key_bytes(),
+            &wrap_pair_init(&rig.alice, &init).unwrap(),
+        )
+        .unwrap();
+        let response = first_pair_response(&replies).expect("PairResponse");
+        IndexedSessionStore::open(rig.a.path())
+            .unwrap()
+            .confirm_verified_pair_response(&key, &init, &response, now_ms())
             .unwrap();
-            let response = first_pair_response(&replies).expect("PairResponse");
-            IndexedSessionStore::open(rig.a.path())
-                .unwrap()
-                .confirm_verified_pair_response(&key, &init, &response, now_ms())
-                .unwrap();
-        }
         assert_eq!(rig.alice_sessions(), old_sessions + 1);
-        rig.faults.refuse_messages.store(1, Ordering::SeqCst);
-        rig
     }
 
     /// A row sealed under a session the reachable peer refuses, while a newer
@@ -7835,6 +8461,175 @@ mod send_path_tests {
             !history.iter().any(|(_, state)| state == "failed"),
             "{history:?}"
         );
+        rig.send("later").unwrap();
+        assert_eq!(
+            rig.bob_inbox(),
+            vec![
+                "hello",
+                "later",
+                "on the new session",
+                "stuck on the old session"
+            ]
+        );
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// A message of an older session goes on a link of its own: one whose
+    /// link broke once the friend took it may have arrived (queued while the
+    /// friend could not be reached, it was unsent), and the new message,
+    /// which never went out behind it, still never left this computer.
+    #[test]
+    fn an_older_sessions_message_whose_own_link_broke_after_the_write_is_not_unsent() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        let rig = superseded_rig_on(0xE9, DialCarrier::Lan);
+        let old = rig.alice_waiting().remove(0).message_id;
+        assert!(alice_record(&rig, &old).is_some_and(|r| r.unsent));
+        rig.faults.break_after_write.store(1, Ordering::SeqCst);
+
+        let err = rig.send("on the new session").unwrap_err();
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(
+            !err.contains(MAY_HAVE_ARRIVED),
+            "its own frames never went: {err}"
+        );
+        assert_eq!(rig.bob_inbox(), vec!["hello", "stuck on the old session"]);
+        assert!(
+            alice_record(&rig, &old).is_some_and(|r| !r.unsent),
+            "it may have left this computer"
+        );
+        let new = rig
+            .alice_waiting()
+            .into_iter()
+            .find(|row| row.message_id != old)
+            .expect("the new one waits")
+            .message_id;
+        assert!(
+            alice_record(&rig, &new).is_some_and(|r| r.unsent),
+            "it never left this computer"
+        );
+
+        rig.send("later").unwrap();
+        assert_eq!(
+            rig.bob_inbox(),
+            vec![
+                "hello",
+                "later",
+                "on the new session",
+                "stuck on the old session"
+            ]
+        );
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// A prepared message no carrier ever wrote, as its route record says
+    /// (the record started over), of an older session: it goes on a link of
+    /// its own, which broke once Bob took it. Handed to the queue, it may
+    /// have left this computer, so it is never called unsent (a queued row
+    /// reads only that mark); the new message, which never went out behind
+    /// it, still never left.
+    #[test]
+    fn an_older_sessions_prepared_message_whose_own_link_broke_is_not_unsent() {
+        use super::super::ext::{MAY_HAVE_ARRIVED, QUEUED_PREFIX};
+        let rig = Rig::new(0xFA);
+        rig.send("hello").unwrap();
+        rig.faults.refuse_messages.store(1, Ordering::SeqCst);
+        let _ = rig.send("prepared").unwrap_err();
+        let row = rig.alice_waiting().remove(0);
+        assert_eq!(row.state, raven_core::EndpointOutboxState::Prepared);
+        clear_object_routes(rig.a.path(), &[row.message_id]).unwrap();
+        record_object_routes(
+            rig.a.path(),
+            &row.message_id,
+            &rig.bob.public_key_bytes(),
+            CarrierChoice::Auto,
+            &[],
+            now_ms() + 3_600_000,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(alice_record(&rig, &row.message_id).is_some_and(|r| !r.written && !r.unsent));
+        re_pair(&rig);
+        rig.faults.break_after_write.store(1, Ordering::SeqCst);
+        let before = rig.faults.message_dials().len();
+
+        let err = rig.send("on the new session").unwrap_err();
+        assert_eq!(rig.faults.message_dials()[before..], [1], "its own link");
+        assert!(err.starts_with(QUEUED_PREFIX), "{err}");
+        assert!(!err.starts_with(MAY_HAVE_ARRIVED), "{err}");
+        assert_eq!(rig.bob_inbox(), vec!["hello", "prepared"]);
+        let old = rig
+            .alice_waiting()
+            .into_iter()
+            .find(|r| r.message_id == row.message_id)
+            .expect("it still waits");
+        assert_eq!(
+            old.state,
+            raven_core::EndpointOutboxState::Queued,
+            "handed to the queue"
+        );
+        assert!(
+            alice_record(&rig, &row.message_id).is_some_and(|r| !r.unsent),
+            "it may have left this computer"
+        );
+        let new = new_row(&rig, &[row.message_id]);
+        assert!(
+            alice_record(&rig, &new).is_some_and(|r| r.unsent),
+            "it never left this computer"
+        );
+
+        rig.send("later").unwrap();
+        assert_eq!(
+            rig.bob_inbox(),
+            vec!["hello", "later", "on the new session", "prepared"]
+        );
+        assert_eq!(rig.alice_pending(), 0);
+    }
+
+    /// Over Tor, a message of an older session whose first try closed after
+    /// the write, and whose second try could not get through: the link was
+    /// lost, never the friend's refusal of that session, so it waits (it may
+    /// have arrived) and is not marked failed. Before, the second try's
+    /// failure was the one told; the first try's close must not end it now.
+    #[test]
+    fn over_tor_an_older_sessions_message_whose_link_was_lost_after_the_write_waits() {
+        let _horizon = HorizonOn::set(false);
+        let rig = superseded_rig_on(0xEC, DialCarrier::Onion);
+        let old = rig.alice_waiting().remove(0).message_id;
+        rig.faults.close_after_write.store(1, Ordering::SeqCst);
+        rig.faults
+            .down_after_write_fault
+            .store(true, Ordering::SeqCst);
+
+        let err = rig.send("on the new session").unwrap_err();
+        assert!(err.starts_with(super::super::ext::QUEUED_PREFIX), "{err}");
+        // The new message was not dialled: the link was lost at the older
+        // message's, whose close is no refusal (and never this one's).
+        assert!(err.contains(LINK_LOST_CODE), "{err}");
+        assert_eq!(
+            super::super::ext::classify_cause(&err),
+            super::super::ext::Cause::NotReachable,
+            "{err}"
+        );
+        assert!(err.contains("was lost partway through this send"), "{err}");
+        assert!(!err.contains("refused"), "{err}");
+        let history = rig.alice_history();
+        assert!(
+            !history.iter().any(|(_, state)| state == "failed"),
+            "{history:?}"
+        );
+        assert!(
+            rig.alice_waiting().iter().any(|row| row.message_id == old),
+            "it still waits"
+        );
+        assert!(
+            alice_record(&rig, &old).is_some_and(|r| !r.unsent),
+            "it may have left this computer"
+        );
+
+        rig.faults
+            .down_after_write_fault
+            .store(false, Ordering::SeqCst);
+        rig.set_mode(UP);
         rig.send("later").unwrap();
         assert_eq!(
             rig.bob_inbox(),
@@ -8285,6 +9080,47 @@ mod send_path_tests {
         );
     }
 
+    /// A prepared message the contact read and refused (its record says it
+    /// was written), handed to the queue by a later send that cannot reach
+    /// the contact, is not unsent: a queued row reads only that mark, and it
+    /// did leave this computer. It goes once more when the contact is back.
+    #[test]
+    fn a_written_prepared_message_handed_to_the_queue_is_not_unsent() {
+        let rig = Rig::new(0xF2);
+        rig.send("hello").unwrap();
+        rig.faults.refuse_messages.store(1, Ordering::SeqCst);
+        let refused = rig.send("read and refused").unwrap_err();
+        assert!(refused.starts_with("not delivered yet"), "{refused}");
+        let row = rig.alice_waiting().remove(0);
+        assert_eq!(row.state, raven_core::EndpointOutboxState::Prepared);
+        assert!(alice_record(&rig, &row.message_id).is_some_and(|r| r.written && !r.unsent));
+
+        rig.set_mode(DOWN);
+        let queued = rig.send("while away").unwrap_err();
+        assert!(queued.starts_with("not delivered yet"), "{queued}");
+        let handed = rig
+            .alice_waiting()
+            .into_iter()
+            .find(|r| r.message_id == row.message_id)
+            .expect("still waiting");
+        assert_eq!(
+            handed.state,
+            raven_core::EndpointOutboxState::Queued,
+            "handed to the queue"
+        );
+        let record = alice_record(&rig, &row.message_id).expect("recorded");
+        assert!(!record.unsent, "{record:?}");
+        let evidence = raven_core::outbox::object_route_evidence(rig.a.path(), now_ms()).unwrap();
+        assert!(!never_left_computer(true, evidence.get(&row.message_id)));
+
+        rig.set_mode(UP);
+        rig.send("back").unwrap();
+        assert_eq!(
+            rig.bob_inbox(),
+            vec!["back", "hello", "read and refused", "while away"]
+        );
+    }
+
     /// Cutoff pack follow-up (FU-4 re-verify): with raven-node down, `raven
     /// status` reads the store. A message queued while the contact could not
     /// be reached is still "queued" past its deadline (the route evidence
@@ -8323,7 +9159,7 @@ mod send_path_tests {
         assert!(alice_record(&rig, &row.message_id).is_some_and(|r| !r.unsent));
         assert_eq!(
             line(expired).as_deref(),
-            Some("Waiting messages: none (2 were sent but not confirmed in time and may have arrived).")
+            Some("Waiting messages: none (2 were not confirmed in time and may have arrived).")
         );
         raven_core::horizon::set_lab_horizon_for_this_thread(None);
     }
@@ -8383,6 +9219,65 @@ mod send_path_tests {
             .unwrap_err();
             assert_eq!((calls, err.as_str()), (1, other));
         }
+    }
+
+    /// Over Tor, a kept link may take the frames before the fresh link is
+    /// shed at the handshake: the try is repeated, and the failure that ends
+    /// the retries says the frames may have gone, whatever it says itself.
+    #[test]
+    fn a_shed_try_whose_frames_may_have_gone_is_told_when_the_retries_fail() {
+        use raven_core::outbox::{frames_may_have_gone, FRAMES_MAY_HAVE_GONE};
+        let shed = "ipc ONION_DIAL: peer closed the connection during the handshake (3 attempts); \
+                    the peer may be at its connection limit";
+        let shed_after_a_write = format!("{shed}{FRAMES_MAY_HAVE_GONE}");
+        let plain = "ipc ONION_DIAL: onion connect: unreachable (no descriptor)";
+        let run = |tries: Vec<Result<u32, String>>, attempts: u32| {
+            let mut tries = tries.into_iter();
+            let mut calls = 0;
+            let got = retry_while_peer_sheds_load(
+                attempts,
+                Duration::ZERO,
+                |_| {},
+                || {
+                    calls += 1;
+                    tries.next().expect("no more tries")
+                },
+            );
+            (calls, got)
+        };
+        // Shed after the kept link wrote, then a plain failure: told.
+        let (calls, got) = run(vec![Err(shed_after_a_write.clone()), Err(plain.into())], 5);
+        assert_eq!(calls, 2);
+        assert_eq!(got, Err(format!("{plain}{FRAMES_MAY_HAVE_GONE}")));
+        // The same, then shed plainly until the last attempt: told once.
+        let (calls, got) = run(
+            vec![
+                Err(shed_after_a_write.clone()),
+                Err(shed.into()),
+                Err(shed.into()),
+            ],
+            3,
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(got, Err(format!("{shed}{FRAMES_MAY_HAVE_GONE}")));
+        // A last failure that says so itself is not told twice.
+        let (_, got) = run(
+            vec![
+                Err(shed_after_a_write.clone()),
+                Err(shed_after_a_write.clone()),
+            ],
+            2,
+        );
+        assert_eq!(got, Err(shed_after_a_write.clone()));
+        // An answer after it stands.
+        let (calls, got) = run(vec![Err(shed_after_a_write), Ok(7)], 5);
+        assert_eq!((calls, got), (2, Ok(7)));
+        // Shed plainly, then a plain failure: nothing went, as before.
+        let (calls, got) = run(vec![Err(shed.into()), Err(plain.into())], 5);
+        assert_eq!(calls, 2);
+        let err = got.unwrap_err();
+        assert!(!frames_may_have_gone(&err), "{err}");
+        assert_eq!(err, plain);
     }
 
     #[test]
