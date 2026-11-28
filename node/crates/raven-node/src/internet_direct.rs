@@ -747,6 +747,8 @@ pub(crate) async fn serve_inbound_on<S: AsyncRead + AsyncWrite + Unpin>(
     // is added back to it.
     let mut deadline = tokio::time::Instant::now() + limits.handshake_deadline;
     let offers = crate::link::offers(link.carrier);
+    #[cfg(test)]
+    let offers = crate::hints::listener_offers_for_test(&data_dir, offers);
     let rrh1 = offers.contains(LinkFeatures::RRH1);
     // RLK1 (P6.35): Internet direct reads message 1 for a knock while it is
     // live; p2p and nearby never do.

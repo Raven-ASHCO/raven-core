@@ -191,6 +191,52 @@ impl Drop for LiveForTest {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Profiles whose Internet, p2p and Tor listeners on this thread act as
+    /// those of a node with route hints off ([`SilentForTest`]).
+    static SILENT_FOR_TEST: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: the node of one profile, as the listener of an Internet, p2p or
+/// Tor link on this thread, is one that never tells its route hints (an
+/// older build, or route hints off there): its hello offers no RRH1, so it
+/// tells none, asked or not, and takes none. Until dropped.
+#[cfg(test)]
+pub(crate) struct SilentForTest(PathBuf);
+
+#[cfg(test)]
+impl SilentForTest {
+    pub(crate) fn set(data_dir: &Path) -> Self {
+        SILENT_FOR_TEST.with(|s| s.borrow_mut().push(data_dir.to_path_buf()));
+        Self(data_dir.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for SilentForTest {
+    fn drop(&mut self) {
+        SILENT_FOR_TEST.with(|s| s.borrow_mut().retain(|d| *d != self.0));
+    }
+}
+
+/// The link features `offers` of a listener serving `data_dir`, without
+/// RRH1 while [`SilentForTest`] holds that profile.
+#[cfg(test)]
+pub(crate) fn listener_offers_for_test(
+    data_dir: &Path,
+    offers: raven_core::internet::LinkFeatures,
+) -> raven_core::internet::LinkFeatures {
+    use raven_core::internet::LinkFeatures as F;
+    if !SILENT_FOR_TEST.with(|s| s.borrow().iter().any(|d| d == data_dir)) {
+        return offers;
+    }
+    [F::PAD1, F::RUP1, F::ATT1]
+        .into_iter()
+        .fold(F::NONE, |all, f| all.with(f, offers.contains(f)))
+}
+
 /// The RLX1 payload of a LAN dialer's Noise XX message 3 (spec §3.2), only
 /// on a dial that will read: RRH1 asked for while route hints are live on
 /// LAN (`live`), PAD1 offered while link padding is (`pad`, Phase 6b

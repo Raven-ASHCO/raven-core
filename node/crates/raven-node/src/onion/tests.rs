@@ -2451,9 +2451,10 @@ async fn a_blocked_or_unpinned_contact_or_a_held_gate_closes_the_kept_link() {
 /// first send's four round trips), its hello asks, and the hints are held
 /// again; the send after it rides the new link. A kept link whose friend's
 /// hints are still held carries the next send as before (one round trip,
-/// no stream), and so does one whose friend's hints were never held (every
-/// other test here: route hints are off in them). The forgetting itself
-/// opens no stream and closes none: the old link goes with the next send.
+/// no stream), and so does one whose friend's hints were never held
+/// (`a_friend_that_never_tells_its_route_hints_keeps_its_link_ridden`). The
+/// forgetting itself opens no stream and closes none, not at the keeper's
+/// looks either: the old link goes with the next send.
 #[tokio::test(start_paused = true)]
 async fn a_kept_link_carries_no_batch_once_the_friends_route_hints_were_forgotten() {
     let _one_at_a_time = LAB_ONION.lock().await;
@@ -2498,6 +2499,8 @@ async fn a_kept_link_carries_no_batch_once_the_friends_route_hints_were_forgotte
     for (how, forget) in forgets {
         forget();
         assert!(!holds(), "{how}: forgotten");
+        // The keeper looks at the kept links twice meanwhile.
+        tokio::time::sleep(warm::LIMITS.sweep * 5 / 2).await;
         assert_eq!(
             (f.connects(), pool.len()),
             (streams, 1),
@@ -2816,6 +2819,239 @@ async fn a_dial_reads_the_friends_route_hints_only_for_a_kept_link() {
     pool.flush();
     crate::hints::forget_told(f.a.path());
     crate::hints::forget_told(f._b.path());
+}
+
+/// Route hints on here, and a friend that never tells its own (an older
+/// build, or route hints off there: its hello offers no RRH1). This
+/// profile holds none of its route hints at any dial, which is no
+/// forgetting: its kept link is ridden send after send (one round trip, no
+/// stream), not retired at every send's dial.
+#[tokio::test(start_paused = true)]
+async fn a_friend_that_never_tells_its_route_hints_keeps_its_link_ridden() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let _silent = crate::hints::SilentForTest::set(f._b.path());
+    let (pool, _gate) = test_pool(warm::LIMITS);
+    let holds = || !crate::hints::holds_no_hints(f.a.path(), &f.bob_pub);
+    let (acks, first) = f.program_sends(pool, "one").await;
+    assert_eq!(acks, 1);
+    assert_eq!((f.connects(), pool.len()), (1, 1), "{first:?}");
+    assert!(about(first, 4 * R), "a first send took {first:?}");
+    let mut texts = vec!["one".to_string()];
+    for text in ["two", "three", "four"] {
+        assert!(!holds(), "{text}: Bob never told");
+        let (acks, took) = f.program_sends(pool, text).await;
+        assert_eq!(acks, 1, "{text}");
+        assert_eq!(
+            (f.connects(), pool.len()),
+            (1, 1),
+            "{text}: ridden, not retired ({took:?})"
+        );
+        assert!(about(took, R), "{text}: a warm send took {took:?}");
+        texts.push(text.to_string());
+    }
+    assert!(!holds());
+    assert_eq!(inbox(f._b.path()), texts);
+    pool.flush();
+    crate::hints::forget_told(f.a.path());
+    crate::hints::forget_told(f._b.path());
+}
+
+/// A third verified friend of Alice's beside Bob ([`Friends::carol`]), with
+/// an onion side of her own in the same registry: Alice's helper dials both.
+struct Carol {
+    dir: tempfile::TempDir,
+    public: [u8; 32],
+    key_ac: raven_core::indexed_session_store::IndexedSessionRecordKey,
+    side: Side,
+}
+
+impl Friends {
+    /// Carol, paired with Alice and verified both ways; Alice's contact
+    /// book holds Bob and Carol. Her side is in memory (for a test whose
+    /// Friends are: `Knobs::memory`).
+    async fn carol(&self) -> Carol {
+        use crate::outbox::test_rig::{contacts, pair};
+        let dir = tempfile::tempdir().unwrap();
+        let carol = raven_core::load_or_create_identity(dir.path()).unwrap().0;
+        raven_core::device_cert::ensure_local_device_certificate(
+            dir.path(),
+            &carol,
+            raven_core::paths::PRIMARY_DEVICE_ID,
+        )
+        .unwrap();
+        raven_core::ensure_local_prekey(dir.path(), &carol).unwrap();
+        let public = carol.public_key_bytes();
+        let row = |name: &str, key: &[u8; 32]| {
+            format!(
+                r#"{{"petname":"{name}","public_tag":"","alias":"","address":"","pub_hex":"{}","pinned":true,"lan_dial":"","internet_dial":""}}"#,
+                hex::encode(key)
+            )
+        };
+        std::fs::write(
+            self.a.path().join("contacts.json"),
+            format!("[{},{}]", row("Bob", &self.bob_pub), row("Carol", &public)),
+        )
+        .unwrap();
+        contacts(dir.path(), &self.alice.public_key_bytes(), "", "", true);
+        let a_bundle = raven_core::lan_dispatch::local_bundle(self.a.path(), &self.alice).unwrap();
+        let c_bundle = raven_core::lan_dispatch::local_bundle(dir.path(), &carol).unwrap();
+        raven_core::lan_dispatch::cache_peer_bundle(self.a.path(), &c_bundle).unwrap();
+        raven_core::lan_dispatch::cache_peer_bundle(dir.path(), &a_bundle).unwrap();
+        let key_ac = pair(
+            self.a.path(),
+            &self.alice,
+            dir.path(),
+            &carol,
+            &a_bundle,
+            &c_bundle,
+        );
+        let side = side_with(
+            dir.path(),
+            self._registry.path(),
+            loopback::Knobs {
+                memory: true,
+                ..loopback::Knobs::default()
+            },
+        )
+        .await;
+        Carol {
+            dir,
+            public,
+            key_ac,
+            side,
+        }
+    }
+
+    /// [`Self::program_sends`] to Carol.
+    async fn program_sends_to(
+        &self,
+        carol: &Carol,
+        pool: &'static warm::WarmPool,
+        text: &str,
+    ) -> (usize, Duration) {
+        let sealed = seal_as(self.a.path(), &self.alice, &carol.key_ac, text, true);
+        let dial = |frames: Vec<Vec<u8>>| async move {
+            dial_with_pool(
+                pool,
+                ONION_WAITS,
+                self.a.path(),
+                &raven_core::onion::dial_for(&carol.side.hs_id),
+                &hex::encode(carol.public),
+                &frames,
+                DialMeta {
+                    send_check: frames.is_empty(),
+                    warm: true,
+                    ..DialMeta::default()
+                },
+            )
+            .await
+        };
+        let began = tokio::time::Instant::now();
+        let check = dial(Vec::new()).await.expect("the check answered");
+        assert!(!check.is_empty(), "Carol's offer");
+        let replies = dial(vec![sealed]).await.expect("delivered");
+        let took = began.elapsed();
+        (raven_core::outbox::ack_frames(&replies).len(), took)
+    }
+}
+
+/// Only the friend whose route hints were forgotten loses its kept link:
+/// Alice's kept link to Carol carries Carol's next sends as before (one
+/// round trip, no stream), before and after Bob's next send opened a new
+/// link for Bob, and the other way round.
+#[tokio::test(start_paused = true)]
+async fn forgetting_one_friends_route_hints_leaves_another_friends_link_kept() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let carol = f.carol().await;
+    let (pool, _gate) = test_pool(warm::LIMITS);
+    let holds = |who: &[u8; 32]| !crate::hints::holds_no_hints(f.a.path(), who);
+    assert_eq!(f.program_sends(pool, "to Bob").await.0, 1);
+    assert_eq!(f.program_sends_to(&carol, pool, "to Carol").await.0, 1);
+    assert_eq!((f.connects(), pool.len()), (2, 2), "a kept link each");
+    assert!(holds(&f.bob_pub) && holds(&carol.public));
+    let ridden = |took: Duration| about(took, R);
+    let fresh = |took: Duration| about(took, 4 * R);
+    raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+    // (whose send, what it costs: a ride of the kept link or a new link)
+    let steps: [(&str, bool); 4] = [
+        ("Carol", false),
+        ("Bob", true),
+        ("Carol", false),
+        ("Bob", false),
+    ];
+    let mut streams = 2;
+    for (n, (whose, new)) in steps.into_iter().enumerate() {
+        let text = format!("{n}: after Bob's were forgotten");
+        let (acks, took) = if whose == "Bob" {
+            f.program_sends(pool, &text).await
+        } else {
+            f.program_sends_to(&carol, pool, &text).await
+        };
+        streams += u64::from(new);
+        assert_eq!(acks, 1, "{whose} {n}");
+        assert_eq!(
+            (f.connects(), pool.len()),
+            (streams, 2),
+            "{whose} {n}: {took:?}"
+        );
+        assert!(
+            if new { fresh(took) } else { ridden(took) },
+            "{whose} {n}: {took:?}"
+        );
+    }
+    assert!(holds(&f.bob_pub), "Bob's new link asked, and Bob told");
+    // The other way round, and by a removal.
+    raven_core::learned_routes::forget(f.a.path(), &carol.public).unwrap();
+    let (acks, took) = f
+        .program_sends(pool, "Bob, after Carol's were forgotten")
+        .await;
+    assert_eq!(
+        (acks, f.connects(), pool.len()),
+        (1, streams, 2),
+        "{took:?}"
+    );
+    assert!(ridden(took), "Bob's link is ridden: {took:?}");
+    let (acks, took) = f.program_sends_to(&carol, pool, "Carol, after").await;
+    assert_eq!(
+        (acks, f.connects(), pool.len()),
+        (1, streams + 1, 2),
+        "{took:?}"
+    );
+    assert!(fresh(took), "Carol's link is new: {took:?}");
+    assert!(
+        holds(&carol.public),
+        "Carol's new link asked, and Carol told"
+    );
+    assert_eq!(inbox(f._b.path()).len(), 4);
+    assert_eq!(inbox(carol.dir.path()).len(), 4);
+    pool.flush();
+    for dir in [f.a.path(), f._b.path(), carol.dir.path()] {
+        crate::hints::forget_told(dir);
+    }
 }
 
 /// A batch whose reply wait ran out never leaves its link kept: not a fresh
