@@ -1553,7 +1553,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let friend = [7u8; 32];
         let other = [8u8; 32];
-        book(dir.path(), &[(friend, true), (other, true)], false);
+        // Contacts not verified: their offers stay here in every build
+        // (with pictures live a verified friend's go to the picture files).
+        book(dir.path(), &[(friend, false), (other, false)], false);
         let keep = |peer: &[u8; 32], mid: u8, seq: u64| {
             crate::lan_dispatch::persist_profile_offer(
                 dir.path(),

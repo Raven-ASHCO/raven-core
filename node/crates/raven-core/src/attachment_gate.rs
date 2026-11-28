@@ -63,21 +63,24 @@ pub fn lab_attachments_for_this_thread() -> Option<bool> {
 
 /// Hard enable for profile pictures
 /// (`docs/design/2026-11-profile-pictures.md` §23): setting one, sending it
-/// to verified friends, and taking and showing theirs. False: not field
-/// tested, not reviewed. A picture travels as an attachment, so this gate
-/// is never open while the attachments gate is shut.
-pub const PROFILE_PICTURES_PRODUCTION_ENABLED: bool = false;
+/// to verified friends, and taking and showing theirs. Switched on
+/// 2026-11-28 after the field rounds W7, W8 and W10; not independently
+/// reviewed. A picture travels as an attachment, so this gate is never open
+/// while the attachments gate is shut.
+pub const PROFILE_PICTURES_PRODUCTION_ENABLED: bool = true;
 
 const _: () = assert!(ATTACHMENTS_PRODUCTION_ENABLED || !PROFILE_PICTURES_PRODUCTION_ENABLED);
 
-/// The profile pictures gate's debug lab switch.
+/// The profile pictures gate's debug lab switch: "0" closes it (and
+/// `RAVEN_LAB_ATTACHMENTS=0` closes it with attachments).
 pub const LAB_PROFILE_PICTURES: &str = "RAVEN_LAB_PROFILE_PICTURES";
 
 /// The refusal every profile picture entry point gives while the gate is
-/// closed.
-pub const PROFILE_PICTURES_HOLD: &str = "PROFILE_PICTURES_HOLD: profile pictures are \
-    lab-only (debug RAVEN_LAB_TEST_A=1 RAVEN_LAB_ATTACHMENTS=1 RAVEN_LAB_PROFILE_PICTURES=1); \
-    PROFILE_PICTURES_PRODUCTION_ENABLED=false";
+/// closed: since the 2026-11-28 switch-on only a debug build closes it, or a
+/// security notice.
+pub const PROFILE_PICTURES_HOLD: &str = "PROFILE_PICTURES_HOLD: profile pictures are closed in \
+    this process (a debug build with RAVEN_LAB_PROFILE_PICTURES=0 or RAVEN_LAB_ATTACHMENTS=0, or \
+    a security notice); release builds have them on (PROFILE_PICTURES_PRODUCTION_ENABLED=true)";
 
 thread_local! {
     static PICTURES_LAB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -85,8 +88,8 @@ thread_local! {
 
 /// Profile pictures are live: attachments are ([`attachments_live`]), and
 /// the const (a release build follows it alone), or in a debug build this
-/// thread's override, else the lab switch with the Lab Test A unlock;
-/// unless a security notice holds `feature/profile-pictures`.
+/// thread's override, else the const unless `RAVEN_LAB_PROFILE_PICTURES=0`
+/// closes it; unless a security notice holds `feature/profile-pictures`.
 pub fn pictures_live() -> bool {
     let over = if cfg!(debug_assertions) {
         PICTURES_LAB.with(std::cell::Cell::get)
@@ -170,43 +173,57 @@ mod tests {
     }
 
     #[test]
-    fn profile_pictures_production_flag_is_off() {
+    fn profile_pictures_production_flag_is_on() {
         const {
-            assert!(!PROFILE_PICTURES_PRODUCTION_ENABLED);
+            assert!(PROFILE_PICTURES_PRODUCTION_ENABLED);
         }
     }
 
     #[test]
-    fn the_pictures_hold_names_the_flag_and_the_switches() {
+    fn the_pictures_hold_names_the_flag_and_the_close_switches() {
         assert!(PROFILE_PICTURES_HOLD.starts_with("PROFILE_PICTURES_HOLD:"));
-        assert!(PROFILE_PICTURES_HOLD.contains("PROFILE_PICTURES_PRODUCTION_ENABLED=false"));
-        assert!(PROFILE_PICTURES_HOLD.contains("RAVEN_LAB_PROFILE_PICTURES=1"));
-        assert!(PROFILE_PICTURES_HOLD.contains("RAVEN_LAB_ATTACHMENTS=1"));
+        assert!(PROFILE_PICTURES_HOLD.contains("PROFILE_PICTURES_PRODUCTION_ENABLED=true"));
+        assert!(PROFILE_PICTURES_HOLD.contains("RAVEN_LAB_PROFILE_PICTURES=0"));
+        assert!(PROFILE_PICTURES_HOLD.contains("RAVEN_LAB_ATTACHMENTS=0"));
+        assert!(!PROFILE_PICTURES_HOLD.contains("lab-only"));
     }
 
-    /// Runs in both builds, as [`attachments_is_inert_in_release_builds`]
-    /// does: a release build reads neither switch.
+    /// Runs in both builds, as
+    /// [`attachments_close_switch_is_inert_in_release_builds`] does: a
+    /// release build reads neither switch ("0" closes nothing there).
     #[test]
-    fn profile_pictures_is_inert_in_release_builds() {
+    fn profile_pictures_close_switch_is_inert_in_release_builds() {
+        let on = || {
+            crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_ATTACHMENTS)
+                && crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_PROFILE_PICTURES)
+        };
         if !cfg!(debug_assertions) {
-            std::env::set_var(crate::pair_init::LAB_TEST_A, "1");
-            std::env::set_var(LAB_ATTACHMENTS, "1");
-            std::env::set_var(LAB_PROFILE_PICTURES, "1");
-            assert!(
-                !pictures_live(),
-                "the switches opened the gate in a release build"
+            // Edition 2021: plain calls. No release test needs them unset.
+            std::env::set_var(LAB_ATTACHMENTS, "0");
+            std::env::set_var(LAB_PROFILE_PICTURES, "0");
+            assert_eq!(
+                pictures_live(),
+                on(),
+                "the switches closed the gate in a release build"
             );
             return;
         }
         let set = std::env::var(LAB_PROFILE_PICTURES).ok();
         let want = attachments_live()
-            && crate::pair_init::lab_switch_value(
+            && crate::pair_init::lab_gate_value(
                 true,
+                PROFILE_PICTURES_PRODUCTION_ENABLED,
                 crate::pair_init::lab_test_a_enabled(),
                 set.as_deref(),
             )
             && crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_PROFILE_PICTURES);
         assert_eq!(pictures_live(), want);
+        assert!(!crate::pair_init::lab_gate_value(
+            true,
+            PROFILE_PICTURES_PRODUCTION_ENABLED,
+            true,
+            Some("0")
+        ));
     }
 
     /// A picture travels as an attachment: with attachments off for this

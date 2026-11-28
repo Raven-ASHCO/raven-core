@@ -2082,21 +2082,23 @@ mod tests {
             history_row(d, "out", &FRIEND, 1, "delivered", &offer);
             history_row(d, "in", &FRIEND, 2, "received", &offer);
             history_row(d, "in", &FRIEND, 3, "received", "hello");
-        }
-        // A friend's profile offer is kept in a row no reader shows.
-        let profile_offer = Offer::no_profile([5u8; 16], 7, 0)
-            .unwrap()
-            .encode()
+            // A friend's profile offer is kept in a row no reader shows
+            // (with pictures live a verified friend's goes to the picture
+            // files instead).
+            let profile_offer = Offer::no_profile([5u8; 16], 7, 0)
+                .unwrap()
+                .encode()
+                .unwrap();
+            raven_core::lan_dispatch::persist_profile_offer(
+                d,
+                &FRIEND,
+                &[4u8; 16],
+                5,
+                7,
+                profile_offer.as_bytes(),
+            )
             .unwrap();
-        raven_core::lan_dispatch::persist_profile_offer(
-            d,
-            &FRIEND,
-            &[4u8; 16],
-            5,
-            7,
-            profile_offer.as_bytes(),
-        )
-        .unwrap();
+        }
         let on_disk = ChatHistory::load(d).unwrap();
         assert_eq!(on_disk.entries.len(), 4);
         assert!(on_disk.entries[0].body.starts_with("RVNATT/1 ref\n"));

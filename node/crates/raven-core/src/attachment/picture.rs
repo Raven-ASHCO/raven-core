@@ -1485,6 +1485,11 @@ mod tests {
 
     #[test]
     fn nothing_is_kept_or_offered_while_the_gate_is_shut() {
+        if !cfg!(debug_assertions) {
+            // A release build follows its const alone: the gate is open
+            // there, and no switch shuts it.
+            return;
+        }
         attachment_gate::set_lab_pictures_for_this_thread(Some(false));
         let home = profile(&[(FRIEND, true)]);
         let d = home.path();

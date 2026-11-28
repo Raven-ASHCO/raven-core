@@ -474,6 +474,11 @@ mod tests {
 
     #[test]
     fn with_the_gate_shut_nothing_is_read_and_every_operation_says_not_yet() {
+        if !cfg!(debug_assertions) {
+            // A release build follows its const alone: the gate is open
+            // there, and no switch shuts it.
+            return;
+        }
         attachment_gate::set_lab_pictures_for_this_thread(Some(false));
         let dir = tempfile::tempdir().unwrap();
         let inner = Inner::new(Ok(dir.path().to_path_buf()));
