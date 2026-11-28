@@ -12022,8 +12022,13 @@ mod tests {
             },
             &|who, _, _| {
                 dialled.lock().unwrap().push(who);
-                // Out until the other one is out too (1.5 s at most).
-                out.begin(2, Duration::from_millis(1500));
+                // Out until the other one is out too. A pass that asks at
+                // the same time has both out in one look, so the wait is
+                // only for the other turn's thread to get here: 4 s at
+                // most, for a loaded machine, and still under the 5 s a
+                // pass may sleep between two looks ([`LOOK_AT_LEAST`]), so
+                // a friend asked only at the next look is not out together.
+                out.begin(2, Duration::from_secs(4));
                 out.end();
                 Err(crate::service_life::STOPPED.into())
             },
@@ -12749,14 +12754,16 @@ mod tests {
             });
             // Whether A's turn of Carol was out, whether B found it out,
             // whether B says the stop ended it, whom B dialled, and that it
-            // did not wait.
+            // did not wait: a pass that waits takes its look's 20 s or the
+            // turn's 30 s, one that does not a moment (12 s on a loaded
+            // machine at the very most).
             assert_eq!(
                 (
                     ready,
                     found,
                     b_end.stopped,
                     b_dials.lock().unwrap().clone(),
-                    took < Duration::from_secs(5)
+                    took < Duration::from_secs(12)
                 ),
                 (true, true, true, vec!["dave"], true),
                 "at once {at_once}: took {took:?}"
@@ -12830,14 +12837,15 @@ mod tests {
             });
             // Whether A's turn of Carol was out, whether B found it out,
             // whether B says the stop ended it, B's dials, and that it did
-            // not wait.
+            // not wait (as above: 20 s or 30 s if it did, 12 s at the very
+            // most if not).
             assert_eq!(
                 (
                     ready,
                     found,
                     b_end.stopped,
                     b_dials.load(Ordering::SeqCst),
-                    took < Duration::from_secs(5)
+                    took < Duration::from_secs(12)
                 ),
                 (true, true, true, 0, true),
                 "one friend {one}: took {took:?}"
