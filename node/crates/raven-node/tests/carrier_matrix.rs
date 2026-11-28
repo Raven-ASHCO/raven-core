@@ -8925,12 +8925,21 @@ fn c90_sealed_book_admission_and_reload() {
     // Both ways.
     assert_delivered("a→b", &a.send("bob", "c90 hello from a"));
     assert!(b.inbox().contains("c90 hello from a"));
+    // B has sent nothing yet, so it has no file of route records: a send
+    // writes its message's record there, before its dial.
+    let routes_file = raven_core::outbox::OUTBOX_ROUTES_FILE;
+    assert!(a.dir.join(routes_file).exists(), "A sent a message");
+    assert!(!b.dir.join(routes_file).exists(), "B sent none yet");
     assert_delivered("b→a", &b.send("alice", "c90 hello from b"));
     assert!(a.inbox().contains("c90 hello from b"));
     // Status and doctor say it in words and counts, no names: the five
-    // files above, A's certificate, which B's link cached, and (privacy
-    // pack PP.6) where A's link came from (lan_seen.json), all sealed.
-    for name in ["peer_device_certs.json", "lan_seen.json"] {
+    // files above, A's certificate, which B's link cached, (privacy pack
+    // PP.6) where A's link came from (lan_seen.json) and, since a send
+    // writes its message's route record before its dial (W5-7, 2026-11-15),
+    // the file of those records (outbox_routes.json: B's own send made it,
+    // and it stays when the delivered message's record is cleared), all
+    // sealed: eight files, each of them named here or above.
+    for name in ["peer_device_certs.json", "lan_seen.json", routes_file] {
         assert!(
             raven_core::at_rest::is_sealed(&std::fs::read(b.dir.join(name)).unwrap()),
             "{name}"
@@ -8940,13 +8949,13 @@ fn c90_sealed_book_admission_and_reload() {
     let status = b.raven(&["status"], None);
     assert_eq!(
         status_row(&status.stdout, "at_rest"),
-        Some("encrypted on this computer (7 files)"),
+        Some("encrypted on this computer (8 files)"),
         "{}",
         status.all()
     );
     let doctor = b.raven(&["doctor"], None);
     assert!(
-        doctor.stdout.contains("  at_rest: state=sealed files=7\n"),
+        doctor.stdout.contains("  at_rest: state=sealed files=8\n"),
         "{}",
         doctor.all()
     );
