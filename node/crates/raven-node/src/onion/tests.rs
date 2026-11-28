@@ -2630,6 +2630,145 @@ async fn a_forgetting_during_a_fresh_links_first_batch_retires_that_link() {
     crate::hints::forget_told(f._b.path());
 }
 
+/// Review L2 of d97be07: a kept link that takes no batch since the friend's
+/// route hints were forgotten may still carry one (a photo's chunks, a
+/// slow reply; here a share of it this test holds). A new link built
+/// meanwhile was thrown away at check-in ("the friend's link is busy"), and
+/// every send of a burst after the forgetting opened a Tor stream of its
+/// own. Now the new link is kept beside the old one: the first send opens
+/// it (its hello asks, and Bob tells), the sends after it ride it, and the
+/// old link closes when its batch ends.
+#[tokio::test(start_paused = true)]
+async fn a_burst_after_a_forgetting_rides_one_new_link_while_the_old_one_finishes() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let (pool, _gate) = test_pool(warm::Limits {
+        sweep: Duration::from_secs(600),
+        ..warm::LIMITS
+    });
+    let holds = || !crate::hints::holds_no_hints(f.a.path(), &f.bob_pub);
+    assert_eq!(f.program_sends(pool, "one").await.0, 1);
+    assert_eq!((f.connects(), pool.len()), (1, 1), "a kept link");
+    assert!(holds());
+    // A batch on the kept link that has not ended.
+    let key = warm::WarmKey::new(f.a.path(), f.bob_pub, f.side_b.hs_id, f.side_a.token);
+    let riding = pool
+        .checkout(&key, 0, true)
+        .expect("a share of the kept link");
+    raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+    let mut texts = vec!["one".to_string()];
+    for (n, text) in ["two", "three", "four"].into_iter().enumerate() {
+        let (acks, took) = f.program_sends(pool, text).await;
+        assert_eq!(acks, 1, "{text}");
+        assert_eq!(
+            (f.connects(), pool.len()),
+            (2, 2),
+            "{text}: one new link, kept beside the old one ({took:?})"
+        );
+        let want = if n == 0 { 4 * R } else { R };
+        assert!(about(took, want), "{text}: {took:?}, want {want:?}");
+        assert!(holds(), "{text}: the new link's hello asked, and Bob told");
+        texts.push(text.to_string());
+    }
+    drop(riding);
+    assert_eq!(pool.len(), 1, "the old link closed with its batch");
+    let (acks, took) = f.program_sends(pool, "five").await;
+    assert_eq!(acks, 1);
+    assert_eq!((f.connects(), pool.len()), (2, 1), "{took:?}");
+    assert!(about(took, R), "the new link still carries: {took:?}");
+    texts.push("five".to_string());
+    assert_eq!(inbox(f._b.path()), texts);
+    pool.flush();
+    crate::hints::forget_told(f.a.path());
+    crate::hints::forget_told(f._b.path());
+}
+
+/// A batch that rides a kept link when the friend's route hints are
+/// forgotten finishes on it and is delivered once (one round trip, its own
+/// ACK, no second copy): the next batch, whose dial finds the hints
+/// forgotten, neither takes that link nor closes it under the batch; it
+/// goes on a new link, which is kept. The old link closes as soon as its
+/// last batch ends, not at the keeper's next look.
+#[tokio::test(start_paused = true)]
+async fn a_batch_riding_when_the_route_hints_are_forgotten_finishes_once_on_its_link() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let (pool, _gate) = test_pool(warm::Limits {
+        sweep: Duration::from_secs(600),
+        ..warm::LIMITS
+    });
+    let holds = || !crate::hints::holds_no_hints(f.a.path(), &f.bob_pub);
+    assert_eq!(f.program_sends(pool, "one").await.0, 1);
+    assert_eq!((f.connects(), pool.len()), (1, 1), "a kept link");
+    assert!(holds());
+    let riding = seal_as(f.a.path(), &f.alice, &f.key_ab, "riding", true);
+    let after = seal_as(
+        f.a.path(),
+        &f.alice,
+        &f.key_ab,
+        "after the forgetting",
+        true,
+    );
+    let began = tokio::time::Instant::now();
+    let ride = async {
+        let replies = f
+            .program_dials(pool, ONION_WAITS, std::slice::from_ref(&riding))
+            .await;
+        (replies, began.elapsed(), pool.len())
+    };
+    let next = async {
+        // The batch on the kept link is written at once, its ACK comes one
+        // round trip later.
+        tokio::time::sleep(R / 4).await;
+        raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+        f.program_dials(pool, ONION_WAITS, std::slice::from_ref(&after))
+            .await
+    };
+    let ((rode, took, kept_then), went) = tokio::join!(ride, next);
+    let rode = rode.expect("delivered");
+    assert_eq!(f.acked(&rode), [message_id(&riding)], "its own ACK");
+    assert!(about(took, R), "it rode the kept link to its end: {took:?}");
+    assert_eq!(kept_then, 0, "the old link closed with its last batch");
+    let went = went.expect("delivered");
+    assert_eq!(f.acked(&went), [message_id(&after)], "its own ACK");
+    assert_eq!(
+        (f.connects(), pool.len()),
+        (2, 1),
+        "one new link, the next batch's, kept"
+    );
+    assert!(holds(), "the new link's hello asked, and Bob told");
+    assert_eq!(
+        inbox(f._b.path()),
+        ["one", "riding", "after the forgetting"],
+        "each once"
+    );
+    pool.flush();
+    crate::hints::forget_told(f.a.path());
+    crate::hints::forget_told(f._b.path());
+}
+
 /// A batch whose reply wait ran out never leaves its link kept: not a fresh
 /// link (its read may have stopped part way through a frame), nor a kept
 /// one (its reply may still come, and would be taken for the next batch's).

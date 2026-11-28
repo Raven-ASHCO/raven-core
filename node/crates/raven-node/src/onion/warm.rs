@@ -316,8 +316,10 @@ impl Drop for WarmLink {
     }
 }
 
-/// Kept links, one per friend, and the keeper that looks at them; and the
-/// onion services whose last link failed (speed design M5).
+/// Kept links, one per friend (beside it, for as long as a batch still
+/// rides it, one that takes no more since the friend's route hints were
+/// forgotten), and the keeper that looks at them; and the onion services
+/// whose last link failed (speed design M5).
 pub(crate) struct WarmPool {
     limits: Limits,
     /// The warm gate (W1).
@@ -410,8 +412,9 @@ impl WarmPool {
     /// [`Limits::depth`] of them, past its limits, or kept while this
     /// profile held the friend's route hints, which it holds no more
     /// (`holds_hints`, as the batch's dial read it: [`WarmLink::hints_now`]);
-    /// then it closes once no batch rides it. With the gate shut every link
-    /// closes.
+    /// then it closes once no batch rides it. A link marked so is passed
+    /// over from then on: the batches on it finish there, and it closes
+    /// after the last ([`Self::end`]). With the gate shut every link closes.
     pub(crate) fn checkout(
         &'static self,
         key: &WarmKey,
@@ -425,7 +428,11 @@ impl WarmPool {
         let now = Instant::now();
         let (lease, closed) = {
             let mut inner = self.lock();
-            let at = inner.links.iter().position(|l| l.key == *key)?;
+            // One marked forgotten takes no batch: it only finishes its own.
+            let at = inner
+                .links
+                .iter()
+                .position(|l| l.key == *key && !l.hints_forgotten)?;
             let link = &mut inner.links[at];
             link.hints_now(holds_hints);
             if link.may_take(&self.limits, now, more) {
@@ -455,9 +462,11 @@ impl WarmPool {
 
     /// A batch on the link `id` ended ([`Lease::end`]): a check, or one
     /// with every reply it waited for, leaves the link for the next one
-    /// (unless it carried its frames and no batch rides it any more); any
-    /// other end closes it, and every batch still on it sees it closed. A
-    /// check put nothing on the link: its last batch stays the one before.
+    /// (unless no batch rides it any more and it carried its frames, or was
+    /// kept while the friend's route hints were held, which are forgotten:
+    /// [`WarmLink::hints_now`]); any other end closes it, and every batch
+    /// still on it sees it closed. A check put nothing on the link: its last
+    /// batch stays the one before.
     fn end(&self, id: u64, how: Ended) {
         let closed = {
             let mut inner = self.lock();
@@ -471,7 +480,8 @@ impl WarmPool {
                 link.trip = Some(trip);
             }
             let keep = !matches!(how, Ended::Broken)
-                && (link.written < self.limits.frames || link.in_flight > 0);
+                && (link.in_flight > 0
+                    || (link.written < self.limits.frames && !link.hints_forgotten));
             (!keep).then(|| inner.links.swap_remove(at))
         };
         drop(closed);
@@ -480,7 +490,11 @@ impl WarmPool {
     /// Keep `link` for its friend's next batches: an older link of the same
     /// friend closes (unless batches ride it: then this one is not kept),
     /// and past the cap so does the one no batch rides whose last batch is
-    /// oldest. Nothing is kept while the gate is shut, nor a link that
+    /// oldest. An older link that takes no batch since the friend's route
+    /// hints were forgotten ([`WarmLink::hints_now`]) is no reason not to
+    /// keep this one: it stays beside it while batches still ride it (they
+    /// finish there, and it closes after the last, [`Self::end`]) and counts
+    /// for no cap. Nothing is kept while the gate is shut, nor a link that
     /// carried its frames.
     pub(crate) fn checkin(&'static self, link: WarmLink) {
         if !self.live() || link.written >= self.limits.frames {
@@ -489,23 +503,26 @@ impl WarmPool {
         let mut closed = Vec::new();
         {
             let mut inner = self.lock();
+            let riding = |l: &WarmLink| l.in_flight > 0 && l.alive();
             let busy = inner
                 .links
                 .iter()
-                .any(|l| l.key.same_friend(&link.key) && l.in_flight > 0 && l.alive());
+                .any(|l| l.key.same_friend(&link.key) && riding(l) && !l.hints_forgotten);
             if busy {
                 closed.push(link);
             } else {
                 let mut at = 0;
                 while at < inner.links.len() {
-                    if inner.links[at].key.same_friend(&link.key) {
+                    let old = &inner.links[at];
+                    if old.key.same_friend(&link.key) && !(old.hints_forgotten && riding(old)) {
                         closed.push(inner.links.swap_remove(at));
                     } else {
                         at += 1;
                     }
                 }
                 inner.links.push(link);
-                while inner.links.len() > self.limits.cap {
+                let kept = |links: &[WarmLink]| links.iter().filter(|l| !l.hints_forgotten).count();
+                while kept(&inner.links) > self.limits.cap {
                     let Some(oldest) = (0..inner.links.len())
                         .filter(|&i| inner.links[i].in_flight == 0)
                         .min_by_key(|&i| inner.links[i].last_batch)
