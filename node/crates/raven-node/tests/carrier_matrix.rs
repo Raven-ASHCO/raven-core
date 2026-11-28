@@ -16086,7 +16086,15 @@ fn c98_a_friend_added_from_an_onion_card_and_verified_later_is_reached_over_tor(
 /// A's next dial asks for B's route hints (caps bit 11, A holds none), B
 /// tells them on that Tor link, and A holds them again within seconds, B's
 /// LAN address among them (route hints §16; its loopback listener, told
-/// under `RAVEN_LAB_LAN_ADDR_LOOPBACK=1`): A's next message goes LAN direct.
+/// under `RAVEN_LAB_LAN_ADDR_LOOPBACK=1`). That next dial is a new link
+/// although A's node still keeps a Tor link to B from the messages before:
+/// a kept link's hello is long said, so one kept while B's hints were held
+/// carries no batch once they are forgotten (`onion::warm`).
+///
+/// With the address back, A's messages go as C94's do after the hint: the
+/// next one dials the address in a race with Tor (the forgetting took the
+/// LAN sighting too, so Tor gets no later start) and goes LAN direct or by
+/// the Tor link the asking send just kept; the one after it goes LAN direct.
 #[test]
 #[ignore = "multi-process harness: cargo build -p ash first, then run with --ignored"]
 fn c99_routes_forgotten_are_asked_for_on_the_next_tor_link() {
@@ -16158,20 +16166,47 @@ fn c99_routes_forgotten_are_asked_for_on_the_next_tor_link() {
         logs()
     );
     // B's LAN address came back with them (route hints spec §16): the LAN
-    // route is restored, and the next message goes LAN direct.
+    // route is restored.
     assert!(
         wait_until(Duration::from_secs(30), || learned_lan_port(&a, &b)
             .is_some()),
         "a did not learn b's LAN address again:\n{}",
         logs()
     );
+    // The next message dials it at once, in a race with Tor, and goes the
+    // way that answers first (as in C94: LAN direct, or the Tor link kept a
+    // moment ago by the send that asked).
+    let text = "c99 the address is back";
+    let first = verbose_send(&a, "bob", text);
+    assert_delivered("c99 a to b with the address back", &first.out);
+    assert!(
+        matches!(first.carrier.as_str(), "lan_dial" | "onion_dial"),
+        "{text}: neither LAN direct nor the kept Tor link:\n{}\n{}",
+        first.out.all(),
+        logs()
+    );
+    assert!(
+        first
+            .out
+            .all()
+            .contains(&format!("lan_dial {} started ", b_svc.lan_dial)),
+        "{text}: the LAN address b told again was not dialled:\n{}\n{}",
+        first.out.all(),
+        logs()
+    );
+    assert_eq!(b.inbox().matches(text).count(), 1, "exactly once");
+    eprintln!(
+        "C99: the first message with the address back went by {} in {:?}",
+        first.carrier, first.took
+    );
+    // The message after it goes LAN direct.
     let text = "c99 lan again";
     let sent = a.raven_with(
         &["send", "--contact", "@bob"],
         Some(&format!("{text}\n")),
         &[("RAVEN_VERBOSE", "1")],
     );
-    assert_delivered("c99 a to b after the hint", &sent);
+    assert_delivered("c99 a to b on the lan again", &sent);
     assert!(
         sent.stdout.contains("carrier=lan_dial"),
         "not LAN direct:\n{}\n{}",

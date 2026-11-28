@@ -2441,6 +2441,113 @@ async fn a_blocked_or_unpinned_contact_or_a_held_gate_closes_the_kept_link() {
     assert!(!inbox(f._b.path()).contains(&"after the block".to_string()));
 }
 
+/// Field test E3 with kept links (carrier matrix C99). A link's hello asks
+/// the friend for its route hints only at its start, while this profile
+/// holds none of them. Hints forgotten later (`raven contact
+/// forget-address`) came back only with a new link, and a send within the
+/// kept link's time rode the old one: nothing was asked, and a friend at
+/// home stayed on Tor. Now that friend's kept link carries no batch after
+/// the forgetting: the next send opens a new link (one more Tor stream, a
+/// first send's four round trips), its hello asks, and the hints are held
+/// again; the send after it rides the new link. A kept link whose friend's
+/// hints are still held carries the next send as before (one round trip,
+/// no stream), and so does one whose friend's hints were never held (every
+/// other test here: route hints are off in them). The forgetting itself
+/// opens no stream and closes none: the old link goes with the next send.
+#[tokio::test(start_paused = true)]
+async fn a_kept_link_carries_no_batch_once_the_friends_route_hints_were_forgotten() {
+    let _one_at_a_time = LAB_ONION.lock().await;
+    let Some(f) = Friends::with(loopback::Knobs {
+        delay: R,
+        latency: R / 2,
+        count: true,
+        memory: true,
+        ..loopback::Knobs::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let _live = crate::hints::LiveForTest::set(true);
+    let (pool, _gate) = test_pool(warm::LIMITS);
+    let holds = || !crate::hints::holds_no_hints(f.a.path(), &f.bob_pub);
+    assert!(!holds(), "nothing learned yet");
+    // A first send: its check's hello asks, Bob tells, the link is kept.
+    let (acks, first) = f.program_sends(pool, "one").await;
+    assert_eq!(acks, 1);
+    assert!(holds(), "Bob's route hints came on the first link");
+    assert_eq!((f.connects(), pool.len()), (1, 1), "{first:?}");
+    // Held, and not forgotten: the next send rides the kept link.
+    let (acks, warm_send) = f.program_sends(pool, "two").await;
+    assert_eq!(acks, 1);
+    assert_eq!((f.connects(), pool.len()), (1, 1), "{warm_send:?}");
+    assert!(about(warm_send, R), "a warm send took {warm_send:?}");
+    // Forgotten, as `raven contact forget-address` forgets them and as a
+    // removal or a new card does: each time the next send opens a new link,
+    // and what that link's hello asked for is held again.
+    let forgets: [(&str, &dyn Fn()); 2] = [
+        ("forget-address", &|| {
+            raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+        }),
+        ("removed", &|| {
+            raven_core::learned_routes::forget(f.a.path(), &f.bob_pub).unwrap();
+        }),
+    ];
+    let mut streams = 1;
+    let mut texts = vec!["one".to_string(), "two".to_string()];
+    for (how, forget) in forgets {
+        forget();
+        assert!(!holds(), "{how}: forgotten");
+        assert_eq!(
+            (f.connects(), pool.len()),
+            (streams, 1),
+            "{how}: the forgetting itself opens and closes nothing"
+        );
+        let text = format!("after {how}");
+        let (acks, took) = f.program_sends(pool, &text).await;
+        streams += 1;
+        assert_eq!(acks, 1, "{how}");
+        assert_eq!(
+            (f.connects(), pool.len()),
+            (streams, 1),
+            "{how}: a new link, kept in the old one's place ({took:?})"
+        );
+        assert!(about(took, 4 * R), "{how}: a first send's time, {took:?}");
+        assert!(holds(), "{how}: the new link's hello asked, and Bob told");
+        texts.push(text);
+        let text = format!("the one after {how}");
+        let (acks, took) = f.program_sends(pool, &text).await;
+        assert_eq!(acks, 1, "{how}");
+        assert_eq!((f.connects(), pool.len()), (streams, 1), "{how}: {took:?}");
+        assert!(about(took, R), "{how}: a warm send took {took:?}");
+        texts.push(text);
+    }
+    // A link kept by a check alone (the app's warm-up while its user
+    // types): what its hello asked for and got is known when it is kept,
+    // not only at the next batch's dial. Forgotten right after it, the
+    // next send opens a new link too.
+    pool.flush();
+    raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+    let check = f.program_dials(pool, ONION_WAITS, &[]).await;
+    assert!(check.is_ok_and(|offer| !offer.is_empty()), "the check");
+    streams += 1;
+    assert!(holds(), "the check's hello asked, and Bob told");
+    assert_eq!((f.connects(), pool.len()), (streams, 1), "a check's link");
+    raven_core::learned_routes::forget_routes(f.a.path(), &f.bob_pub).unwrap();
+    assert!(!holds());
+    let text = "after a check's link".to_string();
+    let (acks, took) = f.program_sends(pool, &text).await;
+    streams += 1;
+    assert_eq!(acks, 1);
+    assert_eq!((f.connects(), pool.len()), (streams, 1), "{took:?}");
+    assert!(holds(), "asked again on the new link");
+    texts.push(text);
+    assert_eq!(inbox(f._b.path()), texts);
+    pool.flush();
+    crate::hints::forget_told(f.a.path());
+    crate::hints::forget_told(f._b.path());
+}
+
 /// A batch whose reply wait ran out never leaves its link kept: not a fresh
 /// link (its read may have stopped part way through a frame), nor a kept
 /// one (its reply may still come, and would be taken for the next batch's).

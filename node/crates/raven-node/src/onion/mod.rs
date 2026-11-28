@@ -2208,6 +2208,11 @@ async fn dial_on(
 /// kept link took the frames, or may have, the fresh link's failure and the
 /// dial's deadline say they may have gone
 /// ([`DialProgress::earlier_link_wrote`]).
+///
+/// A link kept while this profile held the friend's route hints is not
+/// ridden once it holds them no more (`raven contact forget-address`, a new
+/// card: [`warm::WarmPool::checkout`]): the fresh link's hello then asks
+/// for them again, which a kept link's cannot (field test E3).
 #[allow(clippy::too_many_arguments)]
 async fn warm_dial(
     pool: &'static warm::WarmPool,
@@ -2220,7 +2225,8 @@ async fn warm_dial(
     progress: &mut DialProgress,
 ) -> Result<(), String> {
     let began = tokio::time::Instant::now();
-    if let Some(lease) = pool.checkout(key, frames.len()) {
+    let held = holds_hints(data_dir, expected).await;
+    if let Some(lease) = pool.checkout(key, frames.len(), held) {
         match warm::ride(lease, expected, frames, progress).await {
             Ok(()) => return Ok(()),
             Err(warm::Rode::Refused(e)) => return Err(e),
@@ -2258,9 +2264,28 @@ async fn warm_dial(
             .timing()
             .reply_ms
             .map(|ms| Duration::from_millis(u64::from(ms)));
-        pool.checkin(warm::WarmLink::new(key.clone(), open, began, written, trip));
+        // Read again: asked for, the friend's route hints came on this link.
+        let held = holds_hints(data_dir, expected).await;
+        pool.checkin(warm::WarmLink::new(
+            key.clone(),
+            open,
+            began,
+            written,
+            trip,
+            held,
+        ));
     }
     Ok(())
+}
+
+/// Does this profile hold route hints of `contact` now
+/// ([`crate::hints::holds_no_hints`]: one file read, off the runtime)? A
+/// read that could not run says none.
+async fn holds_hints(data_dir: &Path, contact: &[u8; 32]) -> bool {
+    let (dd, contact) = (data_dir.to_path_buf(), *contact);
+    internet_direct::blocking(move || Ok(!crate::hints::holds_no_hints(&dd, &contact)))
+        .await
+        .unwrap_or(false)
 }
 
 /// The warm gate is shut: nothing is probed or warmed (speed design M2, M3).

@@ -51,6 +51,18 @@
 //! notice holds it). [`flush`] closes all of them on a lock, a network
 //! change, the end of a Tor helper's life and the embedded node's pause.
 //!
+//! **Forgotten route hints.** A link's hello asks the friend for its route
+//! hints only at its start, while this profile holds none of them
+//! (`crate::hints::holds_no_hints`). So a link kept while they were held
+//! carries no batch once they are held no more (`raven contact
+//! forget-address`, a new card): the batch's dial tells the pool what is
+//! held now ([`WarmPool::checkout`]), that link closes as one past its
+//! limits does, and the batch opens a new link, whose hello asks again
+//! (field test E3; carrier matrix C99: with kept links a friend at home
+//! stayed on Tor after the forgetting for as long as its link was ridden).
+//! Only that friend's link is touched, and the forgetting itself sends
+//! nothing.
+//!
 //! **Hedges** (speed design M5; the hedge gate
 //! [`raven_core::onion_gate::onion_hedge_live`], on in release builds since
 //! 2026-11-14):
@@ -213,6 +225,12 @@ pub(crate) struct WarmLink {
     /// Its last batch's round trip, from its frames written to its replies
     /// (the batch hedge's wait).
     trip: Option<Duration>,
+    /// This profile held route hints of the friend when the link was kept,
+    /// or at the dial of a batch since ([`Self::hints_now`]).
+    held_hints: bool,
+    /// Those hints were forgotten since: no more batch rides it
+    /// ([`Self::may_take`]).
+    hints_forgotten: bool,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -220,13 +238,16 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 impl WarmLink {
     /// `link` after its first batch, which wrote `written` frames and, with
     /// frames, took `trip` from them to its reply; `opened`: when its dial
-    /// began. Its task starts now.
+    /// began; `held_hints`: this profile holds route hints of the friend
+    /// now, after that batch (its hello may have asked for them). Its task
+    /// starts now.
     pub(crate) fn new(
         key: WarmKey,
         link: OpenLink<super::HelperStream>,
         opened: Instant,
         written: u32,
         trip: Option<Duration>,
+        held_hints: bool,
     ) -> Self {
         let (jobs, next) = mpsc::unbounded_channel();
         let offer = link.state.peer_offer.clone();
@@ -242,7 +263,20 @@ impl WarmLink {
             written,
             in_flight: 0,
             trip,
+            held_hints,
+            hints_forgotten: false,
         }
+    }
+
+    /// What this profile holds of the friend's route hints at the dial of
+    /// a batch (`held`). Held before and no more: they were forgotten, and
+    /// this link's hello, long said, cannot ask for them again: it takes no
+    /// more batch.
+    fn hints_now(&mut self, held: bool) {
+        if self.held_hints && !held {
+            self.hints_forgotten = true;
+        }
+        self.held_hints = held;
     }
 
     /// Its task runs: no frame came with no batch on it, it did not close,
@@ -252,10 +286,12 @@ impl WarmLink {
     }
 
     /// May one more batch of `more` frames ride it at `now`: within its
-    /// limits and its depth.
+    /// limits and its depth, and not after the friend's route hints were
+    /// forgotten ([`Self::hints_now`]).
     fn may_take(&self, limits: &Limits, now: Instant, more: usize) -> bool {
         let more = u32::try_from(more).unwrap_or(u32::MAX);
         self.alive()
+            && !self.hints_forgotten
             && self.in_flight < limits.depth
             && (self.in_flight > 0 || now.saturating_duration_since(self.last_batch) < limits.idle)
             && now.saturating_duration_since(self.opened) < limits.age
@@ -369,9 +405,17 @@ impl WarmPool {
     /// A share of `key`'s kept link for a batch of `more` frames, when one
     /// more may ride it now ([`Lease`]; the link stays in the pool). `None`:
     /// none is kept, or it takes no batch now: busy with
-    /// [`Limits::depth`] of them, or past its limits (then it closes once no
-    /// batch rides it). With the gate shut every link closes.
-    pub(crate) fn checkout(&'static self, key: &WarmKey, more: usize) -> Option<Lease> {
+    /// [`Limits::depth`] of them, past its limits, or kept while this
+    /// profile held the friend's route hints, which it holds no more
+    /// (`holds_hints`, as the batch's dial read it: [`WarmLink::hints_now`]);
+    /// then it closes once no batch rides it. With the gate shut every link
+    /// closes.
+    pub(crate) fn checkout(
+        &'static self,
+        key: &WarmKey,
+        more: usize,
+        holds_hints: bool,
+    ) -> Option<Lease> {
         if !self.live() {
             self.flush();
             return None;
@@ -381,6 +425,7 @@ impl WarmPool {
             let mut inner = self.lock();
             let at = inner.links.iter().position(|l| l.key == *key)?;
             let link = &mut inner.links[at];
+            link.hints_now(holds_hints);
             if link.may_take(&self.limits, now, more) {
                 link.in_flight += 1;
                 link.written = link
