@@ -53,15 +53,31 @@
 //!
 //! **Forgotten route hints.** A link's hello asks the friend for its route
 //! hints only at its start, while this profile holds none of them
-//! (`crate::hints::holds_no_hints`). So a link kept while they were held
-//! carries no batch once they are held no more (`raven contact
-//! forget-address`, a new card): the batch's dial tells the pool what is
-//! held now ([`WarmPool::checkout`]), that link closes as one past its
-//! limits does, and the batch opens a new link, whose hello asks again
-//! (field test E3; carrier matrix C99: with kept links a friend at home
-//! stayed on Tor after the forgetting for as long as its link was ridden).
-//! Only that friend's link is touched, and the forgetting itself sends
-//! nothing.
+//! (`crate::hints::holds_no_hints`). So a link that held them at some time
+//! since its hello (they were held at the read that decided its ask, came
+//! on it, or were held when it was kept or at a batch's dial since:
+//! `crate::hints::LinkCtl::held_since_hello`, [`WarmLink::hints_now`])
+//! carries no batch once they are held no more (field test E3; carrier
+//! matrix C99: with kept links a friend at home stayed on Tor after
+//! `raven contact forget-address` for as long as its link was ridden). Held
+//! no more is whatever the read says: forgotten (`forget-address`, a
+//! removal, a new card), run out by age (the snapshot's expiry), or
+//! `learned_routes.json` missing or unreadable, or a read that could not
+//! run. A batch's dial reads it when a link is kept for its friend
+//! ([`WarmPool::keeps`]) and tells the pool at checkout
+//! ([`WarmPool::checkout`]), which marks the link. A marked link is passed
+//! over: no batch rides it from then on. It closes at once when no batch
+//! rides it, else when its last batch ends ([`WarmPool::end`]); those
+//! batches finish on it, and a new link built meanwhile is kept beside it
+//! ([`WarmPool::checkin`]). The batch that found it marked opens a new link,
+//! whose hello asks again. Each such change costs one Tor link more, never
+//! one per send: a link whose friend's hints were never held (a friend that
+//! never tells them: an older build, route hints off there) is ridden as
+//! before. Only that friend's link is touched; the forgetting itself sends
+//! and closes nothing, the old link goes with the next send. Nothing is
+//! logged for it here. The friend's node can see a young link closed early,
+//! right before a new link whose hello asks for its route hints, which says
+//! that this profile holds none of them anyway.
 //!
 //! **Hedges** (speed design M5; the hedge gate
 //! [`raven_core::onion_gate::onion_hedge_live`], on in release builds since
