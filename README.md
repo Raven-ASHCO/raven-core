@@ -200,3 +200,8 @@ python3 -m pytest -q`.
   ([LICENSE](LICENSE); notice and pending additional terms in [NOTICE](NOTICE)). The Raven name,
   logo and app icons are covered separately by [TRADEMARK.md](TRADEMARK.md) and
   [ASSET_LICENSE.md](ASSET_LICENSE.md).
+- Raven's programs are linked from the work of many other authors (the crates in
+  `node/Cargo.lock`, the Rust standard library, SQLite). A release carries their licence texts in
+  `THIRD-PARTY-LICENSES.txt`, written by `scripts/release/third_party_licences.py` from what cargo
+  compiles for that release; `python3 -I scripts/release/third_party_licences.py check --all` goes
+  through every release.

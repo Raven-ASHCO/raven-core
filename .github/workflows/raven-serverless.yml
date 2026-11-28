@@ -127,6 +127,15 @@ jobs:
       # checks run where the Python reference's `cryptography` is installed).
       - name: Release log auditor self-test (check_log.py)
         run: python3 -I scripts/release/check_log.py --self-test
+      # A release carries the licence texts of the software of other authors
+      # in its programs (THIRD-PARTY-LICENSES.txt). The self-test: a crate
+      # without a licence text, a licence file deep inside a crate that no
+      # rule names, a crate that links code that is not Rust and is not
+      # known, and a program that holds a crate the list does not have each
+      # stop a release; and the three release scripts write the list for the
+      # packages their own cargo build line builds. Nothing is fetched.
+      - name: Third party licences self-test (third_party_licences.py)
+        run: python3 -I scripts/release/third_party_licences.py --self-test
       # Security review 2026-11 (DEP-1): nothing another local account leaves
       # in /tmp runs as the reproducible build's builder. A cargo config or a
       # rustup toolchain file above the build folder, a build folder that is
@@ -423,6 +432,21 @@ jobs:
           bash scripts/release_tool_feature_audit.sh
           cargo clippy --locked -p ash --features release-tool --all-targets -- -D warnings
           cargo test --locked -p ash --features release-tool --test release_tool
+      # Every release built from this workspace (the terminal programs, the
+      # Linux package and the engines of the macOS, Windows, Linux and iPhone
+      # apps, each for its own target) has a licence text for every crate
+      # cargo compiles into it: a new dependency without one fails here, not
+      # at release time. `verify` then compares each list with cargo's own
+      # unit graph of the same build (nothing is built; the unit graph is an
+      # unstable cargo option, which that one call unlocks with
+      # RUSTC_BOOTSTRAP=1). cargo fetches the sources of every target's
+      # crates for this.
+      - name: Third party licences for every release (third_party_licences.py)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 -I ../scripts/release/third_party_licences.py check --all
+          python3 -I ../scripts/release/third_party_licences.py verify --all
       - name: test raven-core + ash
         run: cargo test --locked -p raven-core -p ash -p raven-node
       # Phase 6b (P6.51): the vectors Rust writes (shared-vectors/rvn1/update:

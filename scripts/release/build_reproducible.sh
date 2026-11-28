@@ -10,8 +10,11 @@
 #       [--keep]                (keep the build folder afterwards)
 #
 # Writes <out>/bin/ (ash, raven-node, raven-swarm), <out>/docs/ (the install
-# guides), <out>/BUILDINFO (source commit and its time, toolchain, target,
-# version, build serial) and <out>/SHA256SUMS.
+# guides, and the licences: LICENSE, NOTICE and THIRD-PARTY-LICENSES.txt, the
+# software of other authors in these programs with its licence texts, from
+# scripts/release/third_party_licences.py), <out>/BUILDINFO (source commit
+# and its time, toolchain, target, version, build serial) and
+# <out>/SHA256SUMS.
 #
 # What makes it reproducible: the pinned toolchain (rustc 1.98.0, as CI);
 # `cargo build --locked --release` with no incremental build;
@@ -112,6 +115,11 @@ sha256_of() {
   fi
 }
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "build_reproducible: python3 is needed (it writes docs/THIRD-PARTY-LICENSES.txt)" >&2
+  exit 1
+fi
+
 # The toolchain: always the pinned one through RUSTUP_TOOLCHAIN, even when
 # the rustc on PATH already says it (rustup installs it on first use; a
 # rustc that is not rustup's ignores the variable and must be the pinned
@@ -158,6 +166,7 @@ cleanup() {
   if [[ "$keep" -eq 0 ]]; then
     rm -rf "$ROOT/src"
   fi
+  rm -f "$ROOT/licences.json"
   [[ -z "$outer_cargo_made" ]] || rmdir "$outer_cargo_made" 2>/dev/null || true
   rmdir "$ROOT/.lock" 2>/dev/null || true
 }
@@ -236,6 +245,30 @@ for doc in INSTALL_macOS.md INSTALL_Linux.md INSTALL_Windows.md SERVERLESS_MODEL
   cp "$SRC/docs/$doc" "$out/docs/$doc"
   chmod 644 "$out/docs/$doc"
 done
+# The licences go with the programs, and with docs/ into the release bundle
+# (make_bundle.sh): Raven's own, and THIRD-PARTY-LICENSES.txt for the
+# software of other authors compiled in: the packages built above, read from
+# this build's own cargo home. The same commit gives the same bytes. The
+# script stops when a crate has no licence text, and its scan stops when a
+# program holds a crate the list does not have. Then the programs are taken
+# out again (the folder was empty, so bin/ and docs/ are this run's own).
+for doc in LICENSE NOTICE; do
+  cp "$SRC/$doc" "$out/docs/$doc"
+  chmod 644 "$out/docs/$doc"
+done
+licences_failed() {
+  rm -rf "${out:?}/bin" "${out:?}/docs"
+  echo "build_reproducible: $1 (above); the programs were removed from $out" >&2
+  exit 1
+}
+python3 -I "$SRC/scripts/release/third_party_licences.py" write --target "$target" \
+  --label "Raven core $version ($target)" --select "-p raven-node -p ash -p raven-swarm" \
+  --out "$out/docs/THIRD-PARTY-LICENSES.txt" --json "$ROOT/licences.json" \
+  || licences_failed "docs/THIRD-PARTY-LICENSES.txt could not be written"
+chmod 644 "$out/docs/THIRD-PARTY-LICENSES.txt"
+python3 -I "$SRC/scripts/release/third_party_licences.py" scan --list "$ROOT/licences.json" --at-least 100 \
+  "$out/bin/ash$exe" "$out/bin/raven-node$exe" "$out/bin/raven-swarm$exe" \
+  || licences_failed "a program holds software docs/THIRD-PARTY-LICENSES.txt does not have"
 
 {
   echo "source_commit=$commit"

@@ -142,6 +142,12 @@ independent review.
   (`via_friend`), so the apps never show anyone else as a friend.
 - Release builds refuse debug assertions, which would open lab switches. Every build uses the locked
   dependency list, and our copies of outside libraries are checked against their published releases.
+- A release now carries the licences of the software of other authors in its programs. The Linux
+  package and the release folders hold THIRD-PARTY-LICENSES.txt beside LICENSE and NOTICE: every
+  crate cargo compiles in, the Rust standard library and SQLite, each with its licence text
+  (`scripts/release/third_party_licences.py`). A release is not made when a crate has no licence
+  text, or when a program holds a crate the file does not name. Releases before this one carried
+  LICENSE and NOTICE only (the release folder of `build_unsigned.sh` not even those).
 
 ### Tor and mail friends
 

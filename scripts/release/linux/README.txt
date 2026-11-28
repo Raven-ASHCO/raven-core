@@ -19,6 +19,7 @@ What is in this folder
   lib/                  the installer install.sh runs
   CHANGELOG.md          what changed in each version
   LICENSE, NOTICE       AGPL-3.0-or-later
+  THIRD-PARTY-LICENSES.txt  the software of other authors in the three programs, with its licence texts
   BUILD-INFO.txt        the source commit and the tools it was built with
   SHA256SUMS            checksums of the files in this folder
 
