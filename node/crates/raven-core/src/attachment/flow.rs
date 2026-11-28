@@ -542,6 +542,11 @@ mod tests {
 
     #[test]
     fn nothing_is_prepared_while_the_gate_is_shut() {
+        if !cfg!(debug_assertions) {
+            // A release build follows its const alone: the gate is open
+            // there, and no switch shuts it.
+            return;
+        }
         attachment_gate::set_lab_attachments_for_this_thread(Some(false));
         let dir = tempfile::tempdir().unwrap();
         let got = prepare(dir.path(), &FRIEND, &jpeg(1_000), &photo(), 1);

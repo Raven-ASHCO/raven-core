@@ -1313,6 +1313,11 @@ mod tests {
     fn an_offer_is_kept_as_it_came_and_readers_see_its_words() {
         use crate::attachment::testing::photo_offer;
         use crate::chat_history::ChatHistory;
+        if !cfg!(debug_assertions) {
+            // A release build follows its const alone: the gate is open
+            // there, and no switch shuts it.
+            return;
+        }
         let _gate = AttGate::set(false);
         let dir = tempfile::tempdir().unwrap();
         let friend = [7u8; 32];

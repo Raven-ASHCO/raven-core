@@ -319,8 +319,10 @@ mod tests {
     use super::*;
 
     /// The release set, in one place (2026-10): LAN direct, plus exactly the
-    /// features that passed the October 2026 three-machine field test,
-    /// switched on and not independently reviewed; everything else held.
+    /// features that passed the October 2026 three-machine field test, and
+    /// those the owner switched on later after their own field rounds (the
+    /// Tor speed gates on 2026-11-14, attachments on 2026-11-28), each not
+    /// independently reviewed; everything else held.
     #[test]
     fn release_gates_are_the_field_tested_set() {
         const {
@@ -350,6 +352,10 @@ mod tests {
             // (the owner's decision after the six-device field test).
             assert!(crate::onion_gate::ONION_WARM_PRODUCTION_ENABLED);
             assert!(crate::onion_gate::ONION_HEDGE_PRODUCTION_ENABLED);
+            // Attachments, phase 1b: photos between verified friends, on
+            // since 2026-11-28 (the owner's decision after the field rounds
+            // W6 to W10).
+            assert!(crate::attachment_gate::ATTACHMENTS_PRODUCTION_ENABLED);
             assert!(crate::group::GROUPS_PRODUCTION_ENABLED);
             assert!(crate::NEARBY_PRODUCTION_ENABLED == cfg!(target_os = "macos"));
             assert!(crate::app_channel::APP_CHANNEL_PRODUCTION_ENABLED);
@@ -408,9 +414,6 @@ mod tests {
             assert!(!crate::onion_gate::ONION_EARLY_PRODUCTION_ENABLED);
             assert!(!crate::onion_gate::ONION_OPTIMISTIC_PRODUCTION_ENABLED);
             assert!(!crate::onion_gate::ONION_WARM_LINK_PRODUCTION_ENABLED);
-            // Attachments, phase 1b (photos, voice notes and files): before
-            // its field test and review.
-            assert!(!crate::attachment_gate::ATTACHMENTS_PRODUCTION_ENABLED);
             // Profile pictures: before their field test and review.
             assert!(!crate::attachment_gate::PROFILE_PICTURES_PRODUCTION_ENABLED);
         }
@@ -449,6 +452,7 @@ mod tests {
         assert!(crate::onion_live_enabled());
         assert!(crate::onion_gate::onion_warm_live());
         assert!(crate::onion_gate::onion_hedge_live());
+        assert!(crate::attachment_gate::attachments_live());
         assert!(crate::group::group_live_enabled());
         assert!(crate::app_channel::app_channel_live_enabled());
         assert_eq!(
@@ -470,7 +474,6 @@ mod tests {
         assert!(!crate::onion_gate::onion_early_live());
         assert!(!crate::onion_gate::onion_optimistic_live());
         assert!(!crate::onion_gate::onion_warm_link_live());
-        assert!(!crate::attachment_gate::attachments_live());
         assert!(!crate::attachment_gate::pictures_live());
     }
 

@@ -3,32 +3,38 @@
 //! chunks on live links (`RVNATT/1` offers a node makes, `RAX1` frames,
 //! link caps bit 12, the attachment store, the app operations).
 //!
-//! Off in release builds until the owner flips it; phase 1a (every build
+//! Switched on in release builds on 2026-11-28, by the owner's decision,
+//! after the field rounds W6 to W10 (debug builds with the lab switches on:
+//! photos between two Macs, a Windows laptop and two iPhones, on one
+//! network and over Tor); not independently reviewed. Phase 1a (every build
 //! keeps an offer and shows a line of words, [`crate::attachment::shown`])
-//! has no gate and ships first. A debug build opens it with the Lab Test A
-//! unlock and `RAVEN_LAB_ATTACHMENTS=1` ([`crate::pair_init::lab_gate`]); a
-//! release build reads no variable. A security notice can hold
+//! has no gate. A debug build closes it again with
+//! `RAVEN_LAB_ATTACHMENTS=0` ([`crate::pair_init::lab_gate`]); a release
+//! build reads no variable. A security notice can hold
 //! `feature/attachments` (close only).
 
-/// Hard enable for attachments (phase 1b). False: not field tested, not
-/// reviewed.
-pub const ATTACHMENTS_PRODUCTION_ENABLED: bool = false;
+/// Hard enable for attachments (phase 1b). Switched on 2026-11-28 after the
+/// field rounds W6 to W10; not independently reviewed.
+pub const ATTACHMENTS_PRODUCTION_ENABLED: bool = true;
 
-/// The attachments gate's debug lab switch.
+/// The attachments gate's debug lab switch: "0" closes it.
 pub const LAB_ATTACHMENTS: &str = "RAVEN_LAB_ATTACHMENTS";
 
-/// The refusal every attachment entry point gives while the gate is closed.
+/// The refusal every attachment entry point gives while the gate is closed:
+/// since the 2026-11-28 switch-on only a debug build closes it, or a
+/// security notice.
 pub const ATTACHMENTS_HOLD: &str = "ATTACHMENTS_HOLD: photos, voice messages and files are \
-    lab-only (debug RAVEN_LAB_TEST_A=1 RAVEN_LAB_ATTACHMENTS=1); \
-    ATTACHMENTS_PRODUCTION_ENABLED=false";
+    closed in this process (a debug build with RAVEN_LAB_ATTACHMENTS=0, or a security notice); \
+    release builds have them on (ATTACHMENTS_PRODUCTION_ENABLED=true)";
 
 thread_local! {
     static ATTACHMENTS_LAB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Attachments are live: the const (a release build follows it alone), or
-/// in a debug build this thread's override, else the lab switch with the
-/// Lab Test A unlock; unless a security notice holds `feature/attachments`.
+/// in a debug build this thread's override, else the const unless
+/// `RAVEN_LAB_ATTACHMENTS=0` closes it; unless a security notice holds
+/// `feature/attachments`.
 pub fn attachments_live() -> bool {
     let over = if cfg!(debug_assertions) {
         ATTACHMENTS_LAB.with(std::cell::Cell::get)
@@ -114,44 +120,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attachments_production_flag_is_off() {
+    fn attachments_production_flag_is_on() {
         const {
-            assert!(!ATTACHMENTS_PRODUCTION_ENABLED);
+            assert!(ATTACHMENTS_PRODUCTION_ENABLED);
         }
     }
 
     #[test]
-    fn hold_names_the_flag_and_the_switch() {
+    fn hold_names_the_flag_and_the_close_switch() {
         assert!(ATTACHMENTS_HOLD.starts_with("ATTACHMENTS_HOLD:"));
-        assert!(ATTACHMENTS_HOLD.contains("ATTACHMENTS_PRODUCTION_ENABLED=false"));
-        assert!(ATTACHMENTS_HOLD.contains("RAVEN_LAB_ATTACHMENTS=1"));
+        assert!(ATTACHMENTS_HOLD.contains("ATTACHMENTS_PRODUCTION_ENABLED=true"));
+        assert!(ATTACHMENTS_HOLD.contains("RAVEN_LAB_ATTACHMENTS=0"));
+        assert!(!ATTACHMENTS_HOLD.contains("lab-only"));
     }
 
-    /// Runs in both builds: the release test jobs set the Lab Test A unlock
-    /// and the gate's switch (CI's "every switch set" step sets them all),
-    /// and the gate stays shut, as neither is read; a debug build follows
-    /// exactly its environment and changes none of it (the other tests
-    /// share it).
+    /// A gate that is on in release builds, in both builds: a release build
+    /// follows the const and the hold and reads no switch ("0" does not
+    /// close it there; CI's "every switch set" step sets it to "1"); a
+    /// debug build follows exactly its environment (the switch set to "0"
+    /// closes it, the Lab Test A unlock changes nothing) and changes none
+    /// of it (the other tests share it).
     #[test]
-    fn attachments_is_inert_in_release_builds() {
+    fn attachments_close_switch_is_inert_in_release_builds() {
+        let on = || crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_ATTACHMENTS);
         if !cfg!(debug_assertions) {
-            // Edition 2021: plain calls. No release test needs them unset.
-            std::env::set_var(crate::pair_init::LAB_TEST_A, "1");
-            std::env::set_var(LAB_ATTACHMENTS, "1");
-            assert!(
-                !attachments_live(),
-                "the switch opened the gate in a release build"
+            // Edition 2021: a plain call. No release test needs it unset.
+            std::env::set_var(LAB_ATTACHMENTS, "0");
+            assert_eq!(
+                attachments_live(),
+                on(),
+                "the switch closed the gate in a release build"
             );
             return;
         }
         let set = std::env::var(LAB_ATTACHMENTS).ok();
-        let want =
-            crate::pair_init::lab_switch_value(
-                true,
-                crate::pair_init::lab_test_a_enabled(),
-                set.as_deref(),
-            ) && crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_ATTACHMENTS);
+        let want = crate::pair_init::lab_gate_value(
+            true,
+            ATTACHMENTS_PRODUCTION_ENABLED,
+            crate::pair_init::lab_test_a_enabled(),
+            set.as_deref(),
+        ) && on();
         assert_eq!(attachments_live(), want);
+        assert!(!crate::pair_init::lab_gate_value(
+            true,
+            ATTACHMENTS_PRODUCTION_ENABLED,
+            true,
+            Some("0")
+        ));
     }
 
     #[test]

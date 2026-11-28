@@ -705,7 +705,7 @@ pub(crate) async fn run(data_dir: PathBuf, life: Arc<Life>) -> Result<(), String
     // An offer delivered by this process: its chunks go at once.
     raven_core::attachment::flow::set_delivered_hook(kick);
     if live() {
-        eprintln!("raven-node attachments: on (lab)");
+        eprintln!("raven-node attachments: on");
     }
     // Ends when this task does (a supervised restart starts another).
     let _forgetting = EndsWith(tokio::spawn(forget_beat(data_dir.clone())));

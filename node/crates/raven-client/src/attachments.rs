@@ -1643,8 +1643,10 @@ mod tests {
     const OTHER: [u8; 32] = [8u8; 32];
 
     /// The attachments gate for this test's thread; back to the build's own
-    /// when dropped. A release build follows its const alone: there the
-    /// gate is shut, and a test that needs it open has nothing to do.
+    /// when dropped. A release build follows its const alone and ignores
+    /// the switch: `None` there, and the test has nothing to do. (Since
+    /// 2026-11-28 the gate is open in a release build, and no switch shuts
+    /// it.)
     struct Gate;
 
     impl Gate {
@@ -1655,9 +1657,11 @@ mod tests {
             })
         }
 
-        fn shut() -> Gate {
-            attachment_gate::set_lab_attachments_for_this_thread(Some(false));
-            Gate
+        fn shut() -> Option<Gate> {
+            cfg!(debug_assertions).then(|| {
+                attachment_gate::set_lab_attachments_for_this_thread(Some(false));
+                Gate
+            })
         }
     }
 
@@ -1999,7 +2003,7 @@ mod tests {
 
     #[test]
     fn every_operation_but_can_send_is_refused_while_the_gate_is_shut() {
-        let _gate = Gate::shut();
+        let Some(_gate) = Gate::shut() else { return };
         let dir = tempfile::tempdir().unwrap();
         let inner = Inner::new(Ok(dir.path().to_path_buf()));
         let call = |op: &str, args: Value| {
@@ -2063,6 +2067,11 @@ mod tests {
     /// attachment.
     #[test]
     fn a_row_never_shows_an_attachment_text_whatever_the_gate() {
+        if !cfg!(debug_assertions) {
+            // The rows of a build with the gate shut are written with the
+            // switch: a release build ignores it.
+            return;
+        }
         let home = profile(&FRIEND);
         let d = home.path();
         let offer = offer_text("on the bridge");
@@ -2721,7 +2730,7 @@ mod tests {
         // The gate shut: nothing is made.
         let (handle, _, _) = photo(d, &FRIEND, 50_000, "");
         drop(_gate);
-        let _gate = Gate::shut();
+        let Some(_gate) = Gate::shut() else { return };
         assert_eq!(
             refused(d, &handle, &peer),
             attachment_gate::ATTACHMENTS_HOLD
