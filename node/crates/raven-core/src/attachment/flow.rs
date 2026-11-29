@@ -316,20 +316,33 @@ fn keep_offer_within(
     }
 }
 
-/// A chat offer of a photo, a voice note or a file in `text`, of a kind
-/// this build takes ([`attachment_gate::kind_live`]).
+/// A chat offer of a photo, a voice note or a file in `text` that this
+/// build takes up ([`takes`]).
 fn chat_offer(text: &str) -> Option<Offer> {
     match offer::parse_frame(text.as_bytes())? {
         Frame::Offer(offer)
             if !matches!(
                 offer.content,
                 Content::Profile { .. } | Content::NoProfile { .. }
-            ) && attachment_gate::kind_live(offer.kind()) =>
+            ) && takes(&offer) =>
         {
             Some(*offer)
         }
         _ => None,
     }
+}
+
+/// Does this build take a friend's chat offer up, with a row whose bytes
+/// can come: a kind it takes ([`attachment_gate::kind_live`]), at most
+/// [`LIVE_MAX_LEN`] bytes (what the exchange carries; no build makes a
+/// larger one). Any other stays in the history as it came, and an app
+/// shows it as `needs_update`: a row for it would read "offered" for ever.
+fn takes(offer: &Offer) -> bool {
+    attachment_gate::kind_live(offer.kind())
+        && offer
+            .blob
+            .as_ref()
+            .is_some_and(|blob| blob.shape.len() <= LIVE_MAX_LEN)
 }
 
 /// What the history keeps for the body `text` of a message with `peer`
@@ -380,9 +393,10 @@ pub fn history_body(
         }
     }
     if direction == "in" {
-        // With the gate shut, or of a kind this build does not take (a
-        // release build: a voice note or a file), it stays as it came.
-        if !attachment_gate::attachments_live() || !attachment_gate::kind_live(offer.kind()) {
+        // With the gate shut, of a kind this build does not take (a
+        // release build: a voice note or a file), or larger than the
+        // exchange carries, it stays as it came ([`takes`]).
+        if !attachment_gate::attachments_live() || !takes(&offer) {
             return Ok(None);
         }
         // Offers are taken from verified friends only (design 8.3). Anyone
@@ -782,5 +796,41 @@ mod tests {
         assert_eq!(keep(&FRIEND, 3, 3), Kept::New);
         // The whole store's limit says no room too, never "not kept".
         assert_eq!(store::MAX_ROWS_PER_FRIEND * 4, store::MAX_ROWS);
+    }
+
+    /// A verified friend's offer larger than the exchange carries (no build
+    /// makes one) gets no row, whose bytes would never come and which would
+    /// read "offered" for ever: it stays in the history as it came (an app
+    /// shows it as `needs_update`) and is not taken up at a start. One of
+    /// exactly the most gets its row.
+    #[test]
+    fn an_offer_larger_than_the_exchange_carries_stays_as_it_came() {
+        let Some(_live) = Live::on() else { return };
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path();
+        let book = format!(
+            r#"[{{"petname":"Friend","pub_hex":"{}","address":"","pinned":true}}]"#,
+            hex::encode(FRIEND)
+        );
+        std::fs::write(d.join("contacts.json"), book).unwrap();
+        let offer_of = |len: u64, salt: u8| {
+            let blob = BlobRef {
+                shape: blob::Shape::of(len).unwrap(),
+                key: Key::from_bytes([salt; blob::KEY_LEN]),
+                root: [salt; 32],
+            };
+            let offer = Offer::photo(blob, "", 800, 600, &[1, 2]).unwrap();
+            (offer.handle, offer.encode().unwrap())
+        };
+        let (big, big_text) = offer_of(LIVE_MAX_LEN + 1, 1);
+        let (most, most_text) = offer_of(LIVE_MAX_LEN, 2);
+        let take =
+            |n: u8, text: &str| history_body(d, "in", &FRIEND, &[n; 16], "received", text, 5);
+        assert!(matches!(take(1, &big_text), Ok(None)), "kept as it came");
+        assert!(store::get(d, &big).unwrap().is_none(), "a row");
+        assert!(chat_offer(&big_text).is_none(), "taken up at a start");
+        assert!(matches!(take(2, &most_text), Ok(Some(_))));
+        assert!(store::get(d, &most).unwrap().is_some());
+        assert!(chat_offer(&most_text).is_some());
     }
 }

@@ -27,7 +27,9 @@
 //!   notice) every operation but `attachments.can_send` answers
 //!   `NOT_AVAILABLE_YET`, and a row with an attachment says `needs_update`
 //!   with a line of plain words. So does a friend's voice note or file in a
-//!   release build, which keeps it as it came.
+//!   release build, which keeps it as it came, and one that a debug build
+//!   made or took: `attachments.read` and `attachments.export` answer
+//!   `NOT_AVAILABLE_YET` for it.
 //! - **Nothing new for a profile without attachments.** A look at the
 //!   profile opens the store only for the attachments its rows carry, and
 //!   reads a row again only when its file changed.
@@ -903,9 +905,21 @@ fn row_by_id(dir: &Path, handle: &Handle) -> Result<Row, ApiError> {
 }
 
 /// The row of an attachment whose bytes can be read now: one of yours, or
-/// a friend's that is all here.
+/// a friend's that is all here, of a kind this build opens. A voice note or
+/// a file that a debug build made or took stays shut in a release build,
+/// as its row says (`needs_update`).
 fn readable(dir: &Path, handle: &Handle) -> Result<Row, ApiError> {
     let row = row_by_id(dir, handle)?;
+    let kind = row
+        .stored()
+        .ok_or_else(|| bad("the attachment's row does not read"))?
+        .kind();
+    if !attachment_gate::kind_live(kind) {
+        return Err(ApiError::of(
+            code::NOT_AVAILABLE_YET,
+            format!("this build opens no {} attachment", kind.word()),
+        ));
+    }
     if row.outgoing {
         return Ok(row);
     }
@@ -1083,6 +1097,14 @@ impl Inner {
             let Some(meta) = att.open().cloned() else {
                 continue;
             };
+            // A kind this build does not open (a release build: a voice
+            // note or a file that a debug build made or took): its words,
+            // as with the gate shut.
+            if !attachment_gate::kind_live(meta.kind) {
+                v.text.clone_from(&meta.words);
+                att.state = AttState::NeedsUpdate;
+                continue;
+            }
             let known = book.known(dir, &meta.handle, on_disk.get(&meta.handle).copied(), turn);
             // Its row, when that row is this row's attachment: the same
             // chat, the same way, the same offer.
@@ -1502,6 +1524,12 @@ impl Inner {
             state_out(Some(&brief), message)
         } else {
             state_in(Some(&brief), done)
+        };
+        // A kind this build does not open, as a message row says it.
+        let state = if attachment_gate::kind_live(meta.kind) {
+            state
+        } else {
+            AttState::NeedsUpdate
         };
         let att = AttView {
             kind: meta.kind,
@@ -2318,6 +2346,61 @@ mod tests {
             readable(b, &handle).unwrap_err().code,
             code::ATTACHMENT_GONE
         );
+    }
+
+    /// A voice note that a debug build made does not open in a release
+    /// build: its row says `needs_update` with its words, and
+    /// `attachments.read` and `attachments.export` (both through
+    /// `readable`) refuse it. A debug build's kinds open it. It runs in both
+    /// builds: the voice note is made by hand (a release build makes none).
+    #[test]
+    fn a_voice_note_a_debug_build_made_does_not_open_in_a_release_build() {
+        let Some(_gate) = Gate::open() else { return };
+        let home = profile(&FRIEND);
+        let d = home.path();
+        let key = Key::from_bytes([6u8; KEY_LEN]);
+        let sealed = raven_core::attachment::blob::seal(&key, &[5u8; 20_000]).unwrap();
+        let blob = BlobRef {
+            shape: sealed.shape,
+            key,
+            root: sealed.root(),
+        };
+        let voice = Offer::voice(blob, "", 4_000, [7; offer::LEVELS]).unwrap();
+        let text = voice.encode().unwrap();
+        let mine = Row::of_offer(
+            &voice,
+            &text,
+            store::Chat::Friend(&FRIEND),
+            &[1u8; 16],
+            true,
+            5,
+        )
+        .unwrap();
+        store::write_blob(d, &voice.handle, &sealed).unwrap();
+        store::put(d, &mine).unwrap();
+        history_row(d, "out", &FRIEND, 1, "delivered", &text);
+        let inner = Inner::new(Ok(d.to_path_buf()));
+        let rows = || -> Vec<Value> {
+            let mut book = MessageBook::default();
+            look(&inner, &mut book, d).iter().map(View::json).collect()
+        };
+        attachment_gate::set_release_kinds_for_this_thread(true);
+        let (read, shown) = (readable(d, &voice.handle).map(|_| ()), rows());
+        attachment_gate::set_release_kinds_for_this_thread(false);
+        assert_eq!(read.unwrap_err().code, code::NOT_AVAILABLE_YET);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0]["attachment"],
+            json!({"kind": "voice", "state": "needs_update"})
+        );
+        assert_eq!(shown[0]["text"], voice.stored().list_words().unwrap());
+        if attachment_gate::kind_live(Kind::Voice) {
+            // A debug build's kinds.
+            assert!(readable(d, &voice.handle).is_ok());
+            let shown = rows();
+            assert_eq!(shown[0]["attachment"]["kind"], "voice");
+            assert_ne!(shown[0]["attachment"]["state"], "needs_update");
+        }
     }
 
     /// A profile picture's row is opened by `picture.read` alone, which asks
