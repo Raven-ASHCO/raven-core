@@ -290,9 +290,11 @@ pub fn persist_lan_chat_history(
     let peer_pub_hex = hex::encode(peer_pub);
     let (peer_petname, peer_tag) = contact_label_for_pub(data_dir, &peer_pub_hex)?;
     let text = String::from_utf8_lossy(plaintext);
-    // An attachment's offer is kept in its stored form, never with its key
+    // An attachment's offer is kept in its stored form, without its key
     // (attachments design §8.2): always for one of mine, and for a
-    // friend's while attachments are live, when its row is kept too.
+    // friend's while attachments are live, when its row is kept too. Any
+    // other offer of a friend's stays as it came, its key with it, inside
+    // the encrypted history, for a later build to open (`history_body`).
     let stored = crate::attachment::flow::history_body(
         data_dir,
         direction,
