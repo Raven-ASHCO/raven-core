@@ -1,9 +1,9 @@
 //! The Keep watch gate (docs/IOS.md 8.2): the profile's move into the folder
 //! of the app group the iPhone app shares with its packet tunnel extension,
-//! its keys into that group's keychain access group, and the way back
-//! ([`crate::profile_move`]; raven-client's op `profile.move` and its C entry
-//! `raven_profile_move`). Builds for iOS only have the move: every other
-//! build answers that it is not there, whatever this gate says.
+//! its keys into that group's keychain access group ([`crate::profile_move`];
+//! raven-client's op `profile.move` and its C entry `raven_profile_move`).
+//! Builds for iOS only have the move: every other build answers that it is
+//! not there, whatever this gate says. The way back is not behind it.
 //!
 //! Switched on in release builds for iOS by the owner's decision of
 //! 2026-11-28, after the lab rounds of November 2026 on two iPhones (debug
@@ -21,12 +21,14 @@
 //! of the frozen format). In a release build nothing remote closes any gate
 //! anyway while advisories are off (`ADVISORY_PRODUCTION_ENABLED = false`).
 //!
-//! A closed gate refuses the steps that take a profile into the group's
-//! folder (`move`, `finish`), as a release build did before the switch-on;
-//! the look at the stage, the undo, the way back and the look at the keys
-//! (`state`, `undo`, `back`, `look`) run whatever it says, so closing it
-//! again never keeps a moved profile from coming home (raven-client
-//! `watch_move::gated`). What it does not gate, as before: the node in the tunnel and its socket file
+//! A closed gate refuses the one step that takes a profile into the group's
+//! folder (`move`); before the switch-on a release build refused every
+//! step. The look at the stage, the removal of the old copy, the undo, the
+//! way back and the look at the keys (`state`, `finish`, `undo`, `back`,
+//! `look`) run whatever it says, so closing it again never keeps a moved
+//! profile from coming home (raven-client `watch_move::gated`; the app's way
+//! back for a profile the tunnel's node used runs `undo`, `finish` and
+//! `back`). What it does not gate, as before: the node in the tunnel and its socket file
 //! (`RAVEN_NODE_SERVES_SOCKET`), the app's engine as that node's client
 //! (`RAVEN_NODE_MODE=external`) and the shared keychain access group
 //! (`RAVEN_KEYCHAIN_ACCESS_GROUP`), which the app chooses for each of its
@@ -40,8 +42,9 @@ pub const KEEP_WATCH_PRODUCTION_ENABLED: bool = true;
 /// The Keep watch gate's debug lab switch: "0" closes it.
 pub const LAB_KEEP_WATCH: &str = "RAVEN_LAB_KEEP_WATCH";
 
-/// The refusal every step of the move gives while the gate is closed: since
-/// the 2026-11-28 switch-on only a debug build closes it.
+/// The refusal `move` gives while the gate is closed (raven-client
+/// `watch_move::gated`: the other steps lead home and run): since the
+/// 2026-11-28 switch-on only a debug build closes it.
 pub const KEEP_WATCH_HOLD: &str = "KEEP_WATCH_HOLD: Keep watch's profile move is closed in this \
     process (a debug build with RAVEN_LAB_KEEP_WATCH=0); release builds for iOS have it on \
     (KEEP_WATCH_PRODUCTION_ENABLED=true)";
@@ -83,7 +86,7 @@ mod tests {
     /// The documented close switch itself, through [`keep_watch_live`]: a
     /// copy of this test binary runs [`keep_watch_gate_child`] with
     /// `RAVEN_LAB_KEEP_WATCH` set (the environment is the whole process's,
-    /// so no test here may set it). "0" closes the gate in a debug build,
+    /// so no debug test here may set it). "0" closes the gate in a debug build,
     /// "1" and no switch leave it on; a release build reads no switch.
     #[test]
     fn the_lab_switch_closes_the_gate_in_a_debug_build() {

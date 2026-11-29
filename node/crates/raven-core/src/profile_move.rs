@@ -1,8 +1,10 @@
 //! Keep watch (iOS): a profile moved from the app's own container into the
 //! folder of the app group the app shares with its tunnel, so that the
 //! tunnel's node can open it (docs/IOS.md 8.2). Builds for iOS only, release
-//! builds included since 2026-11-28, while `crate::keep_watch_gate` is open
-//! (raven-client's `profile.move` and `raven_profile_move` ask it first).
+//! builds included since 2026-11-28; the move itself (`move_profile`) only
+//! while `crate::keep_watch_gate` is open (raven-client's `profile.move` and
+//! `raven_profile_move` ask it first), the steps that lead home whatever it
+//! says.
 //!
 //! What moves: the profile's folder, copied file by file (each one synced
 //! and read back) into a folder beside the new place (`<name>.moving`) and

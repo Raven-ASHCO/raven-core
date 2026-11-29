@@ -92,11 +92,12 @@ pub unsafe extern "C" fn raven_watch_probe(request_json: *const c_char) -> *mut 
 /// group's folder at the app's launch, before its first [`raven_call`]
 /// (afterwards it is refused): `{"step", "from", "to", "group"}` in, the
 /// envelope of the op `profile.move` out. Builds for iOS only, release
-/// builds included since 2026-11-28, while raven-core's `keep_watch_gate`
-/// is open (a debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`: then
-/// `move` and `finish` answer `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`,
-/// and `state`, `undo`, `back` and `look` still run); every other build answers
-/// `NOT_AVAILABLE_YET`. Never NULL; free the result with [`raven_free`].
+/// builds included since 2026-11-28; `move` also needs raven-core's
+/// `keep_watch_gate` open (a debug build closes it with
+/// `RAVEN_LAB_KEEP_WATCH=0`: then `move` answers `NOT_AVAILABLE_YET` with
+/// `KEEP_WATCH_HOLD`, and `state`, `finish`, `undo`, `back` and `look` still
+/// run); every other build answers `NOT_AVAILABLE_YET`. Never NULL; free the
+/// result with [`raven_free`].
 ///
 /// # Safety
 /// `request_json` is NULL or points to a NUL-terminated string that stays

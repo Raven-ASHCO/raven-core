@@ -659,9 +659,9 @@ What the engine does for it:
   2026-11-28 (`KEEP_WATCH_PRODUCTION_ENABLED = true`, the owner's decision
   after the lab rounds of November 2026 on two iPhones; not independently
   reviewed). A debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`: `move`
-  and `finish` then answer `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`, and
-  `state`, `undo`, `back` and `look` still run, so a closed gate never keeps
-  a moved profile from coming home. Every other build answers
+  then answers `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`, and `state`,
+  `finish`, `undo`, `back` and `look` still run, so a closed gate never
+  keeps a moved profile from coming home. Every other build answers
   `NOT_AVAILABLE_YET` to every step. No
   security notice can hold it: it has no feature id (one notice names at
   most 64 ids, and the registry has 64). A profile with a Raven passphrase

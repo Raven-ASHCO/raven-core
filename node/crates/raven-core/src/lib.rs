@@ -151,8 +151,8 @@ pub mod portmap_gate;
 pub mod prekey_bundle;
 pub mod prekey_lifecycle;
 pub mod privacy;
-/// Keep watch (iOS): a profile moved into the app group's folder (behind
-/// `keep_watch_gate`).
+/// Keep watch (iOS): a profile moved into the app group's folder (the move
+/// behind `keep_watch_gate`, the way back not).
 #[cfg(any(target_os = "ios", all(test, unix)))]
 pub mod profile_move;
 pub mod profile_record;

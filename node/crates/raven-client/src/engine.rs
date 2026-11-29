@@ -262,8 +262,8 @@ impl Inner {
             "privacy.unlock" => return self.privacy_unlock(),
             "verify.word_hint" => return crate::contacts::word_hint(args),
             // Keep watch: the profile moved into the app group's folder
-            // (watch_move.rs; builds for iOS only, behind raven-core's
-            // keep_watch_gate). It opens the profile's files itself, never
+            // (watch_move.rs; builds for iOS only, its move behind
+            // raven-core's keep_watch_gate). It opens the profile's files itself, never
             // as an op does.
             "profile.move" => return self.profile_move(args),
             // The privacy pack's other actions are the CLI's (and the

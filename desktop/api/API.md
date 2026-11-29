@@ -581,9 +581,9 @@ group's folder (`to`) and its keychain items into the access group `group`, and 
 the profile. The app runs each step at its launch through the C entry `raven_profile_move`, before
 its first `raven_call`. Builds for iOS only, release builds included since 2026-11-28
 (`KEEP_WATCH_PRODUCTION_ENABLED`); a debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`, and `move`
-and `finish` then answer `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`, while `state`, `undo`, `back`
-and `look` still run (a closed gate never keeps a moved profile from coming home); every other
-build answers `NOT_AVAILABLE_YET` to every step.
+then answers `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`, while `state`, `finish`, `undo`, `back` and
+`look` still run (a closed gate never keeps a moved profile from coming home); every other build
+answers `NOT_AVAILABLE_YET` to every step.
 
 ### Warm-ups (Tor, lab)
 
