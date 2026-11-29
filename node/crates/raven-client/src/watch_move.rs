@@ -1,5 +1,9 @@
-//! `profile.move {step, to, group}` (Keep watch's lab, iOS debug builds
-//! only): this engine's profile (`RAVEN_DATA_DIR`, in the app's container)
+//! `profile.move {step, to, group}` (Keep watch, builds for iOS only, while
+//! raven-core's `keep_watch_gate` is open: in a release build always since
+//! 2026-11-28, in a debug build unless `RAVEN_LAB_KEEP_WATCH=0`; a closed
+//! gate refuses every step with `KEEP_WATCH_HOLD`, as `NOT_AVAILABLE_YET`,
+//! and every other build answers `NOT_AVAILABLE_YET` too): this engine's
+//! profile (`RAVEN_DATA_DIR`, in the app's container)
 //! moved to `to`, the same place below the folder of the app group the app
 //! shares with its tunnel, its keychain items into the access group `group`
 //! (that app group's name), so that the tunnel's node opens it (raven-core
@@ -310,7 +314,7 @@ impl Inner {
 /// away: set. In its old place (or none at all): what a changing step had
 /// set for its own length is taken back (an undo opens the profile again),
 /// and `state` changes nothing. Not to be told: as it was.
-#[cfg(any(test, all(target_os = "ios", debug_assertions)))]
+#[cfg(any(test, target_os = "ios"))]
 fn flag_after(was: bool, changes: bool, untouched: Option<bool>) -> bool {
     match untouched {
         Some(false) => true,
@@ -319,12 +323,61 @@ fn flag_after(was: bool, changes: bool, untouched: Option<bool>) -> bool {
     }
 }
 
+/// Whether a step of the move runs in this build, before anything of it
+/// does: `ios`, a build for iOS (or a unit test's stand-in for one,
+/// [`on_ios`]); `live`, Keep watch's gate (raven-core
+/// `keep_watch_gate::keep_watch_live`), asked on iOS only. Off iOS there is
+/// no move ([`not_in_this_build`]); on iOS a closed gate refuses every step
+/// with its hold, as `NOT_AVAILABLE_YET` too (the app reads the code only).
+fn available(ios: bool, live: impl FnOnce() -> bool) -> Result<(), ApiError> {
+    if !ios {
+        return Err(not_in_this_build());
+    }
+    if !live() {
+        return Err(ApiError::of(
+            code::NOT_AVAILABLE_YET,
+            format!("{OP}: {}", raven_core::keep_watch_gate::KEEP_WATCH_HOLD),
+        ));
+    }
+    Ok(())
+}
+
+/// A build for iOS; on a unit test's thread also the stand-in for one
+/// ([`seam`]).
+fn on_ios() -> bool {
+    #[cfg(unix)]
+    {
+        cfg!(target_os = "ios") || seam::looks()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// One step of the move on this engine's profile: refused unless
+/// [`available`]. The steps themselves are iOS's (its keychain): a unit
+/// test's stand-in for iOS that the gate lets through gets
+/// [`not_in_this_build`] from them.
+fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
+    available(on_ios(), raven_core::keep_watch_gate::keep_watch_live)?;
+    #[cfg(target_os = "ios")]
+    {
+        move_on_ios(moved, from, to, step, group)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (moved, from, to, step, group);
+        Err(not_in_this_build())
+    }
+}
+
 /// One step at a time in this process (an engine's, or the launch's).
-#[cfg(all(target_os = "ios", debug_assertions))]
+#[cfg(target_os = "ios")]
 static STEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(all(target_os = "ios", debug_assertions))]
-fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
+#[cfg(target_os = "ios")]
+fn move_on_ios(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
     use raven_core::profile_move as pm;
     let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
     let was = moved.away();
@@ -351,7 +404,7 @@ fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> 
 }
 
 /// One step of the move, and its answer.
-#[cfg(all(target_os = "ios", debug_assertions))]
+#[cfg(target_os = "ios")]
 fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
     use raven_core::profile_move::{self as pm, MoveError};
     use serde_json::json;
@@ -391,16 +444,11 @@ fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
     }
 }
 
-#[cfg(not(all(target_os = "ios", debug_assertions)))]
-fn move_here(_moved: &Moved, _from: &Path, _to: &Path, _step: &str, _group: &str) -> OpResult {
-    Err(not_in_this_build())
-}
-
-#[cfg(not(all(target_os = "ios", debug_assertions)))]
+/// Off iOS: no move (its keys are the iOS keychain's).
 fn not_in_this_build() -> ApiError {
     ApiError::of(
         code::NOT_AVAILABLE_YET,
-        format!("{OP}: Keep watch's lab, in debug builds for iOS only"),
+        format!("{OP}: Keep watch's move, in builds for iOS only"),
     )
 }
 
@@ -410,7 +458,8 @@ fn not_in_this_build() -> ApiError {
 /// `{"step", "from", "to", "group"}` in (the profile's old place, in the
 /// app's container, is named here: no engine says it), the op's envelope
 /// out. Refused once this process has an engine (`engine_made`): its ops
-/// may be under way on the profile. iOS debug builds only, as the op.
+/// may be under way on the profile. Builds for iOS only, behind Keep
+/// watch's gate, as the op ([`available`]).
 pub(crate) fn call_at_launch(request_json: &str, engine_made: bool) -> String {
     let answer = (|| -> OpResult {
         let request: serde_json::Value = serde_json::from_str(request_json)
@@ -443,15 +492,20 @@ pub(crate) fn call_at_launch(request_json: &str, engine_made: bool) -> String {
     serde_json::to_string(&envelope).unwrap_or_else(|_| crate::LAST_RESORT.to_owned())
 }
 
-#[cfg(all(target_os = "ios", debug_assertions))]
+/// One step at the launch: refused unless [`available`], as
+/// [`move_here`].
 fn step_at_launch(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
-    let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
-    run_step(from, to, step, group)
-}
-
-#[cfg(not(all(target_os = "ios", debug_assertions)))]
-fn step_at_launch(_from: &Path, _to: &Path, _step: &str, _group: &str) -> OpResult {
-    Err(not_in_this_build())
+    available(on_ios(), raven_core::keep_watch_gate::keep_watch_live)?;
+    #[cfg(target_os = "ios")]
+    {
+        let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
+        run_step(from, to, step, group)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (from, to, step, group);
+        Err(not_in_this_build())
+    }
 }
 
 #[cfg(test)]
@@ -505,8 +559,8 @@ mod tests {
 
     /// The launch's own entry (`raven_profile_move`): a request that lacks a
     /// field or names another step is refused first, then one that comes
-    /// after the process's engine was made; off iOS (or in a release build)
-    /// the move is not there at all.
+    /// after the process's engine was made; off iOS the move is not there
+    /// at all, in a release build as in a debug one.
     #[test]
     fn the_move_at_launch_comes_before_the_engine_and_names_its_places() {
         let ask = |request: Value, engine_made: bool| -> (bool, String, String) {
@@ -554,10 +608,10 @@ mod tests {
         }
     }
 
-    /// Off iOS (or in a release build) the op is not there; a request
-    /// without its arguments or with another step is refused first.
+    /// Off iOS the op is not there, whatever Keep watch's gate says; a
+    /// request without its arguments or with another step is refused first.
     #[test]
-    fn the_move_is_a_lab_of_ios_debug_builds() {
+    fn off_ios_the_move_is_not_there() {
         let inner = Inner::new(Err("no profile in this test".into()));
         let call = |args: Value| -> Value {
             inner.handle(&json!({"v": 1, "op": OP, "args": args}).to_string())
@@ -584,6 +638,105 @@ mod tests {
                 .to_string(),
         );
         assert_eq!(code_of(&answer), code::NOT_AVAILABLE_YET);
+        assert!(
+            answer["error"]["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("iOS only")),
+            "{answer}"
+        );
+        assert!(!inner.moved.away());
+    }
+
+    /// A step runs only in a build for iOS, and there only while Keep
+    /// watch's gate is open: off iOS the move is not there (and the gate is
+    /// not asked); on iOS a closed gate refuses with its hold, as
+    /// `NOT_AVAILABLE_YET`, the code the app reads.
+    #[test]
+    fn the_move_needs_ios_and_keep_watchs_gate() {
+        use raven_core::keep_watch_gate::KEEP_WATCH_HOLD;
+        for live in [false, true] {
+            let mut asked = false;
+            let no = available(false, || {
+                asked = true;
+                live
+            })
+            .unwrap_err();
+            assert_eq!(no.code, code::NOT_AVAILABLE_YET, "{live}");
+            assert!(no.detail.contains("iOS only"), "{}", no.detail);
+            assert!(!no.detail.contains(KEEP_WATCH_HOLD), "{}", no.detail);
+            assert!(!asked, "the gate was asked off iOS");
+        }
+        let held = available(true, || false).unwrap_err();
+        assert_eq!(held.code, code::NOT_AVAILABLE_YET);
+        assert!(held.detail.starts_with(OP), "{}", held.detail);
+        assert!(held.detail.contains(KEEP_WATCH_HOLD), "{}", held.detail);
+        assert!(available(true, || true).is_ok());
+    }
+
+    /// As iOS (this thread's stand-in), with Keep watch's gate shut by this
+    /// thread's switch (a debug build: a release build ignores the switch,
+    /// and its gate is open): the op and the launch's entry refuse every
+    /// step with the gate's hold before any of it runs; nothing is marked
+    /// as moved and no step is under way. With the gate open both go
+    /// through it to the steps, which only a build for iOS has.
+    #[cfg(unix)]
+    #[test]
+    fn a_shut_gate_refuses_every_step_before_it_runs() {
+        use raven_core::keep_watch_gate::{set_lab_keep_watch_for_this_thread, KEEP_WATCH_HOLD};
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        /// This thread's switch back to the const when the test ends.
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                set_lab_keep_watch_for_this_thread(None);
+            }
+        }
+        let _back = Back;
+        let ios = AsIos::new();
+        let home = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(home.path().to_path_buf()));
+        let to = ios.root.join("Library/Raven");
+        let op = |step: &str| -> (String, String) {
+            let answer = inner.handle(
+                &json!({"v": 1, "op": OP, "args": {"step": step, "to": to, "group": "group.app.test"}})
+                    .to_string(),
+            );
+            (
+                answer["error"]["code"].as_str().unwrap_or("").to_owned(),
+                answer["error"]["detail"].as_str().unwrap_or("").to_owned(),
+            )
+        };
+        let at_launch = |step: &str| -> (String, String) {
+            let request =
+                json!({"step": step, "from": home.path(), "to": to, "group": "group.app.test"});
+            let answer: Value =
+                serde_json::from_str(&call_at_launch(&request.to_string(), false)).unwrap();
+            (
+                answer["error"]["code"].as_str().unwrap_or("").to_owned(),
+                answer["error"]["detail"].as_str().unwrap_or("").to_owned(),
+            )
+        };
+        let steps = ["state", "move", "finish", "undo", "back", "look"];
+        set_lab_keep_watch_for_this_thread(Some(false));
+        for step in steps {
+            for (code, detail) in [op(step), at_launch(step)] {
+                assert_eq!(code, code::NOT_AVAILABLE_YET, "{step}");
+                assert!(detail.contains(KEEP_WATCH_HOLD), "{step}: {detail}");
+            }
+        }
+        assert!(!inner.moved.away());
+        assert!(!STEP_RUNS.load(Ordering::SeqCst));
+        assert!(!to.exists());
+        set_lab_keep_watch_for_this_thread(Some(true));
+        for step in steps {
+            for (code, detail) in [op(step), at_launch(step)] {
+                assert_eq!(code, code::NOT_AVAILABLE_YET, "{step}");
+                assert!(!detail.contains(KEEP_WATCH_HOLD), "{step}: {detail}");
+                assert!(detail.contains("iOS only"), "{step}: {detail}");
+            }
+        }
         assert!(!inner.moved.away());
     }
 

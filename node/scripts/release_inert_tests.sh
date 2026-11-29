@@ -196,6 +196,12 @@ lab_switches() {
   # `attachment_gate::tests::profile_pictures_close_switch_is_inert_in_release_builds`
   # and `profile_pictures_production_flag_is_on`).
   sw RAVEN_LAB_PROFILE_PICTURES '1'
+  # Keep watch's profile move (iOS builds only have it; docs/IOS.md 8.2):
+  # on in release builds since 2026-11-28; its close switch is never read
+  # in release (raven-core
+  # `keep_watch_gate::tests::keep_watch_close_switch_is_inert_in_release_builds`
+  # and `keep_watch_production_flag_is_on`).
+  sw RAVEN_LAB_KEEP_WATCH '1'
   sw RAVEN_LAB_NET_AUDIT '/tmp/raven-lab-net-audit'
   # Phase 4 (P4.1): its six gates stay at their consts and its
   # harness values are never read.
@@ -290,7 +296,7 @@ core_inert=(
   update_exchange::tests::the_exchange_is_inert_without_debug_assertions
   update_downloads::tests::auto_approve_is_inert_without_debug_assertions
   group::tests::the_lab_switch_is_inert_without_debug_assertions
-  onion_gate:: internet_gate:: attachment_gate::
+  onion_gate:: internet_gate:: attachment_gate:: keep_watch_gate::
   # Photos and profile pictures, on in release builds since 2026-11-28:
   # every attachment test, which a release build runs too (its helpers
   # follow the consts there; review of the switch-on, M2).

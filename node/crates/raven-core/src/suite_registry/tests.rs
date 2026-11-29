@@ -51,10 +51,28 @@ fn derived_id(gate: &str) -> String {
     format!("feature/{}", base.to_ascii_lowercase().replace('_', "-"))
 }
 
+/// The gates with no feature id, so no security notice can hold them, each
+/// with its reason. Nothing else may be left out.
+const WITHOUT_AN_ID: &[&str] = &[
+    // Keep watch's profile move (iOS, on in release builds since
+    // 2026-11-28): one advisory names at most MAX_ENTRIES ids, and the
+    // registry had that many when the gate came (keep_watch_gate's module
+    // words); a 65th id is the owner's to decide.
+    "KEEP_WATCH_PRODUCTION_ENABLED",
+];
+
 #[test]
 fn every_gate_has_a_feature_id() {
-    let gates = gates_in_source();
-    assert!(gates.len() >= 38, "the scan found only {gates:?}");
+    let found = gates_in_source();
+    assert!(found.len() >= 38, "the scan found only {found:?}");
+    for gate in WITHOUT_AN_ID {
+        assert!(found.contains(*gate), "{gate} is not a gate in the source");
+        assert_eq!(feature_for_gate(gate), None, "{gate} has an id after all");
+    }
+    let gates: BTreeSet<String> = found
+        .into_iter()
+        .filter(|gate| !WITHOUT_AN_ID.contains(&gate.as_str()))
+        .collect();
     let registered: BTreeSet<String> = FEATURES.iter().map(|f| f.gate.to_owned()).collect();
     assert_eq!(
         registered, gates,

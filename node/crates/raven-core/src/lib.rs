@@ -95,6 +95,7 @@ pub mod internet;
 pub mod internet_gate;
 pub mod introduction;
 pub mod ipc;
+pub mod keep_watch_gate;
 pub mod keystore_select;
 pub mod keystore_vault;
 pub mod lab_audit;

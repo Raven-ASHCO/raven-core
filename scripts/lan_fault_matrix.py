@@ -901,6 +901,9 @@ LAB_SWITCHES = (
     # Profile pictures' close switch (on since 2026-11-28), never a
     # caller's value.
     'RAVEN_LAB_PROFILE_PICTURES',
+    # Keep watch's close switch (its profile move, iOS builds only; on since
+    # 2026-11-28), never a caller's value.
+    'RAVEN_LAB_KEEP_WATCH',
     # The engine's Tor tests' lab names (raven-client tests/net_tor.rs sets
     # them in its own process: an ACK lost after the write, and the loopback
     # helper's connect counts, latency, one circuit per service, bootstrap
