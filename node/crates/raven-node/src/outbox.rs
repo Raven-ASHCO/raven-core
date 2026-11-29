@@ -4885,6 +4885,13 @@ fn attempt_peer_inner(
             if let Err(e) = history {
                 let outcome = if e.contains("outbound body unavailable") {
                     Outcome::Held(code::NO_LOCAL_BODY)
+                } else if raven_core::chat_history::is_not_a_friend_refusal(&e) {
+                    // A profile picture's offer staged for a contact who is
+                    // a verified friend no longer: no carrier writes it
+                    // (review of the follow-up, L1). It waits for the next
+                    // picture look, which withdraws it, or for the contact
+                    // to be verified again.
+                    Outcome::Held(CONTACT_NOT_VERIFIED)
                 } else if e.contains("binding mismatch") {
                     match give_up_outbound(
                         data_dir,
@@ -10222,6 +10229,92 @@ mod tests {
             let words = refused.expect_err(who);
             assert!(words.contains("verified friends only"), "{who}: {words}");
         }
+    }
+
+    /// Review of the follow-up, L1: an offer staged for a verified friend
+    /// and handed to the outbox queue (no carrier wrote it yet), whose
+    /// contact then stops being a verified friend before a picture look
+    /// withdraws it. The worker's retry takes the staged body up again and
+    /// holds it, as the stage would refuse it now: no carrier writes it, so
+    /// the contact gets neither the picture's key nor its preview, and a
+    /// chat message queued behind it still goes. Verified again before a
+    /// look, the held offer goes; one held for a contact who stays
+    /// unverified is withdrawn by the look.
+    #[test]
+    fn a_picture_offer_staged_before_the_unverify_is_held_on_a_retry() {
+        use raven_core::attachment::{jpeg, peers, picture};
+        use raven_core::attachment_gate as gate;
+        if !lab_backends() {
+            return;
+        }
+        gate::set_lab_attachments_for_this_thread(Some(true));
+        gate::set_lab_pictures_for_this_thread(Some(true));
+        let rig = Rig::new(0x16);
+        rig.set(UP);
+        let a = rig.a.path();
+        let verified = |pinned: bool| contacts(a, &rig.bob_pub, "127.0.0.1:9", "", pinned);
+        let offers_at_bob = || {
+            rig.bob_inbox()
+                .iter()
+                .filter(|t| t.starts_with("RVNATT/"))
+                .count()
+        };
+        verified(true);
+        peers::note(a, &rig.bob_pub, true, 1).unwrap();
+        let now = now_ms();
+        picture::set_mine(a, &jpeg::flat(64, false), &jpeg::flat(32, false), now).unwrap();
+        let due = picture::pass(a, now).unwrap();
+        // Staged for the friend, then verification removed, no look yet.
+        let first = rig.stage_queued(&due[0].offer, DAY);
+        verified(false);
+        let held = only(&rig.attempt());
+        let hello = rig.stage_queued("hello", DAY);
+        let behind = rig.attempt();
+        let at_bob_unverified = offers_at_bob();
+        // Verified again before a look: it goes.
+        verified(true);
+        let _ = rig.attempt();
+        let at_bob_verified = offers_at_bob();
+        // A new choice, its offer staged for the friend, verification
+        // removed: held, and the look withdraws it.
+        picture::set_mine(a, &jpeg::flat(64, true), &jpeg::flat(32, true), now + 1).unwrap();
+        let due_new = picture::pass(a, now + 1).unwrap();
+        let second = rig.stage_queued(&due_new[0].offer, DAY);
+        verified(false);
+        let held_again = only(&rig.attempt());
+        let forgotten = crate::attachments::forget_pictures(a);
+        let staged_after_look = raven_core::load_staged_outbound_body(a, &second)
+            .unwrap()
+            .is_some();
+        let _ = rig.attempt();
+        let at_bob_end = offers_at_bob();
+        gate::set_lab_pictures_for_this_thread(None);
+        gate::set_lab_attachments_for_this_thread(None);
+        assert_eq!(held, Outcome::Held(CONTACT_NOT_VERIFIED), "the first retry");
+        assert_eq!(
+            at_bob_unverified, 0,
+            "an offer reached a contact no longer verified"
+        );
+        assert!(
+            behind
+                .outcomes
+                .values()
+                .any(|o| *o == Outcome::Held(CONTACT_NOT_VERIFIED)),
+            "{:?}",
+            behind.outcomes
+        );
+        assert_eq!(rig.history(&hello).as_deref(), Some("delivered"));
+        assert_eq!(at_bob_verified, 1, "verified again, the held offer went");
+        assert_eq!(rig.history(&first).as_deref(), Some("delivered"));
+        assert_eq!(
+            held_again,
+            Outcome::Held(CONTACT_NOT_VERIFIED),
+            "the second"
+        );
+        assert_eq!(forgotten, 1, "the look forgot the contact");
+        assert!(!staged_after_look, "the look withdrew the held offer");
+        assert_eq!(rig.history(&second).as_deref(), Some("cancelled"));
+        assert_eq!(at_bob_end, 1, "the withdrawn offer never went");
     }
 
     /// The Internet gate and the verified-contact rule hold for the worker.

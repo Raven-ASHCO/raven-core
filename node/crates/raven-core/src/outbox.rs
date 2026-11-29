@@ -556,15 +556,15 @@ pub fn finish_outbound_delivered(
     now_ms: u64,
     carrier: OutboxCarrier,
 ) -> Result<(), String> {
-    // History body must exist before Delivered is committed.
-    crate::lan_dispatch::ensure_outbound_queued_history(
+    // History body must exist before Delivered is committed (whoever the
+    // contact is now: it arrived).
+    crate::lan_dispatch::keep_outbound_queued_history(
         data_dir,
         &peer_cert.device_ed_pub,
         session_id,
         object_digest,
         message_id,
         now_ms,
-        None,
     )?;
     let acked = accept_sealed_ack(data_dir, store, record_key, peer_cert, ack, carrier).map_err(
         |e| match e {

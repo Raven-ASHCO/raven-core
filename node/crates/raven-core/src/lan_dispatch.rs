@@ -434,6 +434,14 @@ fn staged_binding_matches(
 /// Ensure outbound history has the exact body (from stage and/or compose text)
 /// before dialing. Writes durable protected stage first, then ChatHistory `queued`.
 /// Uses the staged `created_at_ms` on retry (never the caller's "now").
+///
+/// A send takes a staged body up again (no compose text) only while the
+/// stage would write it now: a profile picture's offer staged for a verified
+/// friend who is not one any more is refused with the stage's words
+/// ([`crate::chat_history::NOT_A_FRIEND`], [`crate::chat_history::stage_refuses`]),
+/// and the caller holds that message (it goes nowhere; the next picture look
+/// withdraws it). Review of the follow-up, L1: until 2026-11-29 such an offer
+/// went out again over the local network until that look.
 pub fn ensure_outbound_queued_history(
     data_dir: &Path,
     peer_pub: &[u8; 32],
@@ -452,7 +460,43 @@ pub fn ensure_outbound_queued_history(
         message_id,
         created_at_ms,
         compose_text,
+        StagedBody::ToSend,
     )
+}
+
+/// [`ensure_outbound_queued_history`] for the history alone, where nothing
+/// is sent: the stage reconcile ([`reconcile_outbound_stage_history`]), an
+/// ACK that came back (`crate::outbox::finish_outbound_delivered`), and a
+/// prepared row handed to the outbox queue, whose sends ask again. A staged
+/// body is written to the history whoever its contact is now.
+pub(crate) fn keep_outbound_queued_history(
+    data_dir: &Path,
+    peer_pub: &[u8; 32],
+    session_id: &[u8; 32],
+    object_digest: &[u8; 32],
+    message_id: &[u8; 16],
+    created_at_ms: u64,
+) -> Result<(), String> {
+    ensure_outbound_queued_history_inner(
+        data_dir,
+        None,
+        peer_pub,
+        session_id,
+        object_digest,
+        message_id,
+        created_at_ms,
+        None,
+        StagedBody::HistoryOnly,
+    )
+}
+
+/// Whether a staged body taken up again is about to be sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StagedBody {
+    /// A send: it must pass the stage's rule as it is now.
+    ToSend,
+    /// Only its history row is written.
+    HistoryOnly,
 }
 
 /// Same as [`ensure_outbound_queued_history`], but stages under an already-held
@@ -475,6 +519,7 @@ pub fn ensure_outbound_queued_history_under_send_guard(
         message_id,
         created_at_ms,
         compose_text,
+        StagedBody::ToSend,
     )
 }
 
@@ -488,6 +533,7 @@ fn ensure_outbound_queued_history_inner(
     message_id: &[u8; 16],
     created_at_ms: u64,
     compose_text: Option<&str>,
+    staged_body: StagedBody,
 ) -> Result<(), String> {
     let load_staged = || -> Result<Option<_>, String> {
         match stage_guard {
@@ -533,6 +579,12 @@ fn ensure_outbound_queued_history_inner(
                 "staged outbound binding mismatch for mid={}",
                 hex::encode(message_id)
             ));
+        }
+        if staged_body == StagedBody::ToSend {
+            // Staged before: the stage's rule as it is now (review of the
+            // follow-up, L1).
+            crate::chat_history::stage_allows(data_dir, peer_pub, &staged.body)
+                .map_err(map_stage_persist_err)?;
         }
         (staged.body, staged.created_at_ms)
     } else if ChatHistory::has_body_persisted(
@@ -592,27 +644,25 @@ pub fn reconcile_outbound_stage_history(data_dir: &Path) -> Result<(), String> {
             .map_err(|e| e.redacted_display())?;
         match delivery {
             Some(EndpointDeliveryState::Delivered) | Some(EndpointDeliveryState::Read) => {
-                ensure_outbound_queued_history(
+                keep_outbound_queued_history(
                     data_dir,
                     &peer,
                     &session_id,
                     &object_digest,
                     &message_id,
                     entry.created_at_ms,
-                    None,
                 )?;
                 mark_lan_chat_history_delivery(data_dir, "out", &peer, &message_id, "delivered")?;
                 clear_staged_outbound_body(data_dir, &message_id).map_err(|e| e.to_string())?;
             }
             Some(EndpointDeliveryState::Sent) => {
-                ensure_outbound_queued_history(
+                keep_outbound_queued_history(
                     data_dir,
                     &peer,
                     &session_id,
                     &object_digest,
                     &message_id,
                     entry.created_at_ms,
-                    None,
                 )?;
             }
             None if crate::horizon::is_sentinel_stage(&entry) => {
@@ -620,14 +670,13 @@ pub fn reconcile_outbound_stage_history(data_dir: &Path) -> Result<(), String> {
                     SentinelStage::Waits => {
                         // Parked, or a live copy took it over (the re-seal
                         // reconcile binds the stage to that copy).
-                        ensure_outbound_queued_history(
+                        keep_outbound_queued_history(
                             data_dir,
                             &peer,
                             &session_id,
                             &object_digest,
                             &message_id,
                             entry.created_at_ms,
-                            None,
                         )?;
                     }
                     finished => {
@@ -664,14 +713,13 @@ pub fn reconcile_outbound_stage_history(data_dir: &Path) -> Result<(), String> {
             None if parked_message(&store, &mut parked, &peer, &message_id) == Some(true) => {
                 // Waiting for a new session until its deadline: the worker
                 // seals it again or gives it up.
-                ensure_outbound_queued_history(
+                keep_outbound_queued_history(
                     data_dir,
                     &peer,
                     &session_id,
                     &object_digest,
                     &message_id,
                     entry.created_at_ms,
-                    None,
                 )?;
             }
             None => {
@@ -5489,6 +5537,57 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Review of the follow-up, L1: a profile picture's offer staged for a
+    /// verified friend is taken up again for a send only while that contact
+    /// is one: once verification is removed, the send's retry is refused
+    /// with the stage's words and writes no history, while the paths that
+    /// send nothing (the stage reconcile, an ACK that came back) still write
+    /// its history row. A chat message staged for the same contact goes on.
+    #[test]
+    fn a_staged_profile_offer_is_taken_up_for_a_send_to_a_verified_friend_only() {
+        use crate::attachment::blob::HANDLE_LEN;
+        use crate::attachment::offer::Offer;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let peer = [0x41; 32];
+        let book = |pinned: bool| {
+            let contacts = serde_json::json!([{
+                "petname": "Friend",
+                "pub_hex": hex::encode(peer),
+                "address": "",
+                "pinned": pinned,
+            }]);
+            std::fs::write(d.join("contacts.json"), contacts.to_string()).unwrap();
+        };
+        book(true);
+        let offer = Offer::no_profile([5; HANDLE_LEN], 1, 0)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let (sid, digest, t) = ([2; 32], [3; 32], now());
+        let (offer_mid, hello_mid) = ([7; 16], [8; 16]);
+        stage_outbound_body(d, &peer, &sid, &digest, &offer_mid, t, &offer).unwrap();
+        stage_outbound_body(d, &peer, &sid, &[4; 32], &hello_mid, t, "hello").unwrap();
+        book(false);
+        let rows = || ChatHistory::load(d).unwrap().entries.len();
+        let refused = ensure_outbound_queued_history(d, &peer, &sid, &digest, &offer_mid, t, None)
+            .expect_err("a retry of the offer");
+        let rows_after_refusal = rows();
+        ensure_outbound_queued_history(d, &peer, &sid, &[4; 32], &hello_mid, t, None).unwrap();
+        keep_outbound_queued_history(d, &peer, &sid, &digest, &offer_mid, t).unwrap();
+        let rows_kept = rows();
+        assert!(
+            crate::chat_history::is_not_a_friend_refusal(&refused),
+            "{refused}"
+        );
+        assert_eq!(rows_after_refusal, 0, "a refused retry wrote history");
+        assert_eq!(rows_kept, 2, "the chat message and the offer's kept row");
+        assert!(load_staged_outbound_body(d, &offer_mid).unwrap().is_some());
+        book(true);
+        ensure_outbound_queued_history(d, &peer, &sid, &digest, &offer_mid, t, None)
+            .expect("verified again");
     }
 
     /// Review FU-5, through the prune: Bob and Carol are removed while their

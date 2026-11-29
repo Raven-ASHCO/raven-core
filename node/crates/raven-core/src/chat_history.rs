@@ -190,11 +190,21 @@ pub enum ChatHistoryError {
     )]
     LegacyPlaintextAfterProtection,
     /// The outbox takes a profile picture's offer for a verified friend
-    /// only ([`stage_outbound_body`]).
-    #[error(
-        "outbound stage refused: a profile picture offer goes to verified friends only, and this contact is not one now"
-    )]
+    /// only ([`stage_outbound_body`]), and sends one staged before for a
+    /// verified friend only ([`stage_refuses`]). Its words are
+    /// [`NOT_A_FRIEND`].
+    #[error("{}", NOT_A_FRIEND)]
     NotAFriend,
+}
+
+/// The words of [`ChatHistoryError::NotAFriend`]: a send path that gets an
+/// error as text tells this refusal from others by them
+/// ([`is_not_a_friend_refusal`]).
+pub const NOT_A_FRIEND: &str = "outbound stage refused: a profile picture offer goes to verified friends only, and this contact is not one now";
+
+/// Does this error text say [`ChatHistoryError::NotAFriend`]?
+pub fn is_not_a_friend_refusal(error: &str) -> bool {
+    error.contains(NOT_A_FRIEND)
 }
 
 /// Injectable protection boundary. Production callers use
@@ -3533,31 +3543,43 @@ fn stage_outbound_body_with_protector(
 
 /// The outbox's own rule for a profile picture's offer (an `RVNATT/1`
 /// offer of the `profile` kind, [`crate::attachment::shown::class`]): it is
-/// staged only for a contact who is a verified friend and not blocked at
-/// the moment it is written ([`crate::attachment::flow::is_friend`], fail
-/// closed: a contact book or a block list that cannot be read says no),
-/// else [`ChatHistoryError::NotAFriend`] and nothing is written. Every
-/// message the outbox sends is staged here first, under the stage lock
-/// that [`list_staged_outbound_bodies`] takes too, so neither a send path
-/// nor a picture look that offered to a friend who stopped being one
-/// before its offer was staged (the forget then found nothing to withdraw)
-/// puts the offer, with the picture's key and its preview, in the outbox
-/// for anybody else: by the outbox's rule a contact who is not verified
-/// still gets messages over the local network. An offer staged before the
-/// change is withdrawn by the picture looks
-/// ([`crate::outbox::withdraw_profile_offers`]). Any other body passes
-/// unread.
-fn stage_allows(data_dir: &Path, peer_pub: &[u8; 32], body: &str) -> Result<(), ChatHistoryError> {
+/// staged, and a staged one is sent again, only for a contact who is a
+/// verified friend and not blocked at that moment
+/// ([`crate::attachment::flow::is_friend`], fail closed: a contact book or
+/// a block list that cannot be read says no). `true`: `body` is such an
+/// offer and `peer_pub` is no such friend now. Any other body is not read
+/// further (`false`).
+///
+/// Every message the outbox sends is staged first ([`stage_outbound_body`],
+/// under the stage lock that [`list_staged_outbound_bodies`] takes too),
+/// and every send that takes a staged body up again asks this before the
+/// body goes (`crate::lan_dispatch::ensure_outbound_queued_history`). So
+/// neither a send path nor a picture look that offered to a friend who
+/// stopped being one (before the offer was staged, or after, until the
+/// next look withdraws it, [`crate::outbox::withdraw_profile_offers`])
+/// puts the offer, with the picture's key and its preview, on a link to
+/// anybody else: by the outbox's rule a contact who is not verified still
+/// gets messages over the local network. A copy that already left this
+/// computer is not called back: a friend who holds one for the contact
+/// (friend custody) may still hand it over.
+pub fn stage_refuses(data_dir: &Path, peer_pub: &[u8; 32], body: &str) -> bool {
     use crate::attachment::shown::{class, AttClass};
-    if !crate::attachment::offer::is_att_text(body.as_bytes()) {
-        return Ok(());
+    crate::attachment::offer::is_att_text(body.as_bytes())
+        && matches!(class(body.as_bytes()), AttClass::Profile { .. })
+        && !crate::attachment::flow::is_friend(data_dir, peer_pub)
+}
+
+/// [`stage_refuses`] as the stage's error: [`ChatHistoryError::NotAFriend`]
+/// for a refused body, and nothing is written.
+pub(crate) fn stage_allows(
+    data_dir: &Path,
+    peer_pub: &[u8; 32],
+    body: &str,
+) -> Result<(), ChatHistoryError> {
+    if stage_refuses(data_dir, peer_pub, body) {
+        return Err(ChatHistoryError::NotAFriend);
     }
-    match class(body.as_bytes()) {
-        AttClass::Profile { .. } if !crate::attachment::flow::is_friend(data_dir, peer_pub) => {
-            Err(ChatHistoryError::NotAFriend)
-        }
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

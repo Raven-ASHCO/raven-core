@@ -4556,6 +4556,26 @@ fn send_indexed_text(
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| e.redacted_display());
+                if raven_core::chat_history::is_not_a_friend_refusal(&detail) {
+                    // A profile picture's offer staged for a contact who is
+                    // a verified friend no longer (review of the follow-up,
+                    // L1): it goes nowhere, and it never fails this send. A
+                    // prepared one is handed to the queue without a dial, so
+                    // it holds no lane; raven-node's outbox holds it as well
+                    // until the next picture look withdraws it.
+                    if !resend {
+                        let _ = store.retry_endpoint_outbound(
+                            &row_key,
+                            &earlier_row.object_digest,
+                            &local_device,
+                            now,
+                            &mut |d: &[u8; 32], _: &[u8]| Ok(*d),
+                        );
+                    }
+                    // Its words describe this row only.
+                    *dial_err.borrow_mut() = None;
+                    continue;
+                }
                 if stage_or_body_handoff_failure(&detail) {
                     give_up_row(
                         data_dir,
@@ -8953,6 +8973,82 @@ mod send_path_tests {
             .alice_history()
             .iter()
             .any(|(body, state)| body == "from a fast clock" && state == "queued"));
+    }
+
+    /// Review of the follow-up, L1: a profile picture's offer staged for a
+    /// verified friend whose dial failed (a prepared row), then the contact
+    /// is a verified friend no longer. The next `raven send` takes the
+    /// staged offer up again and holds it, as the stage would refuse it
+    /// now: it goes nowhere (handed to the outbox queue without a dial),
+    /// and the new message still goes.
+    #[test]
+    fn an_earlier_picture_offer_to_a_contact_no_longer_verified_is_held() {
+        use raven_core::attachment::blob::HANDLE_LEN;
+        use raven_core::attachment::offer::Offer;
+        let rig = Rig::new(0x8d);
+        rig.send("hello").unwrap();
+        let bob = rig.bob.public_key_bytes();
+        let book = |pinned: bool| {
+            let json = contacts_json(&bob);
+            let json = if pinned {
+                json.replace(r#""pinned":false"#, r#""pinned":true"#)
+            } else {
+                json
+            };
+            std::fs::write(rig.a.path().join("contacts.json"), json).unwrap();
+        };
+        book(true);
+        let offer = Offer::no_profile([4; HANDLE_LEN], 1, 0)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let now = now_ms();
+        let (cert, registry) = ensure_local_device_cert(rig.a.path(), &rig.alice).unwrap();
+        let device =
+            AuthorizedEndpointDevice::authorize(&cert, &rig.alice, &registry, now).unwrap();
+        let mut store = IndexedSessionStore::open(rig.a.path()).unwrap();
+        let key = store
+            .find_confirmed_session_for_peer(&bob)
+            .unwrap()
+            .unwrap();
+        let session = store.session_id_for_record_key(&key).unwrap();
+        let end = store.session_expires_at(&key).unwrap();
+        let a_dir = rig.a.path().to_path_buf();
+        let _ = store.send_message_envelope(
+            &key,
+            &offer,
+            &device,
+            now,
+            (now + 3_600_000).min(end),
+            now,
+            &mut rand::rngs::OsRng,
+            &mut |d: &[u8; 32], bytes: &[u8]| {
+                let env = Envelope::unpack(bytes).unwrap();
+                raven_core::ensure_outbound_queued_history(
+                    &a_dir,
+                    &bob,
+                    &session,
+                    d,
+                    &env.message_id,
+                    now,
+                    Some(&offer),
+                )
+                .unwrap();
+                Err(())
+            },
+        );
+        drop(store);
+        assert_eq!(rig.alice_pending(), 1, "the offer waits, prepared");
+        book(false);
+        let sent = rig.send("next");
+        let inbox = rig.bob_inbox();
+        assert!(sent.is_ok(), "{sent:?}");
+        assert!(inbox.iter().any(|t| t == "next"), "{inbox:?}");
+        assert!(
+            !inbox.iter().any(|t| t.starts_with("RVNATT/")),
+            "the offer reached a contact no longer verified"
+        );
+        assert_eq!(rig.alice_pending(), 1, "the offer waits, held");
     }
 
     /// First contact: the PairInit itself is refused silently (the stranger case,

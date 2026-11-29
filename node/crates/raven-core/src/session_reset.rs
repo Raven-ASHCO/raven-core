@@ -1035,6 +1035,8 @@ pub(crate) fn authorized_local<'a>(
 }
 
 /// Hand a leftover Prepared Message row of `key` to the queue (history first).
+/// Nothing is sent here: the queue's sends ask the stage's rule again
+/// ([`crate::lan_dispatch::ensure_outbound_queued_history`]).
 pub(crate) fn hand_off_prepared(
     data_dir: &Path,
     store: &mut IndexedSessionStore,
@@ -1049,8 +1051,8 @@ pub(crate) fn hand_off_prepared(
         .unwrap_or(now_ms);
     let (sid, mid) = (row.session_id, row.message_id);
     let mut cb = |digest: &[u8; 32], _bytes: &[u8]| -> Result<[u8; 32], ()> {
-        crate::lan_dispatch::ensure_outbound_queued_history(
-            data_dir, peer, &sid, digest, &mid, created, None,
+        crate::lan_dispatch::keep_outbound_queued_history(
+            data_dir, peer, &sid, digest, &mid, created,
         )
         .map_err(|_| ())?;
         Ok(*digest)
