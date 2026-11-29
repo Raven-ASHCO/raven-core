@@ -52,9 +52,11 @@ the attachment store and the picture files (`raven-core` `attachment::*`, `raven
 fetches and serves photos and profile pictures only, keeps a voice note's or a file's offer as it
 came, and refuses the terminal's attachment and picture lab commands.
 
-Since 2026-11-28 release builds for iOS also have Keep watch's profile move
-(`KEEP_WATCH_PRODUCTION_ENABLED`; [IOS.md](IOS.md) section 8.2), switched on by the owner after the
-lab rounds of November 2026 on two iPhones, before any independent review: the profile's folder
+Release builds have no Keep watch profile move (`KEEP_WATCH_PRODUCTION_ENABLED = false`;
+[IOS.md](IOS.md) section 8.2): the owner switched it on for release builds on 2026-11-28 and off
+again on 2026-11-29, as the store version of the iPhone app ships without Keep watch for now (the
+owner's decision). The way home of an already moved profile runs in every build for iOS. Debug builds
+for iOS have the move, for the lab rounds: the profile's folder
 moved into the folder of the app group the app shares with its packet tunnel, its keychain items
 copied into the keychain access group the two share, and the way back (`raven-core`
 `profile_move.rs`, `profile_move/` and `profile_use.rs`, `raven-client` `watch_move.rs` and the C
@@ -62,7 +64,8 @@ entry `raven_profile_move`). With it go the parts the iOS engine already had: th
 answering on the profile's socket file in the group's folder, the app's engine as its client, and
 the shared access group (`RAVEN_NODE_SERVES_SOCKET`, `RAVEN_NODE_MODE=external`,
 `RAVEN_KEYCHAIN_ACCESS_GROUP`; `raven-core` `ipc.rs`, `paths.rs` and `apple_keychain.rs`,
-`raven-client` `embedded.rs`, `raven-node` `embedded.rs`). Other builds have no move.
+`raven-client` `embedded.rs`, `raven-node` `embedded.rs`), which release builds have too. Other
+builds have no move.
 
 Everything else (sealed letters, custody handoff, relays over WSS and HTTPS proxies, PeerId
 rotation, the LAN beacon, learning connectivity, the Phase 6b security features, session reset and

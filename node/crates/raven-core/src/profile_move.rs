@@ -1,10 +1,13 @@
 //! Keep watch (iOS): a profile moved from the app's own container into the
 //! folder of the app group the app shares with its tunnel, so that the
-//! tunnel's node can open it (docs/IOS.md 8.2). Builds for iOS only, release
-//! builds included since 2026-11-28; the move itself (`move_profile`) only
-//! while `crate::keep_watch_gate` is open (raven-client's `profile.move` and
-//! `raven_profile_move` ask it first), the steps that lead home whatever it
-//! says.
+//! tunnel's node can open it (docs/IOS.md 8.2). Builds for iOS only; the
+//! move itself (`move_profile`) in debug builds only (on in release builds
+//! from 2026-11-28, off again since 2026-11-29), and only
+//! while `crate::keep_watch_gate` is open: the move asks it itself before
+//! anything else and refuses with `KEEP_WATCH_HOLD` while it is shut
+//! (raven-client's `profile.move` and `raven_profile_move` ask it first as
+//! well, and answer `NOT_AVAILABLE_YET`); the steps that lead home run
+//! whatever it says.
 //!
 //! What moves: the profile's folder, copied file by file (each one synced
 //! and read back) into a folder beside the new place (`<name>.moving`) and
@@ -242,7 +245,9 @@ pub fn stage(from: &Path, to: &Path) -> Result<Stage, MoveError> {
 /// Moves the profile at `from` (in the app's container) to `to` (the same
 /// place below the folder of an app group), its keys into the keychain
 /// access group `group` (that app group's name). Run again after a stop, it
-/// goes on; on a moved profile it does nothing.
+/// goes on; on a moved profile it does nothing. While
+/// `crate::keep_watch_gate` is shut (every release build) it refuses with
+/// `KEEP_WATCH_HOLD` and touches nothing.
 #[cfg(target_os = "ios")]
 pub fn move_profile(from: &Path, to: &Path, group: &str) -> Result<Report, MoveError> {
     move_with(from, to, group, &ios::Keychain)
@@ -292,6 +297,14 @@ pub(crate) fn move_with(
     group: &str,
     keys: &dyn Keys,
 ) -> Result<Report, MoveError> {
+    // Keep watch's gate, asked here too, before anything is looked at or
+    // made (not even the move's lock): a caller that does not ask it never
+    // moves a profile while it is shut (every release build). raven-client
+    // asks it first and answers `NOT_AVAILABLE_YET`; this is the refusal of
+    // a caller that did not.
+    if !crate::keep_watch_gate::keep_watch_live() {
+        return Err(refused(crate::keep_watch_gate::KEEP_WATCH_HOLD));
+    }
     let places = places(from, to)?;
     let group = shared_group(group)?;
     check_places(&places)?;

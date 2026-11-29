@@ -1,7 +1,8 @@
 //! `profile.move {step, to, group}` (Keep watch, builds for iOS only; its
 //! one step into the group's folder, `move`, also needs raven-core's
-//! `keep_watch_gate` open: in a release build always since 2026-11-28, in a
-//! debug build unless `RAVEN_LAB_KEEP_WATCH=0`. A closed gate refuses `move`
+//! `keep_watch_gate` open: never in a release build (on from 2026-11-28,
+//! off again since 2026-11-29), in a debug build unless
+//! `RAVEN_LAB_KEEP_WATCH=0`. A closed gate refuses `move`
 //! with `KEEP_WATCH_HOLD`, as `NOT_AVAILABLE_YET`, and still lets `state`,
 //! `finish`, `undo`, `back` and `look` run, so that a gate closed again
 //! brings a moved profile home: the app's way back for a profile the
@@ -353,10 +354,12 @@ fn available(ios: bool, step: &str, live: impl FnOnce() -> bool) -> Result<(), A
 /// copies a key the shared group lost, for a profile already in its
 /// folder), `finish` removes the old copy of a profile already moved,
 /// `undo` and `back` take the profile into the app's container again. A
-/// gate closed after a move (a debug build's switch, or a release of
-/// tomorrow that turns Keep watch off) so still lets the app's way back run
+/// gate closed after a move (a debug build's switch, or a release build:
+/// its gate is shut since 2026-11-29) so still lets the app's way back run
 /// as it does with the gate open: `undo` (it refuses a profile the tunnel's
-/// node used), then `finish` and `back`.
+/// node used), then `finish` and `back`. raven-core's move asks the gate
+/// itself too (`profile_move::move_with`); this check comes first and gives
+/// the app its code, which `run_step` gives the core's own refusal too.
 fn gated(step: &str) -> bool {
     !matches!(step, "state" | "finish" | "undo" | "back" | "look")
 }
@@ -425,6 +428,7 @@ fn move_on_ios(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -
 /// One step of the move, and its answer.
 #[cfg(target_os = "ios")]
 fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
+    use raven_core::keep_watch_gate::KEEP_WATCH_HOLD;
     use raven_core::profile_move::{self as pm, MoveError};
     use serde_json::json;
     let done = match step {
@@ -453,6 +457,12 @@ fn run_step(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
             "keys_removed": report.removed,
             "one_step": report.one_step,
         })),
+        // raven-core's own refusal while Keep watch's gate is shut (a path
+        // that did not ask `available` first): the code `available` gives.
+        Err(MoveError::Refused(why)) if why == KEEP_WATCH_HOLD => Err(ApiError::of(
+            code::NOT_AVAILABLE_YET,
+            format!("{OP}: {why}"),
+        )),
         Err(MoveError::Refused(why)) => Err(ApiError::of(
             code::BAD_REQUEST,
             format!("{OP} {step}: refused: {why}"),
@@ -710,21 +720,26 @@ mod tests {
         }
     }
 
-    /// As iOS (this thread's stand-in), with Keep watch's gate shut by this
-    /// thread's switch (a debug build: a release build ignores the switch,
-    /// and its gate is open): the op and the launch's entry refuse `move`
-    /// with the gate's hold before any of it runs; nothing is marked as
-    /// moved and no step is under way. `state`, `finish`, `undo`, `back` and
-    /// `look` go through the shut gate to the steps, as every step does
-    /// with the gate open; the steps themselves only a build for iOS has.
+    /// As iOS (this thread's stand-in), with Keep watch's gate shut: the op
+    /// and the launch's entry refuse `move` with the gate's hold before any
+    /// of it runs; nothing is marked as moved and no step is under way.
+    /// `state`, `finish`, `undo`, `back` and `look` go through the shut gate
+    /// to the steps, as every step does with the gate open; the steps
+    /// themselves only a build for iOS has. Both builds: this thread's
+    /// switch at shut, then at open. A debug build follows it, so at open
+    /// `move` goes through to the steps too; a release build ignores it and
+    /// follows `KEEP_WATCH_PRODUCTION_ENABLED` alone (false: shut), so
+    /// `move` is refused with the hold at open as well (review of 95f0d3f,
+    /// L3). Switched on again, the const makes a release build expect
+    /// `move` through at both.
     #[cfg(unix)]
     #[test]
     fn a_shut_gate_refuses_the_move_before_it_runs_and_lets_the_way_home_through() {
-        use raven_core::keep_watch_gate::{set_lab_keep_watch_for_this_thread, KEEP_WATCH_HOLD};
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        /// This thread's switch back to the const when the test ends.
+        use raven_core::keep_watch_gate::{
+            set_lab_keep_watch_for_this_thread, KEEP_WATCH_HOLD, KEEP_WATCH_PRODUCTION_ENABLED,
+        };
+        /// This thread's switch back to none when the test ends (the
+        /// environment in a debug build, the const in a release build).
         struct Back;
         impl Drop for Back {
             fn drop(&mut self) {
@@ -756,34 +771,39 @@ mod tests {
                 answer["error"]["detail"].as_str().unwrap_or("").to_owned(),
             )
         };
-        let steps = ["state", "move", "finish", "undo", "back", "look"];
-        set_lab_keep_watch_for_this_thread(Some(false));
-        for (code, detail) in [op("move"), at_launch("move")] {
-            assert_eq!(code, code::NOT_AVAILABLE_YET);
-            assert!(detail.contains(KEEP_WATCH_HOLD), "{detail}");
-        }
-        assert!(!inner.moved.away());
-        assert!(!STEP_RUNS.load(Ordering::SeqCst));
-        assert!(!to.exists());
-        for step in ["state", "finish", "undo", "back", "look"] {
-            for (code, detail) in [op(step), at_launch(step)] {
-                assert_eq!(code, code::NOT_AVAILABLE_YET, "{step}");
-                assert!(!detail.contains(KEEP_WATCH_HOLD), "{step}: {detail}");
-                assert!(detail.contains("iOS only"), "{step}: {detail}");
+        for on in [false, true] {
+            set_lab_keep_watch_for_this_thread(Some(on));
+            // A debug build follows this thread's switch; a release build
+            // the const alone, whatever the switch says.
+            let held = if cfg!(debug_assertions) {
+                !on
+            } else {
+                !KEEP_WATCH_PRODUCTION_ENABLED
+            };
+            for (code, detail) in [op("move"), at_launch("move")] {
+                assert_eq!(code, code::NOT_AVAILABLE_YET, "{on}");
+                assert_eq!(
+                    detail.contains(KEEP_WATCH_HOLD),
+                    held,
+                    "switch {on}, KEEP_WATCH_PRODUCTION_ENABLED \
+                     {KEEP_WATCH_PRODUCTION_ENABLED}: {detail}"
+                );
+                assert_eq!(detail.contains("iOS only"), !held, "{on}: {detail}");
             }
-        }
-        assert!(!inner.moved.away());
-        assert!(!STEP_RUNS.load(Ordering::SeqCst));
-        assert!(!to.exists());
-        set_lab_keep_watch_for_this_thread(Some(true));
-        for step in steps {
-            for (code, detail) in [op(step), at_launch(step)] {
-                assert_eq!(code, code::NOT_AVAILABLE_YET, "{step}");
-                assert!(!detail.contains(KEEP_WATCH_HOLD), "{step}: {detail}");
-                assert!(detail.contains("iOS only"), "{step}: {detail}");
+            assert!(!inner.moved.away());
+            assert!(!STEP_RUNS.load(Ordering::SeqCst));
+            assert!(!to.exists());
+            for step in ["state", "finish", "undo", "back", "look"] {
+                for (code, detail) in [op(step), at_launch(step)] {
+                    assert_eq!(code, code::NOT_AVAILABLE_YET, "{on} {step}");
+                    assert!(!detail.contains(KEEP_WATCH_HOLD), "{on} {step}: {detail}");
+                    assert!(detail.contains("iOS only"), "{on} {step}: {detail}");
+                }
             }
+            assert!(!inner.moved.away());
+            assert!(!STEP_RUNS.load(Ordering::SeqCst));
+            assert!(!to.exists());
         }
-        assert!(!inner.moved.away());
     }
 
     /// A folder that stands for an app group's on this thread, the look at

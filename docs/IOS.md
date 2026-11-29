@@ -487,8 +487,9 @@ phone until both apps are open at the same time.
 A fourth way, Keep watch: a packet tunnel extension that carries no traffic
 and stays in iOS's VPN slot, where the profile's node keeps listening while
 the app is closed (8.2). The tunnel is the iPhone app's (it reads and writes
-no packet); the engine's part is in builds for iOS, release builds included
-since 2026-11-28 (the profile's move, 8.2). The app's lab builds measured
+no packet); the engine's part is in builds for iOS, the profile's move in
+debug builds only (8.2: on in release builds from 2026-11-28, off again
+since 2026-11-29). The app's lab builds measured
 there what iOS lets the tunnel's process do: how much of the time it runs
 while the iPhone is locked, how much memory it may take, what the battery
 does.
@@ -509,7 +510,7 @@ starts another. Its answer holds numbers and the helper's fixed words,
 never an address. Release builds, and builds without Tor in process, answer
 that it is not there.
 
-### 8.2 Keep watch with the node (on in release builds since 2026-11-28)
+### 8.2 Keep watch with the node (debug builds; off in release builds since 2026-11-29)
 
 With Keep watch on, the profile's one node runs in the tunnel's process all
 the time, and the app is its client, as a desktop app is the client of the
@@ -655,16 +656,16 @@ What the engine does for it:
   the shared access group, the old copy kept until `finish`, and the way
   back (`back`), each step run again after a stop. An engine chooses its
   mode once per process, so the app moves the profile, or takes it back, at
-  a launch. Builds for iOS have it, release builds included since
-  2026-11-28 (`KEEP_WATCH_PRODUCTION_ENABLED = true`, the owner's decision
-  after the lab rounds of November 2026 on two iPhones; not independently
-  reviewed). A debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`: `move`
-  then answers `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`, and `state`,
-  `finish`, `undo`, `back` and `look` still run, so a closed gate never
-  keeps a moved profile from coming home. Every other build answers
-  `NOT_AVAILABLE_YET` to every step. No
-  security notice can hold it: it has no feature id (one notice names at
-  most 64 ids, and the registry has 64). A profile with a Raven passphrase
+  a launch. Debug builds for iOS have it, unless `RAVEN_LAB_KEEP_WATCH=0`
+  closes it; release builds do not (`KEEP_WATCH_PRODUCTION_ENABLED =
+  false`: on from 2026-11-28, off again since 2026-11-29 by the owner's
+  decision, as the store version ships without Keep watch for now). While
+  it is closed `move` answers `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`,
+  and `state`, `finish`, `undo`, `back` and `look` still run, so a closed
+  gate never keeps a moved profile from coming home. Every build that is
+  not for iOS answers `NOT_AVAILABLE_YET` to every step. No security
+  notice can hold it: it has no feature id (one notice names at most 64
+  ids, and the registry has 64). A profile with a Raven passphrase
   is not moved yet. The engine has no erase of its own (`privacy.erase` is
   the CLI's): nothing here erases a moved profile, or the items it left
   outside the group before `finish`.
@@ -811,12 +812,13 @@ Open decisions:
 2. **The iOS profile binding** (section 4) changes what an iOS profile's
    keys and sealed files are bound to; a review of it before the first
    release.
-3. **Keep watch at review** (section 8.2; the profile's move is on in
-   release builds since 2026-11-28). An app with a VPN must come from
-   an organization's developer account (App Review guideline 5.4), and
-   Apple writes that a packet tunnel is for a VPN's traffic (TN3120), while
-   Keep watch runs Raven's node there and carries no traffic. TestFlight
-   first.
+3. **Keep watch at review** (section 8.2; the profile's move was on in
+   release builds from 2026-11-28 and is off again since 2026-11-29). To
+   check: App Review guideline 5.4 (VPN apps), and Apple writes that a
+   packet tunnel is for a VPN's traffic (TN3120), while Keep watch runs
+   Raven's node there and carries no traffic. The store version ships
+   without Keep watch for now (the owner's decision of 2026-11-29); when it
+   comes, TestFlight first.
 
 Decided (2026-10-30): Arti's `exit(1)` is patched into "Tor off ...
 update Raven" (section 6); Tor runs on mobile data by default, with the

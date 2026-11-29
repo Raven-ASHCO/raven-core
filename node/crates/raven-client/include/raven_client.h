@@ -73,11 +73,12 @@ char *raven_watch_probe(const char *request_json);
  *    "group": "<the app group's name>"}
  *
  * and the envelope of the op profile.move out (the stage and counts; an
- * error names no folder, group or key). Builds for iOS only, release builds
- * included since 2026-11-28; move also needs Keep watch's gate open (a
- * debug build closes it with RAVEN_LAB_KEEP_WATCH=0: then move answers
- * NOT_AVAILABLE_YET with KEEP_WATCH_HOLD, and state, finish, undo, back and
- * look still run); every other build answers NOT_AVAILABLE_YET. Never
+ * error names no folder, group or key). Builds for iOS only; move also
+ * needs Keep watch's gate open (shut in release builds since 2026-11-29; a
+ * debug build has it open unless RAVEN_LAB_KEEP_WATCH=0): while it is shut
+ * move answers NOT_AVAILABLE_YET with KEEP_WATCH_HOLD, and state, finish,
+ * undo, back and look still run; every other build answers
+ * NOT_AVAILABLE_YET. Never
  * NULL. Free the result with raven_free. */
 char *raven_profile_move(const char *request_json);
 

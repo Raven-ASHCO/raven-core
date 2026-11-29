@@ -1038,7 +1038,8 @@ impl Profile {
             // case sets it.
             "RAVEN_LAB_PROFILE_PICTURES",
             // Keep watch's close switch (its profile move, iOS builds
-            // only; on since 2026-11-28); no case sets it.
+            // only; off in release builds since 2026-11-29, open in a
+            // debug build unless it says "0"); no case sets it.
             "RAVEN_LAB_KEEP_WATCH",
             // Groups' lab unlock; no case sets it.
             "RAVEN_LAB_GROUPS",

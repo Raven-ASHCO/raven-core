@@ -147,7 +147,10 @@ impl Keys for MapKeys {
 }
 
 /// A container and an app group's folder in a temporary folder, bound as
-/// iOS binds them while it lives (this thread only).
+/// iOS binds them while it lives (this thread only). While it lives this
+/// thread's switch also holds Keep watch's gate open (`move_with` asks it)
+/// in a debug build, whatever `RAVEN_LAB_KEEP_WATCH` the process has (a
+/// release build's gate stays shut); a test of the gate shuts it itself.
 struct Lab {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -166,6 +169,7 @@ struct Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         crate::paths::bind_as_ios_for_test(None);
+        crate::keep_watch_gate::set_lab_keep_watch_for_this_thread(None);
         // The instance locks a step took, where this computer keeps them.
         for dir in [&self.from, &self.to] {
             let lock = crate::ipc::instance_lock_path(&crate::ipc::default_socket_path(dir));
@@ -184,6 +188,7 @@ fn lab() -> Lab {
     std::fs::create_dir_all(home.join(PLACE)).unwrap();
     std::fs::create_dir_all(group_root.join("Library/Application Support")).unwrap();
     crate::paths::bind_as_ios_for_test(Some(&home));
+    crate::keep_watch_gate::set_lab_keep_watch_for_this_thread(Some(true));
     let from = home.join(PLACE);
     let to = group_root.join(PLACE);
     Lab {
@@ -705,6 +710,77 @@ fn a_move_is_refused_with_nothing_changed() {
         }
     }
     assert_eq!(said.len(), 12);
+}
+
+/// The move asks Keep watch's gate itself, before anything else (review of
+/// 95f0d3f, L1): with the gate shut (this thread's switch in a debug build;
+/// a release build is shut whatever it says) it refuses with the gate's
+/// hold, and the old place, the group's folder (not even the move's lock is
+/// made there) and every key are as they were. Places and a group that the
+/// move refuses with the gate open get the hold too: the gate is asked
+/// before the places are looked at (review of 1d01b58, N2). With the gate
+/// open again (a debug build) the same move goes through: the refusal was
+/// the gate's. The lab gives the switch back when it goes.
+#[test]
+fn a_shut_gate_refuses_the_move_before_anything_is_touched() {
+    use crate::keep_watch_gate::{set_lab_keep_watch_for_this_thread, KEEP_WATCH_HOLD};
+    let lab = lab();
+    let keys = MapKeys::default();
+    profile(&lab, &keys);
+    let home = listing_of(&lab.home);
+    let group = listing_of(&lab.group_root);
+    let all_keys = keys.items.borrow().clone();
+    let unchanged = || {
+        assert_eq!(listing_of(&lab.home), home);
+        assert_eq!(listing_of(&lab.group_root), group);
+        assert!(!exists(&lab.group_root.join(MOVE_LOCK)));
+        assert!(!exists(&lab.to) && !exists(&lab.moving) && !exists(&lab.kept));
+        assert_eq!(*keys.items.borrow(), all_keys);
+        assert_eq!(keys.changes.get(), 0, "no key was added or removed");
+        assert_eq!(stage(&lab.from, &lab.to).unwrap(), Stage::Before);
+        assert!(!old_place_left(&lab.from));
+    };
+    // What `places`, `shared_group` and `check_places` refuse: a new place
+    // whose folder is missing, one inside the old place, a group that is
+    // not an app group's, and a new place outside the group's folder.
+    let missing = lab.group_root.join("Missing").join("RavenMoveLab");
+    let inside = lab.from.join("RavenMoveLab");
+    let outside = lab.home.join("Library/RavenMoveLab");
+    let bad = [
+        (&missing, SHARED, "is missing"),
+        (&inside, SHARED, "overlap"),
+        (&lab.to, OWN, "not an app group's"),
+        (&outside, SHARED, "not in an app group's folder"),
+    ];
+    set_lab_keep_watch_for_this_thread(Some(false));
+    for _ in 0..2 {
+        assert_eq!(
+            move_with(&lab.from, &lab.to, SHARED, &keys),
+            Err(MoveError::Refused(KEEP_WATCH_HOLD.to_owned()))
+        );
+        unchanged();
+    }
+    for (to, group, _) in bad {
+        assert_eq!(
+            move_with(&lab.from, to, group, &keys),
+            Err(MoveError::Refused(KEEP_WATCH_HOLD.to_owned())),
+            "{to:?} {group}"
+        );
+        unchanged();
+    }
+    if cfg!(debug_assertions) {
+        set_lab_keep_watch_for_this_thread(Some(true));
+        // With the gate open each is refused for what it is.
+        for (to, group, why) in bad {
+            match move_with(&lab.from, to, group, &keys) {
+                Err(MoveError::Refused(said)) => assert!(said.contains(why), "{said}"),
+                other => panic!("{to:?} {group}: {other:?}"),
+            }
+            unchanged();
+        }
+        let report = move_with(&lab.from, &lab.to, SHARED, &keys).unwrap();
+        assert_eq!(report.stage, Stage::Moved);
+    }
 }
 
 /// A node that has the profile open holds its instance lock: the move

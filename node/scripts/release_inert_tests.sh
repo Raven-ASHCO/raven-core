@@ -66,13 +66,15 @@ STUB
 
   stub "$tmp/switches.log" switches RAVEN_LAB_STRAY=1
   check $? "switches with every test passing must pass"
-  [[ "$(grep -c '^run test_a=1 stray=1 clock=file args=test --locked --release ' "$tmp/switches.log")" == 4 ]]
-  check $? "switches must make four release test runs with every switch and the lab clock file set"
+  [[ "$(grep -c '^run test_a=1 stray=1 clock=file args=test --locked --release ' "$tmp/switches.log")" == 5 ]]
+  check $? "switches must make five release test runs with every switch and the lab clock file set"
   grep -q -- '--features nearby-radio --lib -- netwatch:: ' "$tmp/switches.log"
   check $? "switches must test raven-node with the nearby radio built in"
   grep -q -- '-p ash --bin raven -- attach_lab::$' "$tmp/switches.log"
   check $? "switches must test ash's lab commands for photos and pictures"
-  grep -q 'PASS: switches, 12 release tests in 4 runs' "$tmp/switches.log.out"
+  grep -q -- '-p raven-client --lib -- watch_move::tests::the_move_needs_ios_and_the_gate' "$tmp/switches.log"
+  check $? "switches must test the engine's Keep watch move behind its gate"
+  grep -q 'PASS: switches, 15 release tests in 5 runs' "$tmp/switches.log.out"
   check $? "switches must count the tests the runs report"
 
   stub "$tmp/pinned.log" pinned RAVEN_LAB_STRAY=1 RAVEN_LAB_TEST_A=1
@@ -197,10 +199,11 @@ lab_switches() {
   # and `profile_pictures_production_flag_is_on`).
   sw RAVEN_LAB_PROFILE_PICTURES '1'
   # Keep watch's profile move (iOS builds only have it; docs/IOS.md 8.2):
-  # on in release builds since 2026-11-28; its close switch is never read
-  # in release (raven-core
+  # off in release builds (on from 2026-11-28, off again since 2026-11-29);
+  # its switch is never read in release, so "1" opens nothing there
+  # (raven-core
   # `keep_watch_gate::tests::keep_watch_close_switch_is_inert_in_release_builds`
-  # and `keep_watch_production_flag_is_on`).
+  # and `keep_watch_production_flag_is_off`).
   sw RAVEN_LAB_KEEP_WATCH '1'
   sw RAVEN_LAB_NET_AUDIT '/tmp/raven-lab-net-audit'
   # Phase 4 (P4.1): its six gates stay at their consts and its
@@ -339,6 +342,20 @@ node_inert=(
 # too); picture_lab.rs has none, so a picture_lab:: filter matched nothing
 # (review of the follow-up, L4).
 ash_inert=(attach_lab::)
+# raven-client: Keep watch's profile move, off in release builds since
+# 2026-11-29. As iOS (the unit tests' stand-in), with this thread's switch
+# at open and every lab switch set, the op `profile.move` and the launch's
+# entry still refuse `move` with KEEP_WATCH_HOLD in release, and the way
+# home is not held (review of 95f0d3f, L3). By name, not all of
+# watch_move::: two of its other tests (the ops under the move's lock and
+# those of a later launch) run ops such as identity.me on a profile, and a
+# release build reads a profile's identity from the system's own key store
+# (it refuses the locked-file test backend). The second is unix only; the
+# first runs on Windows too.
+client_inert=(
+  watch_move::tests::the_move_needs_ios_and_the_gate_and_the_way_home_needs_ios
+  watch_move::tests::a_shut_gate_refuses_the_move_before_it_runs_and_lets_the_way_home_through
+)
 
 total=0
 runs=0
@@ -411,6 +428,7 @@ if [[ "$mode" == switches ]]; then
   run_tests cargo test --locked --release -p raven-node --lib -- "${node_inert[@]}"
   run_tests cargo test --locked --release -p raven-node --features nearby-radio --lib -- "${node_inert[@]}"
   run_tests cargo test --locked --release -p ash --bin raven -- "${ash_inert[@]}"
+  run_tests cargo test --locked --release -p raven-client --lib -- "${client_inert[@]}"
 else
   run_tests cargo test --locked --release -p raven-core --lib -- inert production_flag
   # raven-node's tests live in its library; its binaries have none.

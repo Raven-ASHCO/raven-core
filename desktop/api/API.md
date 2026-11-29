@@ -537,7 +537,7 @@ version is too old for the Tor network; update Raven"); the node and the app kee
 Architecture, lifecycle and limits:
 [`docs/IOS.md`](../../docs/IOS.md).
 
-**Keep watch (iOS).** The node can run in the app's tunnel instead, and the app's engine is
+**Keep watch (iOS, lab).** The node can run in the app's tunnel instead, and the app's engine is
 then its client over the profile's socket file (docs/IOS.md section 8.2). The tunnel's engine
 runs with `RAVEN_NODE_SERVES_SOCKET=1` (its node answers on the socket file as well as in
 process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In that engine
@@ -579,11 +579,12 @@ group's folder (`to`) and its keychain items into the access group `group`, and 
 (no path, key or group). While a step runs, and once the profile left its old place, every op but
 `profile.move` and `app.info` is refused with `PROFILE_UNREADABLE`; the tunnel's client never moves
 the profile. The app runs each step at its launch through the C entry `raven_profile_move`, before
-its first `raven_call`. Builds for iOS only, release builds included since 2026-11-28
-(`KEEP_WATCH_PRODUCTION_ENABLED`); a debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`, and `move`
-then answers `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`, while `state`, `finish`, `undo`, `back` and
-`look` still run (a closed gate never keeps a moved profile from coming home); every other build
-answers `NOT_AVAILABLE_YET` to every step.
+its first `raven_call`. Builds for iOS only; `move` in debug builds only (`KEEP_WATCH_PRODUCTION_ENABLED
+= false`: on in release builds from 2026-11-28, off again since 2026-11-29), and a debug build closes it
+with `RAVEN_LAB_KEEP_WATCH=0`. While it is closed `move` answers `NOT_AVAILABLE_YET` with
+`KEEP_WATCH_HOLD`, and `state`, `finish`, `undo`, `back` and `look` still run (a closed gate never keeps
+a moved profile from coming home); every build that is not for iOS answers `NOT_AVAILABLE_YET` to every
+step.
 
 ### Warm-ups (Tor, lab)
 

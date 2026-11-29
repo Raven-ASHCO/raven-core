@@ -321,9 +321,10 @@ mod tests {
     /// The release set, in one place (2026-10): LAN direct, plus exactly the
     /// features that passed the October 2026 three-machine field test, and
     /// those the owner switched on later after their own field rounds (the
-    /// Tor speed gates on 2026-11-14, attachments, profile pictures and
-    /// Keep watch's profile move on 2026-11-28), each not independently
-    /// reviewed; everything else held.
+    /// Tor speed gates on 2026-11-14, attachments and profile pictures on
+    /// 2026-11-28), each not independently reviewed; everything else held.
+    /// Keep watch's profile move, on from 2026-11-28 and off again since
+    /// 2026-11-29, is in the held list.
     #[test]
     fn release_gates_are_the_field_tested_set() {
         const {
@@ -360,15 +361,16 @@ mod tests {
             // Profile pictures, version 1: one picture for verified friends,
             // on since 2026-11-28 (the same decision, after W7, W8 and W10).
             assert!(crate::attachment_gate::PROFILE_PICTURES_PRODUCTION_ENABLED);
-            // Keep watch's profile move (iOS builds only have it), on since
-            // the owner's decision of 2026-11-28 (after the November lab
-            // rounds on two iPhones).
-            assert!(crate::keep_watch_gate::KEEP_WATCH_PRODUCTION_ENABLED);
             assert!(crate::group::GROUPS_PRODUCTION_ENABLED);
             assert!(crate::NEARBY_PRODUCTION_ENABLED == cfg!(target_os = "macos"));
             assert!(crate::app_channel::APP_CHANNEL_PRODUCTION_ENABLED);
             assert!(crate::app_channel::APP_CHANNEL_MACOS_UID_ONLY_ACCEPTED);
 
+            // Held: Keep watch's profile move (iOS builds only have it), off
+            // in release builds again since the owner's decision of
+            // 2026-11-29 (the store version ships without Keep watch for
+            // now); its way home is not behind the gate.
+            assert!(!crate::keep_watch_gate::KEEP_WATCH_PRODUCTION_ENABLED);
             // Held: the four generic PairInit tripwires (the legacy contact
             // request), whatever the carriers do.
             assert!(!crate::pair_init::PRODUCTION_ENABLED);
@@ -428,8 +430,10 @@ mod tests {
     /// Runs in both builds: every switched-on gate is live as a release
     /// build runs it (no `RAVEN_LAB_*` variable needed, the Lab Test A unlock
     /// included), and every held one stays shut, unless this process's
-    /// environment says otherwise in a debug build. The release test job
-    /// sets every lab switch and reaches the first branch.
+    /// environment says otherwise in a debug build. One held gate is open in
+    /// a lab free debug build: Keep watch's move, which a debug build has
+    /// unless its close switch shuts it (`keep_watch_gate`). The release
+    /// test job sets every lab switch and reaches the first branch.
     #[test]
     fn switched_on_gates_are_live_without_any_lab_switch() {
         let lab_free = !cfg!(debug_assertions)
@@ -460,7 +464,6 @@ mod tests {
         assert!(crate::onion_gate::onion_hedge_live());
         assert!(crate::attachment_gate::attachments_live());
         assert!(crate::attachment_gate::pictures_live());
-        assert!(crate::keep_watch_gate::keep_watch_live());
         assert!(crate::group::group_live_enabled());
         assert!(crate::app_channel::app_channel_live_enabled());
         assert_eq!(
@@ -469,6 +472,14 @@ mod tests {
             "Bluetooth nearby: macOS only"
         );
         // Held.
+        // Keep watch's move: shut in a release build; open in every lab free
+        // debug build (its close switch "0" would shut it; keep_watch_gate).
+        // The gate does not ask for iOS: only a build for iOS has the move
+        // (`profile_move`'s cfg, raven-client's `watch_move::available`).
+        assert_eq!(
+            crate::keep_watch_gate::keep_watch_live(),
+            cfg!(debug_assertions)
+        );
         assert!(!crate::pair_init::live_enabled());
         assert!(!crate::horizon::letter_live_enabled());
         assert!(!crate::custody_gate::handoff_live());

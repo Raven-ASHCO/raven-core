@@ -54,8 +54,8 @@ fn derived_id(gate: &str) -> String {
 /// The gates with no feature id, so no security notice can hold them, each
 /// with its reason. Nothing else may be left out.
 const WITHOUT_AN_ID: &[&str] = &[
-    // Keep watch's profile move (iOS, on in release builds since
-    // 2026-11-28): one advisory names at most MAX_ENTRIES ids, and the
+    // Keep watch's profile move (iOS; on in release builds from 2026-11-28,
+    // off again since 2026-11-29): one advisory names at most MAX_ENTRIES ids, and the
     // registry had that many when the gate came (keep_watch_gate's module
     // words); a 65th id is the owner's to decide.
     "KEEP_WATCH_PRODUCTION_ENABLED",
