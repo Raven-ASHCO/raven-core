@@ -803,7 +803,8 @@ mod tests {
     #[test]
     fn the_tasks_look_forgets_the_pictures_of_a_contact_no_longer_verified() {
         if !cfg!(debug_assertions) {
-            // A release build follows its consts alone: the gate is shut.
+            // A release build follows its consts alone: the per-thread
+            // switches this test sets are read in debug builds only.
             return;
         }
         attachment_gate::set_lab_attachments_for_this_thread(Some(true));

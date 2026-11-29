@@ -3,7 +3,8 @@
 //! secret stores), friends verified by their security words.
 //!
 //! Lab switches for this test binary only: `RAVEN_LAB_TEST_A=1` and
-//! `RAVEN_LAB_ATTACHMENTS=1` (the attachments gate, off in release builds).
+//! `RAVEN_LAB_ATTACHMENTS=1`. Since 2026-11-28 the attachments gate is on in
+//! every build without them; they keep it open whatever the caller set.
 //!
 //! Needs the raven-node and raven that `cargo build` puts next to the test
 //! binaries' folder; without them a test says so and passes.
@@ -31,7 +32,9 @@ fn lab() -> bool {
         return false;
     }
     if !cfg!(debug_assertions) {
-        eprintln!("skipped: a release engine reads no lab switch (the attachments gate is shut)");
+        eprintln!(
+            "skipped: a release engine reads no lab switch, and parts of this file shut the gate"
+        );
         return false;
     }
     static ONCE: Once = Once::new();
@@ -1031,7 +1034,7 @@ fn what_cannot_be_sent_is_refused_and_nothing_stays() {
     assert_eq!(can()["photos"], true);
 
     // An offer that a build with the gate shut took and kept as it came
-    // (every release today): the row says plain words and `needs_update`,
+    // (a release before 2026-11-28): the row says plain words and `needs_update`,
     // and never the offer.
     let offer = {
         let blob = BlobRef {

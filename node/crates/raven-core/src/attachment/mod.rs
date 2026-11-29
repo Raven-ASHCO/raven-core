@@ -10,8 +10,9 @@
 //! them ([`peers`]). A profile picture is an attachment of a kind of its
 //! own: the check of its JPEG ([`jpeg`]) and what is kept around it
 //! ([`picture`]). Everything past phase 1a is
-//! behind [`crate::attachment_gate`], off in release builds until the owner
-//! flips it.
+//! behind [`crate::attachment_gate`], on in release builds since 2026-11-28
+//! for photos and profile pictures; a release build keeps a voice note or a
+//! file as it came ([`crate::attachment_gate::kind_live`]).
 
 pub mod blob;
 pub mod exchange;

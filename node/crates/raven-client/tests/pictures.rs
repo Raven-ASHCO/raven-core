@@ -3,8 +3,9 @@
 //! secret stores), friends verified by their security words.
 //!
 //! Lab switches for this test binary only: `RAVEN_LAB_TEST_A=1`,
-//! `RAVEN_LAB_ATTACHMENTS=1` and `RAVEN_LAB_PROFILE_PICTURES=1` (the two
-//! gates, off in release builds).
+//! `RAVEN_LAB_ATTACHMENTS=1` and `RAVEN_LAB_PROFILE_PICTURES=1`. Since
+//! 2026-11-28 the two gates are on in every build without them; they keep
+//! them open whatever the caller set.
 //!
 //! Needs the raven-node and raven that `cargo build` puts next to the test
 //! binaries' folder; without them a test says so and passes.
@@ -28,7 +29,7 @@ fn lab() -> bool {
         return false;
     }
     if !cfg!(debug_assertions) {
-        eprintln!("skipped: a release engine reads no lab switch (the gates are shut)");
+        eprintln!("skipped: a release engine reads no lab switch, and this file needs its lab environment");
         return false;
     }
     static ONCE: Once = Once::new();

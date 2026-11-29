@@ -1086,16 +1086,18 @@ fn tor_the_message_after_one_whose_streams_dropped_is_delivered() {
     assert!(b.wait_incoming(a, "the next one", Duration::from_secs(30)));
 }
 
-/// The attachments gate for this test's raven-nodes and engines (they read
-/// it at their start), shut again when the test ends, however it ends: the
-/// other tests of this file run with it shut, as a release build does.
+/// The attachments switches for this test's raven-nodes and engines (they
+/// read them at their start), removed again when the test ends, however it
+/// ends. Since 2026-11-28 the gate is open without them in every build, and
+/// the other tests of this file run with it open, as a release build does;
+/// set, they keep this test's nodes open whatever the caller set.
 struct PhotosOn;
 
 impl PhotosOn {
     fn set() -> PhotosOn {
         // Its first call clears every lab switch; later calls change none.
         common::lab_env();
-        // The gate's lab switch opens only with the Lab Test A unlock.
+        // As before the gate was on: the switch with the Lab Test A unlock.
         std::env::set_var("RAVEN_LAB_TEST_A", "1");
         std::env::set_var("RAVEN_LAB_ATTACHMENTS", "1");
         PhotosOn

@@ -1031,9 +1031,11 @@ impl Profile {
             "RAVEN_LAB_TOR_EARLY",
             "RAVEN_LAB_TOR_OPTIMISTIC",
             "RAVEN_LAB_TOR_WARM_LINK",
-            // Attachments' lab unlock (phase 1b); no case sets it.
+            // Attachments' close switch (on since 2026-11-28); no case
+            // sets it, so every case's nodes run with attachments on.
             "RAVEN_LAB_ATTACHMENTS",
-            // Profile pictures' lab unlock; no case sets it.
+            // Profile pictures' close switch (on since 2026-11-28); no
+            // case sets it.
             "RAVEN_LAB_PROFILE_PICTURES",
             // Groups' lab unlock; no case sets it.
             "RAVEN_LAB_GROUPS",

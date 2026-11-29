@@ -1,15 +1,16 @@
 //! Attachments from a terminal, for the lab: `raven lab attach`, `raven lab
 //! attachments`, `raven lab attachment-ask` and `raven lab attachment-save`.
 //!
-//! No desktop app has photos yet, and tests across computers need a way to
-//! send one and to look at what came. These commands do through the core
-//! what an app's engine does (`raven_core::attachment::flow`): the file is
-//! sealed and written, its offer goes as the text of a message over the
-//! send every message takes, and raven-node carries the bytes.
+//! Tests across computers need a way to send a photo or a file and to look
+//! at what came. These commands do through the core what an app's engine
+//! does (`raven_core::attachment::flow`): the file is sealed and written,
+//! its offer goes as the text of a message over the send every message
+//! takes, and raven-node carries the bytes.
 //!
-//! They work only where attachments are live: a debug build started with
-//! `RAVEN_LAB_TEST_A=1` and `RAVEN_LAB_ATTACHMENTS=1`. In a release build
-//! the gate is shut and each of them says so and does nothing.
+//! They run in debug builds only, while attachments are live there (on
+//! since 2026-11-28; `RAVEN_LAB_ATTACHMENTS=0` closes them). A release
+//! build refuses each of them before it reads anything ([`LAB_ONLY`]),
+//! whatever its gates say: an app sends photos through its engine.
 
 use std::path::Path;
 
@@ -549,7 +550,7 @@ mod tests {
     #[test]
     fn a_contact_that_is_not_verified_is_told_so_before_a_way_is_looked_for() {
         if !cfg!(debug_assertions) {
-            // A release build follows its const alone: the gate is shut.
+            // A release build refuses the lab commands (`LAB_ONLY`).
             return;
         }
         raven_core::attachment_gate::set_lab_attachments_for_this_thread(Some(true));

@@ -22,9 +22,12 @@
 //!   and its message with it, only once the friend's Raven has all of it.
 //! - **An attachment goes with its message.** Deleting a message removes
 //!   its attachment at once, and clearing a chat removes that chat's.
-//! - **Off in this release.** While the attachments gate is shut every
-//!   operation but `attachments.can_send` answers `NOT_AVAILABLE_YET`, and a
-//!   row with an attachment says `needs_update` with a line of plain words.
+//! - **On in release builds since 2026-11-28.** While the attachments gate
+//!   is shut (a debug build with `RAVEN_LAB_ATTACHMENTS=0`, or a security
+//!   notice) every operation but `attachments.can_send` answers
+//!   `NOT_AVAILABLE_YET`, and a row with an attachment says `needs_update`
+//!   with a line of plain words. So does a friend's voice note or file in a
+//!   release build, which keeps it as it came.
 //! - **Nothing new for a profile without attachments.** A look at the
 //!   profile opens the store only for the attachments its rows carry, and
 //!   reads a row again only when its file changed.
@@ -1047,7 +1050,8 @@ impl Inner {
             book.forget();
             return;
         }
-        // Shut (this release, or a security notice holds attachments): each
+        // Shut (a debug build's close switch, or a security notice holds
+        // attachments): each
         // says its words, as a build without attachments shows it.
         if !attachment_gate::attachments_live() {
             for v in views.iter_mut() {
@@ -2067,7 +2071,8 @@ mod tests {
         );
     }
 
-    /// A build with the gate shut (every release today): a row that holds a
+    /// A build with the gate shut (a release before 2026-11-28, a debug
+    /// build's close switch, or a security notice): a row that holds a
     /// photo says plain words and `needs_update`, an offer it kept as it
     /// came the line that asks for an update, and nothing an app reads
     /// starts with `RVNATT/`. With the gate open the same rows carry their

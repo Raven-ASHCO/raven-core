@@ -182,15 +182,17 @@ lab_switches() {
   sw RAVEN_LAB_TOR_EARLY '1'
   sw RAVEN_LAB_TOR_OPTIMISTIC '1'
   sw RAVEN_LAB_TOR_WARM_LINK '1'
-  # Attachments, phase 1b (docs/design/2026-11-attachments.md §22): the
-  # gate stays shut with its switch set (raven-core
-  # `attachment_gate::tests::attachments_is_inert_in_release_builds` and
-  # `attachments_production_flag_is_off`).
+  # Attachments, phase 1b (docs/design/2026-11-attachments.md §22): on
+  # in release builds since 2026-11-28; its close switch is never read in
+  # release (raven-core
+  # `attachment_gate::tests::attachments_close_switch_is_inert_in_release_builds`
+  # and `attachments_production_flag_is_on`).
   sw RAVEN_LAB_ATTACHMENTS '1'
-  # Profile pictures (docs/design/2026-11-profile-pictures.md §23): the
-  # gate stays shut with its switch and the attachments switch set
-  # (raven-core `attachment_gate::tests::profile_pictures_is_inert_in_release_builds`
-  # and `profile_pictures_production_flag_is_off`).
+  # Profile pictures (docs/design/2026-11-profile-pictures.md §23): on in
+  # release builds since 2026-11-28; neither close switch is read in
+  # release (raven-core
+  # `attachment_gate::tests::profile_pictures_close_switch_is_inert_in_release_builds`
+  # and `profile_pictures_production_flag_is_on`).
   sw RAVEN_LAB_PROFILE_PICTURES '1'
   sw RAVEN_LAB_NET_AUDIT '/tmp/raven-lab-net-audit'
   # Phase 4 (P4.1): its six gates stay at their consts and its

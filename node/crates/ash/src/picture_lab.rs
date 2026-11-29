@@ -2,17 +2,18 @@
 //! `raven lab picture-clear`, `raven lab picture-send`, `raven lab pictures`
 //! and `raven lab picture-save`.
 //!
-//! No desktop app has profile pictures yet, and tests across computers need
-//! a way to set one and to look at what came. These commands do through the
-//! core what an app's engine does (`raven_core::attachment::picture`): the
-//! picture is checked and kept, one look finds the verified friends who are
-//! due it, and each gets its offer as the text of a message over the send
-//! every message takes. raven-node carries the picture's one chunk.
+//! Tests across computers need a way to set a picture and to look at what
+//! came. These commands do through the core what an app's engine does
+//! (`raven_core::attachment::picture`): the picture is checked and kept, one
+//! look finds the verified friends who are due it, and each gets its offer
+//! as the text of a message over the send every message takes. raven-node
+//! carries the picture's one chunk.
 //!
-//! They work only where profile pictures are live: a debug build started
-//! with `RAVEN_LAB_TEST_A=1`, `RAVEN_LAB_ATTACHMENTS=1` and
-//! `RAVEN_LAB_PROFILE_PICTURES=1`. In a release build the gate is shut and
-//! each of them says so and does nothing.
+//! They run in debug builds only, while profile pictures are live there (on
+//! since 2026-11-28; `RAVEN_LAB_PROFILE_PICTURES=0` or
+//! `RAVEN_LAB_ATTACHMENTS=0` closes them). A release build refuses each of
+//! them before it reads anything (`attach_lab::LAB_ONLY`), whatever its
+//! gates say: an app sets a picture through its engine.
 
 use std::path::Path;
 

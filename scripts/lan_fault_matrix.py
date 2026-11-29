@@ -893,9 +893,11 @@ LAB_SWITCHES = (
     # frames, optimistic data, the two-way warm link), never a caller's value.
     'RAVEN_LAB_TOR_WARM', 'RAVEN_LAB_TOR_HEDGE', 'RAVEN_LAB_TOR_EARLY',
     'RAVEN_LAB_TOR_OPTIMISTIC', 'RAVEN_LAB_TOR_WARM_LINK',
-    # Attachments' lab unlock (phase 1b), never a caller's value.
+    # Attachments' close switch (on since 2026-11-28), never a caller's
+    # value: every stage's nodes run with attachments on.
     'RAVEN_LAB_ATTACHMENTS',
-    # Profile pictures' lab unlock, never a caller's value.
+    # Profile pictures' close switch (on since 2026-11-28), never a
+    # caller's value.
     'RAVEN_LAB_PROFILE_PICTURES',
     # The engine's Tor tests' lab names (raven-client tests/net_tor.rs sets
     # them in its own process: an ACK lost after the write, and the loopback

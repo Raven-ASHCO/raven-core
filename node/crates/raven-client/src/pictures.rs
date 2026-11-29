@@ -17,7 +17,9 @@
 //!   bytes only after raven-core checked them as a plain baseline JPEG; the
 //!   app then decodes them with the system's decoder, pinned to JPEG.
 //!
-//! While the gate is shut every operation answers NOT_AVAILABLE_YET, no row
+//! On in release builds since 2026-11-28. While the gate is shut (a debug
+//! build with `RAVEN_LAB_PROFILE_PICTURES=0` or `RAVEN_LAB_ATTACHMENTS=0`,
+//! or a security notice) every operation answers NOT_AVAILABLE_YET, no row
 //! has a picture member, no event comes, and no file is read.
 
 use std::collections::HashMap;
