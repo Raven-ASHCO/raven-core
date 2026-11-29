@@ -95,6 +95,13 @@ pub fn set_release_kinds_for_this_thread(on: bool) {
     RELEASE_KINDS.with(|c| c.set(on));
 }
 
+/// This thread's release kinds ([`set_release_kinds_for_this_thread`]),
+/// for a test that hands work to another thread.
+#[doc(hidden)]
+pub fn release_kinds_for_this_thread() -> bool {
+    RELEASE_KINDS.with(std::cell::Cell::get)
+}
+
 /// Hard enable for profile pictures
 /// (`docs/design/2026-11-profile-pictures.md` §23): setting one, sending it
 /// to verified friends, and taking and showing theirs. Switched on

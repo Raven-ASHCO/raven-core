@@ -125,26 +125,51 @@ pub(crate) fn kick() {
     kicked().notify_one();
 }
 
-/// Run `work` on the blocking pool with this thread's gate overrides (an
-/// in-process test's; none otherwise, and a release build ignores them).
+/// This thread's gate switches (an in-process test's; none otherwise, and a
+/// release build reads none): the security gates', the attachments and
+/// pictures gates' and a release build's kinds, to hold on a thread that
+/// does this thread's work.
+#[derive(Clone, Copy)]
+struct Switches {
+    gates: security_gate::LabOverrides,
+    attachments: Option<bool>,
+    pictures: Option<bool>,
+    release_kinds: bool,
+}
+
+impl Switches {
+    fn here() -> Switches {
+        Switches {
+            gates: security_gate::lab_overrides_for_this_thread(),
+            attachments: attachment_gate::lab_attachments_for_this_thread(),
+            pictures: attachment_gate::lab_pictures_for_this_thread(),
+            release_kinds: attachment_gate::release_kinds_for_this_thread(),
+        }
+    }
+
+    /// Hold them on this thread; the ones it had are returned.
+    fn hold(self) -> Switches {
+        let before = Switches::here();
+        security_gate::set_lab_overrides_for_this_thread(self.gates);
+        attachment_gate::set_lab_attachments_for_this_thread(self.attachments);
+        attachment_gate::set_lab_pictures_for_this_thread(self.pictures);
+        attachment_gate::set_release_kinds_for_this_thread(self.release_kinds);
+        before
+    }
+}
+
+/// Run `work` on the blocking pool with this thread's gate switches
+/// ([`Switches`]).
 async fn blocking<T, F>(work: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let gates = security_gate::lab_overrides_for_this_thread();
-    let att = attachment_gate::lab_attachments_for_this_thread();
-    let pictures = attachment_gate::lab_pictures_for_this_thread();
+    let switches = Switches::here();
     tokio::task::spawn_blocking(move || {
-        let before = security_gate::set_lab_overrides_for_this_thread(gates);
-        let att_before = attachment_gate::lab_attachments_for_this_thread();
-        let pictures_before = attachment_gate::lab_pictures_for_this_thread();
-        attachment_gate::set_lab_attachments_for_this_thread(att);
-        attachment_gate::set_lab_pictures_for_this_thread(pictures);
+        let before = switches.hold();
         let out = work();
-        attachment_gate::set_lab_pictures_for_this_thread(pictures_before);
-        attachment_gate::set_lab_attachments_for_this_thread(att_before);
-        security_gate::set_lab_overrides_for_this_thread(before);
+        before.hold();
         out
     })
     .await
@@ -644,8 +669,7 @@ pub(crate) fn pass(data_dir: &Path, dial: &DialFn<'_>) -> PassReport {
         planned.plans.iter().map(one).collect()
     } else {
         // A lab run's switches of this thread hold on the dials' threads.
-        let gates = security_gate::lab_overrides_for_this_thread();
-        let att = attachment_gate::lab_attachments_for_this_thread();
+        let switches = Switches::here();
         std::thread::scope(|scope| {
             let running: Vec<_> = planned
                 .plans
@@ -653,8 +677,7 @@ pub(crate) fn pass(data_dir: &Path, dial: &DialFn<'_>) -> PassReport {
                 .map(|plan| {
                     let one = &one;
                     scope.spawn(move || {
-                        security_gate::set_lab_overrides_for_this_thread(gates);
-                        attachment_gate::set_lab_attachments_for_this_thread(att);
+                        switches.hold();
                         one(plan)
                     })
                 })
@@ -833,5 +856,83 @@ mod tests {
         assert_eq!(forget_pictures(d), 0);
         attachment_gate::set_lab_pictures_for_this_thread(None);
         attachment_gate::set_lab_attachments_for_this_thread(None);
+    }
+
+    /// An in-process test's switches of this thread hold on the threads that
+    /// do its work: the blocking pool's, and each dial of a pass with dials
+    /// to more than one friend (they run side by side). The attachments
+    /// gate, the pictures gate and a release build's kinds each as this
+    /// thread has them. Debug builds only: a release build reads no switch.
+    #[test]
+    fn this_threads_switches_hold_on_the_threads_that_do_its_work() {
+        use raven_core::attachment::flow::{self, Media};
+        use raven_core::attachment::offer::Kind;
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let friends = [[9u8; 32], [10u8; 32]];
+        let rows: Vec<String> = friends
+            .iter()
+            .map(|f| {
+                format!(
+                    r#"{{"petname":"F{}","pub_hex":"{}","address":"","pinned":true}}"#,
+                    f[0],
+                    hex::encode(f)
+                )
+            })
+            .collect();
+        std::fs::write(d.join("contacts.json"), format!("[{}]", rows.join(","))).unwrap();
+        attachment_gate::set_lab_attachments_for_this_thread(Some(true));
+        let now = crate::now_ms();
+        let photo = Media::Photo {
+            caption: "",
+            width: 64,
+            height: 64,
+            preview: &[1, 2, 3],
+        };
+        // A photo of mine for each friend, its offer delivered: one pass
+        // dials both.
+        for (n, friend) in friends.iter().enumerate() {
+            peers::note(d, friend, true, 1).unwrap();
+            let made = flow::prepare(d, friend, &jpeg::flat(64, false), &photo, now).unwrap();
+            let mid = [n as u8 + 1; 16];
+            flow::sent(d, &made.handle, &mid, now).unwrap();
+            flow::history_body(d, "out", friend, &mid, "delivered", &made.offer, now).unwrap();
+        }
+        attachment_gate::set_lab_pictures_for_this_thread(Some(false));
+        attachment_gate::set_release_kinds_for_this_thread(true);
+        let seen = || {
+            (
+                attachment_gate::attachments_live(),
+                attachment_gate::pictures_live(),
+                attachment_gate::kind_live(Kind::Voice),
+            )
+        };
+        let on_the_pool = rt.block_on(blocking(seen));
+        let on_the_dials = Mutex::new(Vec::new());
+        let dial = |_: &[u8; 32], _: &[Vec<u8>]| -> Dialled {
+            on_the_dials.lock().unwrap().push(seen());
+            Err("no friend here".into())
+        };
+        let report = pass(d, &dial);
+        attachment_gate::set_release_kinds_for_this_thread(false);
+        attachment_gate::set_lab_pictures_for_this_thread(None);
+        attachment_gate::set_lab_attachments_for_this_thread(None);
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let want = (true, false, false);
+        assert_eq!(on_the_pool, Some(want), "the blocking pool");
+        assert_eq!(report.dials, 2, "two dials side by side");
+        assert_eq!(
+            on_the_dials.into_inner().unwrap(),
+            [want, want],
+            "the dials"
+        );
     }
 }
