@@ -8239,7 +8239,31 @@ mod tests {
     /// Wiped Bob, three staged messages from Alice; the first was queried and
     /// its session retired.
     fn wiped_with_backlog(seed: u8) -> (Wiped, Vec<[u8; 16]>) {
+        wiped_with(seed, &["q1", "q2", "q3"], false)
+    }
+
+    /// Alice's book with Bob, verified (`pinned`) or not.
+    fn set_bob_verified(w: &Wiped, pinned: bool) {
+        let contacts = serde_json::json!([{
+            "petname": "Bob",
+            "pub_hex": hex::encode(w.bob.public_key_bytes()),
+            "address": "",
+            "pinned": pinned,
+        }]);
+        std::fs::write(
+            w.a_dir.path().join("contacts.json"),
+            serde_json::to_string_pretty(&contacts).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// [`wiped_with_backlog`] with `texts` as the staged messages, and Bob a
+    /// verified friend of Alice's when `verified`.
+    fn wiped_with(seed: u8, texts: &[&str], verified: bool) -> (Wiped, Vec<[u8; 16]>) {
         let w = wiped(seed);
+        if verified {
+            set_bob_verified(&w, true);
+        }
         // `w.packed` was sealed without a body: replace the backlog with
         // staged messages (abandon the body-less one first).
         let digest =
@@ -8250,7 +8274,7 @@ mod tests {
             .unwrap();
         let mut mids = Vec::new();
         let mut first = None;
-        for text in ["q1", "q2", "q3"] {
+        for &text in texts {
             let (mid, packed) = send_staged(&w, &w.key, text);
             first.get_or_insert(packed);
             mids.push(mid);
@@ -8379,6 +8403,56 @@ mod tests {
             vec![b"q1".to_vec(), b"q2".to_vec(), b"q3".to_vec()]
         );
         // Nothing left to do.
+        let mut io = link(&w, w.b2_dir.path());
+        assert!(matches!(
+            run_reset_step(&env_for(&w, &routes, false, now()), &mut io).unwrap(),
+            ResetStep::Nothing
+        ));
+    }
+
+    /// Review of the follow-up, L3: a profile picture's offer in the backlog
+    /// for a contact who is a verified friend no longer is given up (history
+    /// `cancelled`, its stage cleared, no copy left), and the re-seal goes on
+    /// with the messages around it, in order. Until 2026-11-29 the stage's
+    /// refusal stopped the whole step for the contact, on every try.
+    #[test]
+    fn reset_step_gives_up_a_refused_profile_offer_and_reseals_the_rest() {
+        use crate::attachment::blob::HANDLE_LEN;
+        use crate::attachment::offer::Offer;
+        let _gate = ResetGate::on();
+        let offer = Offer::no_profile([6; HANDLE_LEN], 1, 0)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let (w, mids) = wiped_with(0xa5, &["q1", &offer, "q3"], true);
+        set_bob_verified(&w, false);
+        let routes = lan("192.168.1.20:7420");
+        let mut io = link(&w, w.b2_dir.path());
+        let step = run_reset_step(&env_for(&w, &routes, false, now()), &mut io).unwrap();
+        let ResetStep::Resealed(report) = step else {
+            panic!("{step:?}")
+        };
+        let resealed: Vec<[u8; 16]> = report.resealed.iter().map(|r| r.message_id).collect();
+        assert_eq!(resealed, vec![mids[0], mids[2]], "the rest, in order");
+        assert_eq!(report.withdrawn, vec![mids[1]]);
+        assert_eq!(history_delivery(&w, &mids[1]).as_deref(), Some("cancelled"));
+        assert!(load_staged_outbound_body(w.a_dir.path(), &mids[1])
+            .unwrap()
+            .is_none());
+        let copies = IndexedSessionStore::open(w.a_dir.path())
+            .unwrap()
+            .message_copies_for_recipient(&w.bob.public_key_bytes(), &mids[1])
+            .unwrap();
+        assert!(copies.iter().all(|c| !c.has_outbox_row), "{copies:?}");
+        assert_eq!(deliver_resealed(&w, &report).len(), 2);
+        let inbox: Vec<Vec<u8>> = IndexedSessionStore::open(w.b2_dir.path())
+            .unwrap()
+            .list_endpoint_inbox()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.plaintext)
+            .collect();
+        assert_eq!(inbox, vec![b"q1".to_vec(), b"q3".to_vec()]);
         let mut io = link(&w, w.b2_dir.path());
         assert!(matches!(
             run_reset_step(&env_for(&w, &routes, false, now()), &mut io).unwrap(),

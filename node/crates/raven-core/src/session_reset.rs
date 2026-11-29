@@ -900,6 +900,10 @@ pub struct ResealReport {
     /// Ran out before its deadline: parked for the horizon step (the long
     /// message horizon's gate on; with it off these are `expired`).
     pub parked: Vec<[u8; 16]>,
+    /// A profile picture's offer for a contact who is a verified friend no
+    /// longer: given up (history `cancelled`), never sealed again
+    /// ([`crate::outbox::give_up_refused_offer`]).
+    pub withdrawn: Vec<[u8; 16]>,
 }
 
 impl ResealReport {
@@ -912,6 +916,7 @@ impl ResealReport {
             && self.revoked.is_empty()
             && self.held_at_cap.is_empty()
             && self.parked.is_empty()
+            && self.withdrawn.is_empty()
     }
 
     fn absorb(&mut self, other: ResealReport) {
@@ -923,6 +928,7 @@ impl ResealReport {
         self.revoked.extend(other.revoked);
         self.held_at_cap.extend(other.held_at_cap);
         self.parked.extend(other.parked);
+        self.withdrawn.extend(other.withdrawn);
     }
 }
 
@@ -1179,6 +1185,20 @@ pub fn reconcile_resealed_outbound(
                 .object_digest_hex
                 .eq_ignore_ascii_case(&hex::encode(old_digest))
             {
+                if crate::chat_history::stage_refuses(data_dir, peer, &staged.body) {
+                    // Given up, not bound again (review of the follow-up,
+                    // L3); the repair goes on with the next message.
+                    crate::outbox::give_up_refused_offer(
+                        data_dir,
+                        store,
+                        peer,
+                        &mid,
+                        &staged.body,
+                        now_ms,
+                    )?;
+                    repaired += 1;
+                    continue;
+                }
                 crate::chat_history::stage_outbound_body(
                     data_dir,
                     peer,
@@ -1212,7 +1232,7 @@ pub fn reconcile_resealed_outbound(
             .map_err(store_err)?;
         repaired += 1;
     }
-    Ok(repaired + reconcile_parked_outbound(data_dir, store, peer)?)
+    Ok(repaired + reconcile_parked_outbound(data_dir, store, peer, now_ms)?)
 }
 
 /// The long message horizon's part of [`reconcile_resealed_outbound`]
@@ -1225,6 +1245,7 @@ fn reconcile_parked_outbound(
     data_dir: &Path,
     store: &mut IndexedSessionStore,
     peer: &[u8; 32],
+    now_ms: u64,
 ) -> Result<usize, String> {
     let mut repaired = 0;
     for row in store.parked_for_recipient(peer).map_err(store_err)? {
@@ -1245,7 +1266,7 @@ fn reconcile_parked_outbound(
             continue;
         }
         if let Some(live) = copies.iter().find(|c| !c.retired && c.has_outbox_row) {
-            rebind_stage_to_copy(data_dir, peer, &mid, live)?;
+            rebind_stage_to_copy(data_dir, store, peer, &mid, live, now_ms)?;
             store.give_up_parked(peer, &mid).map_err(store_err)?;
             repaired += 1;
         }
@@ -1268,19 +1289,23 @@ fn reconcile_parked_outbound(
             .message_copies_for_recipient(peer, &mid)
             .map_err(store_err)?;
         if let Some(live) = copies.iter().find(|c| !c.retired && c.has_outbox_row) {
-            rebind_stage_to_copy(data_dir, peer, &mid, live)?;
+            rebind_stage_to_copy(data_dir, store, peer, &mid, live, now_ms)?;
             repaired += 1;
         }
     }
     Ok(repaired)
 }
 
-/// Bind `mid`'s stage (when it names another copy, or none) to `live`.
+/// Bind `mid`'s stage (when it names another copy, or none) to `live`. A
+/// body the stage refuses now is given up instead, every copy of it
+/// ([`crate::outbox::give_up_refused_offer`]).
 fn rebind_stage_to_copy(
     data_dir: &Path,
+    store: &mut IndexedSessionStore,
     peer: &[u8; 32],
     mid: &[u8; 16],
     live: &crate::indexed_session_store::MessageCopy,
+    now_ms: u64,
 ) -> Result<(), String> {
     let Some(digest) = live.object_digest else {
         return Ok(());
@@ -1297,6 +1322,10 @@ fn rebind_stage_to_copy(
             .object_digest_hex
             .eq_ignore_ascii_case(&hex::encode(digest));
     if bound || !staged.peer_pub_hex.eq_ignore_ascii_case(&hex::encode(peer)) {
+        return Ok(());
+    }
+    if crate::chat_history::stage_refuses(data_dir, peer, &staged.body) {
+        crate::outbox::give_up_refused_offer(data_dir, store, peer, mid, &staged.body, now_ms)?;
         return Ok(());
     }
     crate::chat_history::stage_outbound_body(
@@ -1529,6 +1558,15 @@ pub fn reseal_retired_outbound(
         else {
             continue;
         };
+        // A profile picture's offer for a contact who is a verified friend
+        // no longer is given up, before any count is spent on it, and the
+        // re-seal goes on with the rest (review of the follow-up, L3).
+        if crate::chat_history::stage_refuses(data_dir, peer, &body) {
+            if crate::outbox::give_up_refused_offer(data_dir, store, peer, &mid, &body, now_ms)? {
+                report.withdrawn.push(mid);
+            }
+            continue;
+        }
         // Per-message cap: a row at the cap stays held until the user
         // confirms (with confirmation it was given up in settle_terminal_rows).
         if store.reseal_count(peer, &mid).map_err(store_err)? >= RESET_MAX_RESEALS_PER_MESSAGE {

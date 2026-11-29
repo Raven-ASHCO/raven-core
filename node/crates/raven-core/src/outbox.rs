@@ -972,6 +972,71 @@ pub fn withdraw_profile_offers(
 /// contact: its caller looks again within seconds.
 const WITHDRAW_LOCK_WAIT: Duration = Duration::from_secs(2);
 
+/// Gives up the message `mid` to `peer`, every copy of it, whose `body`
+/// the stage refuses now ([`crate::chat_history::stage_refuses`]: a profile
+/// picture's offer, and the contact is a verified friend no longer), as
+/// [`withdraw_profile_offers`] gives such an offer up: the outbox row of
+/// every copy dropped (a retired one too), a parked row and a sealed
+/// letter that carries it withdrawn, its history [`HISTORY_CANCELLED`] with
+/// its staged body and the stage cleared, and its route record cleared.
+/// The picture look is told that no message carries the offer any more
+/// ([`crate::attachment::picture::offer_unsent`]): should the contact be a
+/// verified friend again before a look forgets them, they are due a new
+/// one. For the steps that seal a contact's messages again (a session
+/// reset's re-seal and its repair, the horizon step and its letters), run
+/// under the peer's send lock as they are: they give up such a message and
+/// go on with the rest (review of the follow-up, L3; until 2026-11-29 the
+/// refused write stopped the whole step for that contact, on every try).
+/// `Ok(false)`: a copy was confirmed meanwhile, which the step's own
+/// settling records; nothing is given up.
+pub(crate) fn give_up_refused_offer(
+    data_dir: &Path,
+    store: &mut IndexedSessionStore,
+    peer: &[u8; 32],
+    mid: &[u8; 16],
+    body: &str,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let copies = store
+        .message_copies_for_recipient(peer, mid)
+        .map_err(|e| e.redacted_display())?;
+    if copies.iter().any(|c| {
+        matches!(
+            c.delivery_state,
+            Some(EndpointDeliveryState::Delivered | EndpointDeliveryState::Read)
+        )
+    }) {
+        return Ok(false);
+    }
+    // The rows first: a stop in between leaves no row that a send could
+    // take up again with its stage gone.
+    for copy in copies.iter().filter(|c| c.has_outbox_row) {
+        let (Some(key), Some(digest)) = (
+            store
+                .record_key_for_session_id(&copy.session_id)
+                .map_err(|e| e.redacted_display())?,
+            copy.object_digest,
+        ) else {
+            continue;
+        };
+        store
+            .abandon_undelivered_outbound(&key, &digest)
+            .map_err(|e| e.redacted_display())?;
+    }
+    store
+        .give_up_parked(peer, mid)
+        .map_err(|e| e.redacted_display())?;
+    crate::session_reset::settle_history(data_dir, peer, mid, HISTORY_CANCELLED)?;
+    let _ = crate::letter_deposits::cancel_message(data_dir, peer, mid, now_ms);
+    let _ = clear_object_routes(data_dir, &[*mid]);
+    if let crate::attachment::shown::AttClass::Profile { seq } =
+        crate::attachment::shown::class(body.as_bytes())
+    {
+        let _ = crate::attachment::picture::offer_unsent(data_dir, peer, seq);
+    }
+    Ok(true)
+}
+
 /// After an ACK that arrived on an inbound link (pushed by the receiver's
 /// outbox, transports design F8) was committed: the history row of the message
 /// it confirms becomes `delivered` and its staged body is cleared. Best effort

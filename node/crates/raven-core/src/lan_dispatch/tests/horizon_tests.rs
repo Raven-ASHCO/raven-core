@@ -1183,3 +1183,117 @@ fn a_resealed_copy_is_not_written_to_the_history_again() {
         assert_eq!(p.bob_history_in(), before, "no row for the later copy");
     }
 }
+
+// ── Review of the follow-up, L3: a refused profile offer ────────────────────
+
+impl Pair {
+    /// Alice's book with Bob, verified (`pinned`) or not.
+    fn verified(&self, pinned: bool) {
+        let contacts = serde_json::json!([{
+            "petname": "Bob",
+            "pub_hex": hex::encode(self.bob_pub()),
+            "address": "",
+            "pinned": pinned,
+        }]);
+        std::fs::write(
+            self.a().join("contacts.json"),
+            serde_json::to_string_pretty(&contacts).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// A profile picture's offer (the empty form) in its one byte form.
+fn profile_offer() -> String {
+    use crate::attachment::blob::HANDLE_LEN;
+    crate::attachment::offer::Offer::no_profile([6; HANDLE_LEN], 1, 0)
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
+/// A parked profile picture's offer for a contact who is a verified friend
+/// no longer is given up by the step (history `cancelled`, nothing parked),
+/// and the messages parked around it are sealed again, in order. Until
+/// 2026-11-29 the stage's refusal stopped the step for the contact.
+#[test]
+fn a_parked_profile_offer_for_a_contact_no_longer_verified_is_given_up() {
+    let _lab = Lab::on();
+    let p = pair(0xa1);
+    p.verified(true);
+    let offer = profile_offer();
+    let (m1, _) = p.send("d0-a");
+    let (mo, _) = p.send(&offer);
+    let (m3, _) = p.send("d0-c");
+    at(25 * HOUR_MS as i64);
+    assert_eq!(p.park_expired(), vec![m1, mo, m3]);
+    p.verified(false);
+    let mut link = p.link();
+    let (_, report) = p.step(&mut link);
+    assert_eq!(mids(&report), vec![m1, m3], "the rest, in order");
+    assert_eq!(report.withdrawn, vec![mo]);
+    assert!(report.finished().contains(&mo));
+    assert_eq!(p.delivery(&mo), "cancelled");
+    assert!(crate::chat_history::load_staged_outbound_body(p.a(), &mo)
+        .unwrap()
+        .is_none());
+    assert!(p.parked().is_empty());
+    assert_eq!(p.deliver(&report), vec!["d0-a", "d0-c"]);
+}
+
+/// Crash repair: a parked offer next to its live copy, its stage naming no
+/// copy, for a contact who is a verified friend no longer, is given up (no
+/// row left, history `cancelled`) instead of bound again, and the repair
+/// goes on: the chat message parked after it is bound to its live copy.
+#[test]
+fn reconcile_gives_up_a_refused_offer_and_repairs_the_rest() {
+    let _lab = Lab::on();
+    let p = pair(0xa3);
+    let peer = p.bob_pub();
+    p.verified(true);
+    let offer = profile_offer();
+    let (mo, _) = p.send(&offer);
+    let (m2, _) = p.send("live elsewhere");
+    let mut store = p.store();
+    let rows = p.rows(&store);
+    let m2_row = rows.iter().find(|r| r.message_id == m2).unwrap().clone();
+    let deadline = now() + 6 * DAY_MS;
+    for mid in [mo, m2] {
+        assert!(store
+            .park_outbound(&peer, &mid, None, now(), deadline, now())
+            .unwrap());
+        let staged = crate::chat_history::load_staged_outbound_body(p.a(), &mid)
+            .unwrap()
+            .unwrap();
+        crate::chat_history::stage_outbound_body(
+            p.a(),
+            &peer,
+            &SENTINEL_BINDING,
+            &SENTINEL_BINDING,
+            &mid,
+            staged.created_at_ms,
+            &staged.body,
+        )
+        .unwrap();
+    }
+    p.verified(false);
+    let repaired = reconcile_resealed_outbound(p.a(), &p.alice, &mut store, &peer, now());
+    assert_eq!(repaired, Ok(2));
+    assert!(store.parked_for_recipient(&peer).unwrap().is_empty());
+    assert!(p.rows(&store).iter().all(|r| r.message_id != mo));
+    assert_eq!(p.delivery(&mo), "cancelled");
+    assert!(crate::chat_history::load_staged_outbound_body(p.a(), &mo)
+        .unwrap()
+        .is_none());
+    let stage = crate::chat_history::load_staged_outbound_body(p.a(), &m2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stage.session_id_hex, stage.object_digest_hex),
+        (
+            hex::encode(m2_row.session_id),
+            hex::encode(m2_row.object_digest)
+        ),
+        "bound to the live copy"
+    );
+}

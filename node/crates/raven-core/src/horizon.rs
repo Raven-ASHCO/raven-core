@@ -290,6 +290,10 @@ pub struct HorizonReport {
     /// The contact's identity or the session's lineage is revoked: given up
     /// (history `failed`), never sealed again.
     pub revoked: Vec<[u8; 16]>,
+    /// A profile picture's offer for a contact who is a verified friend no
+    /// longer: given up (history `cancelled`), never sealed again
+    /// ([`crate::outbox::give_up_refused_offer`]).
+    pub withdrawn: Vec<[u8; 16]>,
     /// Still parked when the step ended.
     pub parked: usize,
 }
@@ -304,6 +308,7 @@ impl HorizonReport {
             .chain(&self.capped)
             .chain(&self.no_body)
             .chain(&self.revoked)
+            .chain(&self.withdrawn)
             .copied()
             .collect()
     }
@@ -902,6 +907,15 @@ fn reseal_parked_with(
             report.no_body.push(mid);
             continue;
         };
+        // A profile picture's offer for a contact who is a verified friend
+        // no longer: given up, and the step goes on with the rest (review of
+        // the follow-up, L3).
+        if crate::chat_history::stage_refuses(data_dir, peer, &body) {
+            if crate::outbox::give_up_refused_offer(data_dir, store, peer, &mid, &body, now_ms)? {
+                report.withdrawn.push(mid);
+            }
+            continue;
+        }
         let margin = now_ms.saturating_add(RESET_RESEAL_MIN_REMAINING_MS);
         if row.deadline_ms <= margin {
             let evidence = evidence.get_or_insert_with(|| {
