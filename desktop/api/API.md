@@ -315,9 +315,10 @@ or a security notice that holds `feature/groups` or `feature/long-horizon`.
 A photo is one message and sealed bytes that never travel as a message
 (`protocol/RAVEN_ATTACHMENT_V1.md`). The engine makes the message and reads the bytes for the
 app; raven-node moves the bytes by itself. Voice messages and files will use the same operations.
-**Off in release builds** (`ATTACHMENTS_PRODUCTION_ENABLED = false`): `attachments.can_send`
-answers `{photos: false, why}` and every other `attachments.*` op answers `NOT_AVAILABLE_YET`, so
-an app shows no attach button.
+**On in release builds** since 2026-11-28 (`ATTACHMENTS_PRODUCTION_ENABLED = true`). While the
+gate is shut (a debug build with `RAVEN_LAB_ATTACHMENTS=0`, or a security notice)
+`attachments.can_send` answers `{photos: false, why}` and every other `attachments.*` op answers
+`NOT_AVAILABLE_YET`, so an app shows no attach button.
 
 - **A row's `attachment`.** A `Message` (in `messages.history`, and in the `incoming`, `outgoing`,
   `state` and `receipt` events) that carries a photo has one more member, and its `text` is the
@@ -343,7 +344,8 @@ an app shows no attach button.
   until the receipt is here a photo that is there whole reads `sending` with every byte done.
   The `receipt` event comes first, then the row's `state`, then the photo's `attachment`
   event.
-- **`needs_update`:** this build does not open the attachment (the gate is shut). The row's
+- **`needs_update`:** this build does not open the attachment (the gate is shut, or a release
+  build and a friend's voice message or file, which it keeps as it came). The row's
   `text` is a whole sentence ("Max sent a photo. Update Raven to see it.") and the app shows only
   that, as a plain bubble.
 - **Sending.** The app makes the JPEG that travels (upright, long side at most 1,600 px, at most
@@ -367,12 +369,14 @@ an app shows no attach button.
   `STORAGE_FULL`, `ATTACHMENT_GONE`, `ATTACHMENT_BAD`; a photo that is not all here yet, and a
   friend who is not verified, are `BAD_REQUEST` with plain words.
 - Not built yet: photos in groups (`attachments.send {group}` is `NOT_AVAILABLE_YET`,
-  `attachments.can_send {group}` says no), voice messages and files.
+  `attachments.can_send {group}` says no), voice messages and files. A release build sends
+  neither and keeps a friend's as it came: its row's `attachment` is `{kind: "voice"}` or
+  `{kind: "file"}` with `state` `needs_update`, and its `text` the plain words.
 
 ### Your picture
 
-Version 1 of profile pictures (lab only: raven-core's profile pictures gate is shut in release
-builds, and it needs the photo gate): a person sets **one** picture, and the friends they
+Version 1 of profile pictures (on in release builds since 2026-11-28; raven-core's profile
+pictures gate needs the photo gate): a person sets **one** picture, and the friends they
 **verified** see it. `protocol/RAVEN_ATTACHMENT_V1.md` section 10 says what travels.
 
 - **Only verified friends.** Your picture goes only to a friend who is verified and not blocked,
