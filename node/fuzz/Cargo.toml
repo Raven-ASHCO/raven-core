@@ -256,3 +256,10 @@ path = "fuzz_targets/rax1_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "jpeg_check"
+path = "fuzz_targets/jpeg_check.rs"
+test = false
+doc = false
+bench = false

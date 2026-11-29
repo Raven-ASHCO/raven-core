@@ -1482,6 +1482,137 @@ fn fuzz_attachment_frame_edges() {
     assert_eq!(read, seeds.len() - 5, "a seed that no decoder takes");
 }
 
+/// Profile picture seeds (`jpeg_check`; no shared vectors): flat squares
+/// (`jpeg::flat`) at both ends of a picture's and a preview's sides and one
+/// past each, a 64 px picture a byte too long for a preview, one with a
+/// restart marker every 16 units, and one as an encoder writes it (a fill
+/// byte, an Exif segment and a comment), which only `clean` takes. With
+/// `big`, also a picture of exactly 60,000 bytes (a picture's most) with
+/// its two quantization tables in one segment: `check` takes it, and
+/// `clean`, which writes each table in a segment of its own, makes it too
+/// long.
+fn jpeg_seeds(big: bool) -> Vec<Vec<u8>> {
+    use raven_core::attachment::jpeg::{flat, PICTURE, PREVIEW};
+    // The scan header: a flat file has no other 0xFF 0xDA.
+    let sos = |f: &[u8]| {
+        f.windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("a scan header")
+    };
+    // The file made `len` bytes long with zeros in its scan.
+    let longer = |mut f: Vec<u8>, len: usize| {
+        let (end, more) = (f.len() - 2, len - f.len());
+        f.splice(end..end, std::iter::repeat_n(0, more));
+        f
+    };
+    let mut seeds: Vec<Vec<u8>> = [
+        (16, false),
+        (32, true),
+        (64, false),
+        (64, true),
+        (512, true),
+        (15, false),
+        (513, true),
+    ]
+    .into_iter()
+    .map(|(side, colour)| flat(side, colour))
+    .collect();
+    seeds.push(longer(flat(64, false), PREVIEW.max_len + 1));
+    // 64 grey units of 2 bits each: four runs of 16 units, 4 bytes each.
+    let grey = flat(64, false);
+    let at = sos(&grey);
+    let mut restart = grey[..at].to_vec();
+    restart.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04, 0x00, 16]);
+    restart.extend_from_slice(&grey[at..at + 10]);
+    for run in 0..4u8 {
+        if run > 0 {
+            restart.extend_from_slice(&[0xFF, 0xD0 + run - 1]);
+        }
+        restart.extend_from_slice(&[0; 4]);
+    }
+    restart.extend_from_slice(&[0xFF, 0xD9]);
+    seeds.push(restart);
+    let colour = flat(64, true);
+    seeds.push(
+        [
+            &colour[..20],
+            b"\xFF\xE1\x00\x08Exif\x00\x00",
+            b"\xFF\xFE\x00\x06made",
+            b"\xFF",
+            &colour[20..],
+        ]
+        .concat(),
+    );
+    if big {
+        let mut tables = vec![0xFF, 0xDB, 0x00, 0x84, 0x00];
+        tables.extend_from_slice(&[1; 64]);
+        tables.push(0x01);
+        tables.extend_from_slice(&[1; 64]);
+        let two = [&grey[..20], &tables[..], &grey[20 + 69..]].concat();
+        seeds.push(longer(two, PICTURE.max_len));
+    }
+    seeds
+}
+
+/// The `jpeg_check` target on its seeds: each seed whole, a byte long, cut
+/// at every length (the big one only a byte short), each of its first 192
+/// bytes set to 0xFF and with its low bit flipped, and its segments behind
+/// the start marker and the JFIF header (the target's second reading).
+/// Each seed is taken by exactly the limits it should be, so the target's
+/// checks of a taken file and of `clean` run here on stable.
+#[test]
+fn fuzz_jpeg_check_edges() {
+    use raven_core::attachment::jpeg::{check, clean, JpegError, PICTURE, PREVIEW};
+    let seeds = jpeg_seeds(true);
+    for s in &seeds {
+        let mut inputs = vec![s.clone(), [&s[..], &[0]].concat(), s[20..].to_vec()];
+        if s.len() <= 4_096 {
+            inputs.extend((0..s.len()).map(|n| s[..n].to_vec()));
+        } else {
+            inputs.push(s[..s.len() - 1].to_vec());
+        }
+        for i in 0..s.len().min(192) {
+            for byte in [0xFF, s[i] ^ 1] {
+                let mut m = s.clone();
+                m[i] = byte;
+                inputs.push(m);
+            }
+        }
+        for d in &inputs {
+            fuzz_targets::jpeg_check(d);
+        }
+    }
+    let sides: Vec<_> = seeds
+        .iter()
+        .map(|s| {
+            (
+                check(s, &PICTURE).ok().map(|c| c.side),
+                check(s, &PREVIEW).ok().map(|c| c.side),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sides,
+        [
+            (None, Some(16)),
+            (None, Some(32)),
+            (Some(64), Some(64)),
+            (Some(64), Some(64)),
+            (Some(512), None),
+            (None, None),
+            (None, None),
+            (Some(64), None),
+            (Some(64), Some(64)),
+            (None, None),
+            (Some(64), None),
+        ]
+    );
+    for limits in [PICTURE, PREVIEW] {
+        assert!(clean(&seeds[9], &limits).is_ok(), "an encoder's file");
+    }
+    assert_eq!(clean(&seeds[10], &PICTURE), Err(JpegError::TooLong));
+}
+
 /// Deterministic byte mutations — CI-safe fuzz smoke (not a long campaign).
 #[test]
 fn fuzz_smoke_envelope_and_frames() {
@@ -1740,6 +1871,8 @@ fn fuzz_smoke_all_targets_random() {
     // Attachment frames (`rvnatt_frame`, `rax1_frame`): no shared vectors
     // yet.
     seeds.extend(attachment_seeds(false));
+    // Profile picture JPEGs (`jpeg_check`): no shared vectors.
+    seeds.extend(jpeg_seeds(false));
     // LAN beacon datagrams (`lan_beacon_datagram`): the committed query and
     // answer come from shared-vectors/rvn1/lan_beacon; all zeros at both
     // ends of each length range (Phase 6b W-B3) and one byte outside each.

@@ -2215,6 +2215,72 @@ pub fn rax1_frame(data: &[u8]) {
     }
 }
 
+/// Profile picture JPEGs (`attachment::jpeg::check`, `clean`,
+/// docs/design/2026-11-profile-pictures.md §8.2 and §16.2): a verified
+/// friend's picture and its preview are shown with no tap, and `check`
+/// stands before the system decoder (`picture::read_theirs` asks it of the
+/// picture with `PICTURE` and of the preview with `PREVIEW`); `clean`
+/// writes again what an app made (`picture::set_mine`). `data` is read as a
+/// file, and as the segments behind the start marker and the JFIF header
+/// this module writes. A file `check` takes keeps its kind's length and
+/// side, has 1 or 3 components and starts and ends with the JPEG markers;
+/// the other kind takes it too unless its length or its side is outside
+/// that kind's limits, which ask nothing else. `clean` gives only a file
+/// that `check` takes with the same side and components and that a second
+/// `clean` leaves as it is, and refuses a file `check` takes only for its
+/// length (it writes each table in a segment of its own).
+pub fn jpeg_check(data: &[u8]) {
+    use raven_core::attachment::jpeg::flat;
+    fn check(bytes: &[u8]) {
+        use raven_core::attachment::jpeg::{check, clean, JpegError, PICTURE, PREVIEW};
+        let kinds = [PICTURE, PREVIEW];
+        let found = kinds.map(|limits| check(bytes, &limits));
+        for (n, limits) in kinds.iter().enumerate() {
+            let other = &kinds[1 - n];
+            if let Ok(c) = found[n] {
+                assert!(bytes.len() <= limits.max_len, "a file longer than its kind");
+                assert!((limits.min_side..=limits.max_side).contains(&c.side));
+                assert!(matches!(c.components, 1 | 3));
+                assert!(bytes.starts_with(&[0xFF, 0xD8]) && bytes.ends_with(&[0xFF, 0xD9]));
+                let expected = if bytes.len() > other.max_len {
+                    Err(JpegError::TooLong)
+                } else if !(other.min_side..=other.max_side).contains(&c.side) {
+                    Err(JpegError::Side)
+                } else {
+                    Ok(c)
+                };
+                assert_eq!(
+                    found[1 - n],
+                    expected,
+                    "the limits ask more than the length and the side"
+                );
+            }
+            match clean(bytes, limits) {
+                Ok(out) => {
+                    let again = check(&out, limits).expect("clean wrote a file check refuses");
+                    if let Ok(c) = found[n] {
+                        assert_eq!(again, c, "clean changed the side or the components");
+                    }
+                    assert_eq!(
+                        clean(&out, limits).as_deref(),
+                        Ok(&out[..]),
+                        "a second clean changed the file"
+                    );
+                }
+                Err(e) => assert!(
+                    found[n].is_err() || e == JpegError::TooLong,
+                    "clean refused a file check takes: {e}"
+                ),
+            }
+        }
+    }
+    check(data);
+    let mut file = flat(16, false);
+    file.truncate(20);
+    file.extend_from_slice(data);
+    check(&file);
+}
+
 /// A fuzz target body.
 pub type Target = fn(&[u8]);
 
@@ -2252,4 +2318,5 @@ pub const ALL_TARGETS: &[(&str, Target)] = &[
     ("rup1_frame", rup1_frame),
     ("rvnatt_frame", rvnatt_frame),
     ("rax1_frame", rax1_frame),
+    ("jpeg_check", jpeg_check),
 ];
