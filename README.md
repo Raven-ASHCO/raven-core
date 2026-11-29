@@ -56,6 +56,14 @@ Website: https://raven-messager.com
     ([RAVEN_APP_PAYLOAD_V1](protocol/RAVEN_APP_PAYLOAD_V1.md) §3.1). On macOS any program running
     as the same user can use it without a Keychain dialog (an accepted residual:
     [threat model](docs/THREAT_MODEL.md) §3.16).
+  - **Photos and a profile picture** between friends you verified, since 2026-11-28 (switched on
+    after the field rounds of November 2026, **not independently reviewed**): a photo of up to
+    1 MiB travels sealed under a key of its own, its bytes only on the encrypted links between
+    the two friends (the same network, the internet or Tor), never through a mail friend or over
+    Bluetooth; one profile picture, shown only to friends you verified
+    ([RAVEN_ATTACHMENT_V1](protocol/RAVEN_ATTACHMENT_V1.md), a draft).
+    Voice messages and files are not sent from the apps; a release build keeps a friend's as it
+    came and shows a line that asks for an update.
 - **What the field test showed, and what it did not.** Three computers, one person, debug builds
   with these features switched on: a phone hotspot and a home network reached each other 10 / 10
   in every direction over Tor (about 8 to 27 s per message); a computer that was off for 5

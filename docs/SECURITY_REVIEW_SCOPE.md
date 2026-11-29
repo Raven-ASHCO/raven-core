@@ -43,6 +43,15 @@ card carries and gives no unsigned route (no Internet address, PeerId or relay;
 [RAVEN_ROUTE_HINTS_V1](../protocol/RAVEN_ROUTE_HINTS_V1.md) §9.1), and the app channel's receiver
 guard ([RAVEN_APP_PAYLOAD_V1](../protocol/RAVEN_APP_PAYLOAD_V1.md) §3.1).
 
+Since 2026-11-28 they also have photos between verified friends and one profile picture
+([RAVEN_ATTACHMENT_V1](../protocol/RAVEN_ATTACHMENT_V1.md), a draft), switched on by the owner
+after the field rounds of November 2026, before any independent review: the `RVNATT/1` offer as
+the text of a message, the `RAX1` chunk frames on authenticated direct links (link caps bit 12),
+the attachment store and the picture files (`raven-core` `attachment::*`, `raven-node`
+`attachments.rs`, `raven-client` `attachments.rs` and `pictures.rs`). A release build takes,
+fetches and serves photos and profile pictures only, keeps a voice note's or a file's offer as it
+came, and refuses the terminal's attachment and picture lab commands.
+
 Everything else (sealed letters, custody handoff, relays over WSS and HTTPS proxies, PeerId
 rotation, the LAN beacon, learning connectivity, the Phase 6b security features, session reset and
 renewal, the hybrid ratchet) is compiled in but held off by `*_PRODUCTION_ENABLED = false` gates; a
