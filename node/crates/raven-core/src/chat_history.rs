@@ -189,6 +189,12 @@ pub enum ChatHistoryError {
         "plaintext chat history found after protected history was established; it was not imported and was moved aside to chat_history.json.untrusted-plaintext.* in the data dir (history restarts empty)"
     )]
     LegacyPlaintextAfterProtection,
+    /// The outbox takes a profile picture's offer for a verified friend
+    /// only ([`stage_outbound_body`]).
+    #[error(
+        "outbound stage refused: a profile picture offer goes to verified friends only, and this contact is not one now"
+    )]
+    NotAFriend,
 }
 
 /// Injectable protection boundary. Production callers use
@@ -3473,6 +3479,8 @@ pub(crate) fn unseal_stage(data_dir: &Path) -> Result<bool, ChatHistoryError> {
 
 /// Persist outbound plaintext before ChatHistory / dial. Idempotent per message_id.
 /// Fail-closed when count/byte budget would be exceeded (never drops other active stages).
+/// A profile picture's offer for a contact who is not a verified friend now
+/// is refused ([`ChatHistoryError::NotAFriend`]).
 pub fn stage_outbound_body(
     data_dir: &Path,
     peer_pub: &[u8; 32],
@@ -3523,6 +3531,35 @@ fn stage_outbound_body_with_protector(
     )
 }
 
+/// The outbox's own rule for a profile picture's offer (an `RVNATT/1`
+/// offer of the `profile` kind, [`crate::attachment::shown::class`]): it is
+/// staged only for a contact who is a verified friend and not blocked at
+/// the moment it is written ([`crate::attachment::flow::is_friend`], fail
+/// closed: a contact book or a block list that cannot be read says no),
+/// else [`ChatHistoryError::NotAFriend`] and nothing is written. Every
+/// message the outbox sends is staged here first, under the stage lock
+/// that [`list_staged_outbound_bodies`] takes too, so neither a send path
+/// nor a picture look that offered to a friend who stopped being one
+/// before its offer was staged (the forget then found nothing to withdraw)
+/// puts the offer, with the picture's key and its preview, in the outbox
+/// for anybody else: by the outbox's rule a contact who is not verified
+/// still gets messages over the local network. An offer staged before the
+/// change is withdrawn by the picture looks
+/// ([`crate::outbox::withdraw_profile_offers`]). Any other body passes
+/// unread.
+fn stage_allows(data_dir: &Path, peer_pub: &[u8; 32], body: &str) -> Result<(), ChatHistoryError> {
+    use crate::attachment::shown::{class, AttClass};
+    if !crate::attachment::offer::is_att_text(body.as_bytes()) {
+        return Ok(());
+    }
+    match class(body.as_bytes()) {
+        AttClass::Profile { .. } if !crate::attachment::flow::is_friend(data_dir, peer_pub) => {
+            Err(ChatHistoryError::NotAFriend)
+        }
+        _ => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_outbound_body_locked(
     data_dir: &Path,
@@ -3534,6 +3571,7 @@ fn stage_outbound_body_locked(
     body: &str,
     protector: &dyn ChatHistoryProtector,
 ) -> Result<(), ChatHistoryError> {
+    stage_allows(data_dir, peer_pub, body)?;
     let mut file = load_stage_file_with_protector(data_dir, protector)?;
     let mid = hex::encode(message_id);
     file.entries
@@ -4406,6 +4444,80 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(staged.body, exact);
+    }
+
+    /// The outbox's rule for a profile picture's offer (review of the
+    /// switch-on, M1): it is staged for a contact who is a verified friend
+    /// and not blocked when it is written, and for nobody else (a contact
+    /// not verified, a stranger, a blocked friend, anybody while the
+    /// contact book does not read); what is refused is never written. A
+    /// chat message and any other `RVNATT/` text go to anybody, as before.
+    #[test]
+    fn a_profile_offer_is_staged_for_a_verified_friend_only() {
+        use crate::attachment::blob::HANDLE_LEN;
+        use crate::attachment::offer::{gone_text, Offer};
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let stage = TestStageProtector::new(0x23);
+        let (friend, other, stranger) = ([0x31; 32], [0x32; 32], [0x33; 32]);
+        let book = |rows: &[([u8; 32], bool)]| {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(key, pinned)| {
+                    format!(
+                        r#"{{"petname":"Friend","pub_hex":"{}","address":"","pinned":{pinned}}}"#,
+                        hex::encode(key)
+                    )
+                })
+                .collect();
+            std::fs::write(d.join("contacts.json"), format!("[{}]", rows.join(","))).unwrap();
+        };
+        book(&[(friend, true), (other, false)]);
+        let offer = Offer::no_profile([5; HANDLE_LEN], 1, 0)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let put = |peer: &[u8; 32], n: u8, body: &str| {
+            stage_outbound_body_with_protector(
+                d, peer, &[2; 32], &[3; 32], &[n; 16], 5, body, &stage,
+            )
+        };
+        let refused =
+            |r: Result<(), ChatHistoryError>| matches!(r, Err(ChatHistoryError::NotAFriend));
+        assert!(
+            put(&friend, 1, &offer).is_ok(),
+            "the verified friend's offer"
+        );
+        assert!(refused(put(&other, 2, &offer)), "a contact not verified");
+        assert!(refused(put(&stranger, 3, &offer)), "a stranger");
+        assert!(put(&other, 4, "hello").is_ok(), "a chat message");
+        assert!(
+            put(&other, 5, &gone_text(&[6; HANDLE_LEN])).is_ok(),
+            "a gone frame"
+        );
+        BlockList {
+            pub_hex: vec![hex::encode(friend)],
+        }
+        .save(d)
+        .unwrap();
+        assert!(refused(put(&friend, 6, &offer)), "a blocked friend");
+        BlockList::default().save(d).unwrap();
+        std::fs::write(d.join("contacts.json"), "{not json").unwrap();
+        assert!(
+            refused(put(&friend, 7, &offer)),
+            "a contact book that does not read"
+        );
+        book(&[(friend, true)]);
+        assert!(put(&friend, 8, &offer).is_ok(), "the friend again");
+        let staged = |n: u8| {
+            load_staged_outbound_body_with_protector(d, &[n; 16], &stage)
+                .unwrap()
+                .is_some()
+        };
+        assert_eq!(
+            (1..=8).map(staged).collect::<Vec<_>>(),
+            [true, false, false, true, true, false, false, true]
+        );
     }
 
     fn quarantined_history_files(dir: &Path) -> Vec<PathBuf> {

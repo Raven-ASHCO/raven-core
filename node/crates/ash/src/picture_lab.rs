@@ -123,6 +123,12 @@ fn send_due(data_dir: &Path) -> Result<(), String> {
             unsent();
             continue;
         };
+        // Asked again right before the send (the sends before it can take
+        // tens of seconds); the outbox refuses such an offer anyway.
+        if !flow::is_friend(data_dir, &to_send.peer) {
+            unsent();
+            continue;
+        }
         let name = sanitize_terminal_line(&contact.primary_label());
         let target = match super::resolve_send_target(
             data_dir,

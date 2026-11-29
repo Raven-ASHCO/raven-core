@@ -8250,6 +8250,62 @@ mod tests {
             self.stage_with(text, now_ms(), validity_ms, true)
         }
 
+        /// [`Self::stage_queued`] as a send makes it, the stage's refusal
+        /// handed back: `Err` with the stage's words when the outbox would
+        /// not write the body. Then nothing is staged, the dial never runs
+        /// and the row the store prepared is given up, as `raven send`
+        /// gives it up ("nothing was queued").
+        fn try_stage_queued(&self, text: &str, validity_ms: u64) -> Result<[u8; 16], String> {
+            let created = now_ms();
+            let (cert, registry) =
+                ensure_local_device_certificate(self.a.path(), &self.alice, PRIMARY_DEVICE_ID)
+                    .unwrap();
+            let device =
+                AuthorizedEndpointDevice::authorize(&cert, &self.alice, &registry, created)
+                    .unwrap();
+            let mut store = IndexedSessionStore::open(self.a.path()).unwrap();
+            let session = store.session_id_for_record_key(&self.key).unwrap();
+            let session_end = store.session_expires_at(&self.key).unwrap();
+            let staged = std::cell::Cell::new(None::<[u8; 16]>);
+            let refused = std::cell::RefCell::new(None::<(String, [u8; 32])>);
+            let (a_dir, bob_pub) = (self.a.path().to_path_buf(), self.bob_pub);
+            let result = store.send_message_envelope(
+                &self.key,
+                text,
+                &device,
+                created,
+                (created + validity_ms).min(session_end),
+                created,
+                &mut rand::rngs::OsRng,
+                &mut |digest: &[u8; 32], bytes: &[u8]| {
+                    let env = Envelope::unpack(bytes).unwrap();
+                    if let Err(e) = raven_core::ensure_outbound_queued_history(
+                        &a_dir,
+                        &bob_pub,
+                        &session,
+                        digest,
+                        &env.message_id,
+                        created,
+                        Some(text),
+                    ) {
+                        *refused.borrow_mut() = Some((e, *digest));
+                        return Err(());
+                    }
+                    staged.set(Some(env.message_id));
+                    Ok(*digest)
+                },
+            );
+            if let Some((e, digest)) = refused.take() {
+                // No history row: the body was never staged.
+                store
+                    .abandon_undelivered_outbound(&self.key, &digest)
+                    .unwrap();
+                return Err(e);
+            }
+            result.map_err(|e| e.redacted_display())?;
+            Ok(staged.get().expect("staged"))
+        }
+
         fn stage_with(
             &self,
             text: &str,
@@ -10086,6 +10142,86 @@ mod tests {
             Some(raven_core::outbox::HISTORY_CANCELLED)
         );
         assert_eq!(forgotten_after, 0, "the engine's look forgot them");
+    }
+
+    /// The order the review of the switch-on found open (M1): the engine's
+    /// look offers my picture to a verified friend (what was sent to them
+    /// is written), verification is removed before that offer is staged
+    /// (the engine sends offers one at a time, each dial can take tens of
+    /// seconds), and raven-node's look forgets the contact first, with no
+    /// offer staged to withdraw. The engine's send of that offer then puts
+    /// nothing in the outbox: the stage refuses it for a contact who is not
+    /// a verified friend now, so no carrier writes it, and the contact gets
+    /// neither the picture's key nor its preview; a chat message to them
+    /// still goes. Blocked rather than unverified, the same.
+    #[test]
+    fn a_picture_offer_staged_after_the_contact_is_no_friend_is_refused() {
+        use raven_core::attachment::shown::{class, AttClass};
+        use raven_core::attachment::{jpeg, peers, picture};
+        use raven_core::attachment_gate as gate;
+        if !lab_backends() {
+            return;
+        }
+        gate::set_lab_attachments_for_this_thread(Some(true));
+        gate::set_lab_pictures_for_this_thread(Some(true));
+        let rig = Rig::new(0x14);
+        rig.set(UP);
+        let a = rig.a.path();
+        let verified = |pinned: bool| contacts(a, &rig.bob_pub, "127.0.0.1:9", "", pinned);
+        verified(true);
+        peers::note(a, &rig.bob_pub, true, 1).unwrap();
+        let now = now_ms();
+        picture::set_mine(a, &jpeg::flat(64, false), &jpeg::flat(32, false), now).unwrap();
+        // The look: one offer due, what was sent to them written.
+        let due = picture::pass(a, now).unwrap();
+        // Verification removed before the offer is staged; raven-node's
+        // look forgets them and finds no offer to withdraw.
+        verified(false);
+        let forgotten = crate::attachments::forget_pictures(a);
+        let hello = rig.stage_queued("hello", DAY);
+        // The engine's send of the offer it made before.
+        let unverified = rig.try_stage_queued(&due[0].offer, DAY);
+        // Verified again, a new offer made, then blocked before its send.
+        verified(true);
+        let due_again = picture::pass(a, now + 1).unwrap();
+        raven_core::chat_history::BlockList {
+            pub_hex: vec![hex::encode(rig.bob_pub)],
+        }
+        .save(a)
+        .unwrap();
+        let blocked = rig.try_stage_queued(&due_again[0].offer, DAY);
+        raven_core::chat_history::BlockList::default()
+            .save(a)
+            .unwrap();
+        verified(false);
+        rig.attempt();
+        let staged_offers = raven_core::chat_history::list_staged_outbound_bodies(a)
+            .unwrap()
+            .into_iter()
+            .filter(|s| matches!(class(s.body.as_bytes()), AttClass::Profile { .. }))
+            .count();
+        let inbox = rig.bob_inbox();
+        gate::set_lab_pictures_for_this_thread(None);
+        gate::set_lab_attachments_for_this_thread(None);
+        assert_eq!(due.len(), 1, "one offer for the friend");
+        assert_eq!(forgotten, 1, "the look forgot the contact");
+        assert_eq!(
+            due_again.len(),
+            1,
+            "one offer for the friend verified again"
+        );
+        assert!(inbox.iter().any(|t| t == "hello"), "{} rows", inbox.len());
+        assert_eq!(
+            inbox.iter().filter(|t| t.starts_with("RVNATT/")).count(),
+            0,
+            "offers reached a contact who is no verified friend"
+        );
+        assert_eq!(staged_offers, 0, "a profile offer is in the outbox");
+        assert_eq!(rig.history(&hello).as_deref(), Some("delivered"));
+        for (refused, who) in [(unverified, "no longer verified"), (blocked, "blocked")] {
+            let words = refused.expect_err(who);
+            assert!(words.contains("verified friends only"), "{who}: {words}");
+        }
     }
 
     /// The Internet gate and the verified-contact rule hold for the worker.

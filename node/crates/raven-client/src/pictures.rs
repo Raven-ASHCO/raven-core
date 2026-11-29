@@ -389,6 +389,15 @@ impl Inner {
                 unsent();
                 continue;
             }
+            // Asked again right before the send: sends to other friends
+            // came first, over dials that can take tens of seconds, and a
+            // contact may have stopped being a verified friend meanwhile.
+            // The outbox refuses such an offer anyway (the stage's rule);
+            // this makes no row go out and no send start for it.
+            if !flow::is_friend(&dir, &to_send.peer) {
+                unsent();
+                continue;
+            }
             // The link that carries the offer takes the picture's chunk
             // along right behind its answer (raven-node, by the row).
             if let Some(handle) = &to_send.handle {
