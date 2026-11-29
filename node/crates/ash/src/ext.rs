@@ -3377,7 +3377,8 @@ fn outbox_why_rows_with(ctx: &SendCtx, d: &Diag, names: &ReachNames) -> Vec<Stri
 /// `"the first 30 characters…"` of a message for outcome lines, or nothing.
 /// A group copy waiting for the same friend reads as the group message's
 /// text with a `group:` mark, and a group update as `(group update)`, never
-/// as its frame.
+/// as its frame. An attachment reads as its kind, `(photo)` say, never as
+/// the text of its offer (see [`attachment_preview`]).
 pub(crate) fn quoted_preview(text: &str) -> String {
     if raven_core::group::is_group_text(text.as_bytes()) {
         return match raven_core::group::parse_frame(text.as_bytes()) {
@@ -3386,6 +3387,9 @@ pub(crate) fn quoted_preview(text: &str) -> String {
             }
             _ => "(group update)".into(),
         };
+    }
+    if raven_core::attachment::offer::is_att_text(text.as_bytes()) {
+        return attachment_preview(text).into();
     }
     let line = sanitize_terminal_line(text.trim());
     if line.is_empty() {
@@ -3396,6 +3400,31 @@ pub(crate) fn quoted_preview(text: &str) -> String {
         shown.push('…');
     }
     format!("\"{shown}\"")
+}
+
+/// The words of [`quoted_preview`] for an `RVNATT/` text: an offer (as the
+/// outbox keeps it) or its stored form (as the history keeps it) reads as
+/// its kind. Never the offer's own text: its first characters are a frame
+/// head and its fields, and an offer holds the attachment's key (at its
+/// end, past what a preview shows, but a preview needs none of it). A
+/// `gone` frame, or any other text under the prefix, reads as an
+/// attachment update.
+fn attachment_preview(text: &str) -> &'static str {
+    use raven_core::attachment::offer::{self, Frame, Kind};
+    let kind = match offer::parse_ref(text.as_bytes()) {
+        Some(stored) => Some(stored.kind()),
+        None => match offer::parse_frame(text.as_bytes()) {
+            Some(Frame::Offer(o)) => Some(o.kind()),
+            Some(Frame::Gone(_)) | None => None,
+        },
+    };
+    match kind {
+        Some(Kind::Photo) => "(photo)",
+        Some(Kind::Voice) => "(voice message)",
+        Some(Kind::File) => "(file)",
+        Some(Kind::Profile) => "(profile picture)",
+        None => "(attachment update)",
+    }
 }
 
 /// ` "preview"` (with a leading space), or nothing.
@@ -13678,6 +13707,64 @@ mod send_outcome_tests {
             !nasty.contains('\u{1b}') && !nasty.contains('\n'),
             "{nasty:?}"
         );
+    }
+
+    #[test]
+    fn an_attachment_previews_as_its_kind_never_as_its_offer() {
+        use raven_core::attachment::blob::{Key, Shape, HANDLE_LEN, KEY_LEN};
+        use raven_core::attachment::offer::{gone_text, BlobRef, Offer, LEVELS};
+        let blob = |len| BlobRef {
+            shape: Shape::of(len).unwrap(),
+            key: Key::from_bytes([7u8; KEY_LEN]),
+            root: [9u8; 32],
+        };
+        let picture = BlobRef {
+            shape: Shape::one_chunk(40_000).unwrap(),
+            key: Key::from_bytes([8u8; KEY_LEN]),
+            root: [3u8; 32],
+        };
+        let offers = [
+            (
+                Offer::photo(blob(300_000), "Look at this", 1600, 1200, &[1u8; 900]).unwrap(),
+                "(photo)",
+            ),
+            (
+                Offer::voice(blob(120_000), "", 42_000, [5u8; LEVELS]).unwrap(),
+                "(voice message)",
+            ),
+            (
+                Offer::file(blob(1_000_000), "application/pdf", "Plan.pdf", "").unwrap(),
+                "(file)",
+            ),
+            (
+                Offer::profile(picture, 1_794_700_000_000, 0, 384, &[2u8; 1_000]).unwrap(),
+                "(profile picture)",
+            ),
+            (
+                Offer::no_profile([4u8; HANDLE_LEN], 1_794_700_000_001, 17).unwrap(),
+                "(profile picture)",
+            ),
+        ];
+        for (offer, words) in &offers {
+            // As the outbox keeps it (the offer, key and all) and as the
+            // history keeps it (its stored form).
+            let text = offer.encode().unwrap();
+            assert!(text.starts_with("RVNATT/1 offer\n"));
+            assert_eq!(quoted_preview(&text), *words, "{}", &text[..20]);
+            assert_eq!(quoted_preview(&offer.stored().encode()), *words);
+        }
+        assert_eq!(
+            quoted_preview(&gone_text(&[0xABu8; HANDLE_LEN])),
+            "(attachment update)"
+        );
+        // A broken or unknown text under the prefix: never its own text.
+        assert_eq!(
+            quoted_preview("RVNATT/1 offer\n{\"v\":1"),
+            "(attachment update)"
+        );
+        assert_eq!(quoted_preview("RVNATT/9 new"), "(attachment update)");
+        // A text that only looks a little like one is the person's own.
+        assert_eq!(quoted_preview("RVNATT is a word"), "\"RVNATT is a word\"");
     }
 
     #[test]
