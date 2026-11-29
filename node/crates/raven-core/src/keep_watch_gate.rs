@@ -21,9 +21,12 @@
 //! of the frozen format). In a release build nothing remote closes any gate
 //! anyway while advisories are off (`ADVISORY_PRODUCTION_ENABLED = false`).
 //!
-//! A closed gate refuses every step of the move, the way back and the look
-//! at the keys included, as a release build did before the switch-on. What
-//! it does not gate, as before: the node in the tunnel and its socket file
+//! A closed gate refuses the steps that take a profile into the group's
+//! folder (`move`, `finish`), as a release build did before the switch-on;
+//! the look at the stage, the undo, the way back and the look at the keys
+//! (`state`, `undo`, `back`, `look`) run whatever it says, so closing it
+//! again never keeps a moved profile from coming home (raven-client
+//! `watch_move::gated`). What it does not gate, as before: the node in the tunnel and its socket file
 //! (`RAVEN_NODE_SERVES_SOCKET`), the app's engine as that node's client
 //! (`RAVEN_NODE_MODE=external`) and the shared keychain access group
 //! (`RAVEN_KEYCHAIN_ACCESS_GROUP`), which the app chooses for each of its
@@ -72,6 +75,56 @@ pub fn set_lab_keep_watch_for_this_thread(on: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`the_lab_switch_closes_the_gate_in_a_debug_build`]'s child: run
+    /// only by it, with the switch in its environment.
+    const CHILD: &str = "RAVEN_KEEP_WATCH_GATE_CHILD";
+
+    /// The documented close switch itself, through [`keep_watch_live`]: a
+    /// copy of this test binary runs [`keep_watch_gate_child`] with
+    /// `RAVEN_LAB_KEEP_WATCH` set (the environment is the whole process's,
+    /// so no test here may set it). "0" closes the gate in a debug build,
+    /// "1" and no switch leave it on; a release build reads no switch.
+    #[test]
+    fn the_lab_switch_closes_the_gate_in_a_debug_build() {
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        for (value, want) in [
+            (Some("0"), !cfg!(debug_assertions)),
+            (Some("1"), true),
+            (None, true),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    &format!("{module}::keep_watch_gate_child"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, if want { "on" } else { "off" })
+                .env_remove(LAB_KEEP_WATCH)
+                .env_remove(crate::pair_init::LAB_TEST_A);
+            if let Some(v) = value {
+                child.env(LAB_KEEP_WATCH, v);
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success(), "{value:?}: {out:?}");
+            // `--exact` on a renamed child would run nothing and pass.
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("running 1 test"), "{value:?}: {said}");
+            assert!(said.contains("the gate as asked"), "{value:?}: {said}");
+        }
+    }
+
+    #[test]
+    fn keep_watch_gate_child() {
+        let Ok(want) = std::env::var(CHILD) else {
+            return;
+        };
+        assert_eq!(keep_watch_live(), want == "on", "{want}");
+        println!("the gate as asked: {want}");
+    }
 
     #[test]
     fn keep_watch_production_flag_is_on() {

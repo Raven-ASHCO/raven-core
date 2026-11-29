@@ -94,7 +94,8 @@ pub unsafe extern "C" fn raven_watch_probe(request_json: *const c_char) -> *mut 
 /// envelope of the op `profile.move` out. Builds for iOS only, release
 /// builds included since 2026-11-28, while raven-core's `keep_watch_gate`
 /// is open (a debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`: then
-/// `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`); every other build answers
+/// `move` and `finish` answer `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`,
+/// and `state`, `undo`, `back` and `look` still run); every other build answers
 /// `NOT_AVAILABLE_YET`. Never NULL; free the result with [`raven_free`].
 ///
 /// # Safety

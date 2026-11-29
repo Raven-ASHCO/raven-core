@@ -1,8 +1,11 @@
 //! `profile.move {step, to, group}` (Keep watch, builds for iOS only, while
 //! raven-core's `keep_watch_gate` is open: in a release build always since
 //! 2026-11-28, in a debug build unless `RAVEN_LAB_KEEP_WATCH=0`; a closed
-//! gate refuses every step with `KEEP_WATCH_HOLD`, as `NOT_AVAILABLE_YET`,
-//! and every other build answers `NOT_AVAILABLE_YET` too): this engine's
+//! gate refuses the steps that take the profile into the group's folder,
+//! `move` and `finish`, with `KEEP_WATCH_HOLD`, as `NOT_AVAILABLE_YET`, and
+//! still lets `state`, `undo`, `back` and `look` run, so that a gate closed
+//! again brings a moved profile home; every other build answers
+//! `NOT_AVAILABLE_YET` to every step): this engine's
 //! profile (`RAVEN_DATA_DIR`, in the app's container)
 //! moved to `to`, the same place below the folder of the app group the app
 //! shares with its tunnel, its keychain items into the access group `group`
@@ -326,20 +329,32 @@ fn flag_after(was: bool, changes: bool, untouched: Option<bool>) -> bool {
 /// Whether a step of the move runs in this build, before anything of it
 /// does: `ios`, a build for iOS (or a unit test's stand-in for one,
 /// [`on_ios`]); `live`, Keep watch's gate (raven-core
-/// `keep_watch_gate::keep_watch_live`), asked on iOS only. Off iOS there is
-/// no move ([`not_in_this_build`]); on iOS a closed gate refuses every step
+/// `keep_watch_gate::keep_watch_live`), asked on iOS only and only for a
+/// step it holds back ([`gated`]). Off iOS there is no move
+/// ([`not_in_this_build`]); on iOS a closed gate refuses `move` and `finish`
 /// with its hold, as `NOT_AVAILABLE_YET` too (the app reads the code only).
-fn available(ios: bool, live: impl FnOnce() -> bool) -> Result<(), ApiError> {
+fn available(ios: bool, step: &str, live: impl FnOnce() -> bool) -> Result<(), ApiError> {
     if !ios {
         return Err(not_in_this_build());
     }
-    if !live() {
+    if gated(step) && !live() {
         return Err(ApiError::of(
             code::NOT_AVAILABLE_YET,
             format!("{OP}: {}", raven_core::keep_watch_gate::KEEP_WATCH_HOLD),
         ));
     }
     Ok(())
+}
+
+/// The steps Keep watch's gate holds back: every one but those that only
+/// look or bring the profile home. `state` and `look` change no place,
+/// `undo` and `back` take the profile into the app's container again; so a
+/// gate closed after a move (a debug build's switch, or a release of
+/// tomorrow that turns Keep watch off) still lets the app take every moved
+/// profile back, and copy a key the shared group lost before it does. A
+/// step of tomorrow is held back too.
+fn gated(step: &str) -> bool {
+    !matches!(step, "state" | "undo" | "back" | "look")
 }
 
 /// A build for iOS; on a unit test's thread also the stand-in for one
@@ -360,7 +375,7 @@ fn on_ios() -> bool {
 /// test's stand-in for iOS that the gate lets through gets
 /// [`not_in_this_build`] from them.
 fn move_here(moved: &Moved, from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
-    available(on_ios(), raven_core::keep_watch_gate::keep_watch_live)?;
+    available(on_ios(), step, raven_core::keep_watch_gate::keep_watch_live)?;
     #[cfg(target_os = "ios")]
     {
         move_on_ios(moved, from, to, step, group)
@@ -495,7 +510,7 @@ pub(crate) fn call_at_launch(request_json: &str, engine_made: bool) -> String {
 /// One step at the launch: refused unless [`available`], as
 /// [`move_here`].
 fn step_at_launch(from: &Path, to: &Path, step: &str, group: &str) -> OpResult {
-    available(on_ios(), raven_core::keep_watch_gate::keep_watch_live)?;
+    available(on_ios(), step, raven_core::keep_watch_gate::keep_watch_live)?;
     #[cfg(target_os = "ios")]
     {
         let _one = STEP.lock().unwrap_or_else(|p| p.into_inner());
@@ -647,41 +662,60 @@ mod tests {
         assert!(!inner.moved.away());
     }
 
-    /// A step runs only in a build for iOS, and there only while Keep
-    /// watch's gate is open: off iOS the move is not there (and the gate is
-    /// not asked); on iOS a closed gate refuses with its hold, as
-    /// `NOT_AVAILABLE_YET`, the code the app reads.
+    /// A step runs only in a build for iOS: off iOS the move is not there
+    /// (and the gate is not asked). On iOS Keep watch's gate holds back the
+    /// steps that take the profile into the group's folder: a closed gate
+    /// refuses `move` and `finish` (and a step it does not know) with its
+    /// hold, as `NOT_AVAILABLE_YET`, the code the app reads; the steps that
+    /// look or bring the profile home run whatever it says, and do not ask
+    /// it.
     #[test]
-    fn the_move_needs_ios_and_keep_watchs_gate() {
+    fn the_move_needs_ios_and_the_gate_and_the_way_home_needs_ios() {
         use raven_core::keep_watch_gate::KEEP_WATCH_HOLD;
-        for live in [false, true] {
-            let mut asked = false;
-            let no = available(false, || {
-                asked = true;
-                live
-            })
-            .unwrap_err();
-            assert_eq!(no.code, code::NOT_AVAILABLE_YET, "{live}");
-            assert!(no.detail.contains("iOS only"), "{}", no.detail);
-            assert!(!no.detail.contains(KEEP_WATCH_HOLD), "{}", no.detail);
-            assert!(!asked, "the gate was asked off iOS");
+        let all = ["state", "move", "finish", "undo", "back", "look"];
+        for step in all {
+            for live in [false, true] {
+                let mut asked = false;
+                let no = available(false, step, || {
+                    asked = true;
+                    live
+                })
+                .unwrap_err();
+                assert_eq!(no.code, code::NOT_AVAILABLE_YET, "{step} {live}");
+                assert!(no.detail.contains("iOS only"), "{}", no.detail);
+                assert!(!no.detail.contains(KEEP_WATCH_HOLD), "{}", no.detail);
+                assert!(!asked, "the gate was asked off iOS");
+            }
         }
-        let held = available(true, || false).unwrap_err();
-        assert_eq!(held.code, code::NOT_AVAILABLE_YET);
-        assert!(held.detail.starts_with(OP), "{}", held.detail);
-        assert!(held.detail.contains(KEEP_WATCH_HOLD), "{}", held.detail);
-        assert!(available(true, || true).is_ok());
+        for step in ["move", "finish", "forward"] {
+            let held = available(true, step, || false).unwrap_err();
+            assert_eq!(held.code, code::NOT_AVAILABLE_YET, "{step}");
+            assert!(held.detail.starts_with(OP), "{}", held.detail);
+            assert!(held.detail.contains(KEEP_WATCH_HOLD), "{}", held.detail);
+            assert!(available(true, step, || true).is_ok(), "{step}");
+        }
+        for step in ["state", "undo", "back", "look"] {
+            let mut asked = false;
+            let home = available(true, step, || {
+                asked = true;
+                false
+            });
+            assert!(home.is_ok(), "{step}: {home:?}");
+            assert!(!asked, "{step} asked the gate");
+            assert!(available(true, step, || true).is_ok(), "{step}");
+        }
     }
 
     /// As iOS (this thread's stand-in), with Keep watch's gate shut by this
     /// thread's switch (a debug build: a release build ignores the switch,
-    /// and its gate is open): the op and the launch's entry refuse every
-    /// step with the gate's hold before any of it runs; nothing is marked
-    /// as moved and no step is under way. With the gate open both go
-    /// through it to the steps, which only a build for iOS has.
+    /// and its gate is open): the op and the launch's entry refuse `move`
+    /// and `finish` with the gate's hold before any of it runs; nothing is
+    /// marked as moved and no step is under way. `state`, `undo`, `back` and
+    /// `look` go through the shut gate to the steps, as every step does
+    /// with the gate open; the steps themselves only a build for iOS has.
     #[cfg(unix)]
     #[test]
-    fn a_shut_gate_refuses_every_step_before_it_runs() {
+    fn a_shut_gate_refuses_the_move_before_it_runs_and_lets_the_way_home_through() {
         use raven_core::keep_watch_gate::{set_lab_keep_watch_for_this_thread, KEEP_WATCH_HOLD};
         if !cfg!(debug_assertions) {
             return;
@@ -720,10 +754,20 @@ mod tests {
         };
         let steps = ["state", "move", "finish", "undo", "back", "look"];
         set_lab_keep_watch_for_this_thread(Some(false));
-        for step in steps {
+        for step in ["move", "finish"] {
             for (code, detail) in [op(step), at_launch(step)] {
                 assert_eq!(code, code::NOT_AVAILABLE_YET, "{step}");
                 assert!(detail.contains(KEEP_WATCH_HOLD), "{step}: {detail}");
+            }
+        }
+        assert!(!inner.moved.away());
+        assert!(!STEP_RUNS.load(Ordering::SeqCst));
+        assert!(!to.exists());
+        for step in ["state", "undo", "back", "look"] {
+            for (code, detail) in [op(step), at_launch(step)] {
+                assert_eq!(code, code::NOT_AVAILABLE_YET, "{step}");
+                assert!(!detail.contains(KEEP_WATCH_HOLD), "{step}: {detail}");
+                assert!(detail.contains("iOS only"), "{step}: {detail}");
             }
         }
         assert!(!inner.moved.away());
