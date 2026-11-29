@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| **Status** | Draft. Production disabled: `ATTACHMENTS_PRODUCTION_ENABLED = false`. Lab switch `RAVEN_LAB_ATTACHMENTS=1` with `RAVEN_LAB_TEST_A=1`, debug builds only. Phase 1a (§9) has no gate. |
+| **Status** | Draft; on in release builds since 2026-11-28 (`ATTACHMENTS_PRODUCTION_ENABLED = true`), switched on after the field rounds W6 to W10; not independently reviewed. A release build takes, fetches and serves photos and profile pictures only: a voice note's or a file's offer stays as it came (§9). A debug build closes it with `RAVEN_LAB_ATTACHMENTS=0`. Phase 1a (§9) has no gate. |
 | **Design** | `docs/design/2026-11-attachments.md`; profile pictures: `docs/design/2026-11-profile-pictures.md` |
 | **Code** | `node/crates/raven-core/src/attachment/` (`blob.rs`, `offer.rs`, `shown.rs`, `store.rs`, `flow.rs`, `link.rs`, `exchange.rs`, `peers.rs`; profile pictures: `jpeg.rs`, `picture.rs`), `node/crates/raven-node/src/attachments.rs` |
-| **Feature id** | `feature/attachments`; profile pictures (§10): `feature/profile-pictures`, gate `PROFILE_PICTURES_PRODUCTION_ENABLED = false` (a security notice can hold either; close only) |
+| **Feature id** | `feature/attachments`; profile pictures (§10): `feature/profile-pictures`, gate `PROFILE_PICTURES_PRODUCTION_ENABLED = true` since 2026-11-28 (a security notice can hold either; close only) |
 | **Not frozen** | Not in a release with the gate open. No test vectors yet (§12). |
 
 A photo, a voice note or a file is one sealed message, the **offer**, and a
@@ -278,7 +278,8 @@ build sets it while the gate is shut; old nodes ignore it.
   keeps of the blob cannot be read.
 - In memory, the hex copies of `K` in a row and in an offer's fields are
   wiped when they are dropped.
-- **Open before the gate opens** (design §27): in a profile that is not
+- **Open** (design §27; the gate opened in release builds on 2026-11-28
+  with it still open): in a profile that is not
   sealed a row is a plain file, as that profile's other files are, while
   its chat history is protected by the platform's key; and the row and the
   blob folder are named by the handle, the same on the sender's disk and on
@@ -310,15 +311,18 @@ Every build knows the prefix, in chats and in group message bodies:
 - A `profile` offer is ACKed and kept silently: one hidden row per friend,
   the newest `seq` only. It is never shown, listed, counted or announced.
 - Any other `RVNATT/` text is ACKed and dropped. None is ever deferred.
+- A release build with the gate open keeps a voice note's or a file's offer
+  so too: it takes photos and profile pictures only, and makes, fetches and
+  serves no other kind.
 - No composer sends text that starts with `RVNATT/`.
 
 ## 10. Profile pictures
 
 Version 1: one picture a person sets, sent to each friend they verified, and
 shown by a friend's Raven only while that friend has verified them. Behind
-`PROFILE_PICTURES_PRODUCTION_ENABLED` (false; never open while the
-attachments gate is shut), feature id `feature/profile-pictures`, lab switch
-`RAVEN_LAB_PROFILE_PICTURES` beside the attachments switches. Design:
+`PROFILE_PICTURES_PRODUCTION_ENABLED` (`true` since 2026-11-28; never open
+while the attachments gate is shut), feature id `feature/profile-pictures`; a
+debug build closes it with `RAVEN_LAB_PROFILE_PICTURES=0`. Design:
 `docs/design/2026-11-profile-pictures.md`; its §28 says what of it is built.
 
 ### 10.1 The picture
@@ -418,7 +422,11 @@ A sender looks at its contact book and its own records, not at events:
   and the rows of both. Its picture stops showing with the change itself.
   raven-node forgets on a beat of its own, every few seconds, so the bytes
   and the keys leave the disk whichever program made the change, and with
-  no app open; the sender's own look forgets too.
+  no app open; the sender's own look forgets too. An offer of the sender's
+  still waiting in its outbox for that contact is withdrawn first (given
+  up, never written again): a contact that is not verified still gets
+  messages over the local network. One a carrier already wrote may have
+  arrived.
   While the contact book cannot be read nothing is shown, and nothing is
   forgotten or offered.
 
@@ -471,12 +479,14 @@ terminal's lab command.
 
 Transfer links for items over 1 MiB (link caps bit 13), chunks held by mail
 friends, attachments in groups beyond the offer itself, the `gone` frame's
-sending side, quotas by size, deletion with the chat and retention. The
-design lists them.
+sending side, quotas by size and retention; sending a voice note or a file
+from an app. The design lists them.
 
 ## 12. Vectors and status
 
-No shared vectors yet. Unit tests: `attachment::blob`, `attachment::offer`,
+No shared vectors yet. Fuzz targets `rvnatt_frame` and `rax1_frame`
+(`node/fuzz`), run over seeded inputs on stable by raven-core's
+`tests/fuzz_smoke.rs`. Unit tests: `attachment::blob`, `attachment::offer`,
 `attachment::link`, `attachment::store`, `attachment::flow`,
 `attachment::exchange` (two profiles exchanging frames by hand, what a
 friend's node cannot make this node do, and a profile picture travelling
