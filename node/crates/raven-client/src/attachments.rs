@@ -2098,25 +2098,24 @@ mod tests {
         );
     }
 
-    /// A build with the gate shut (a release before 2026-11-28, a debug
-    /// build's close switch, or a security notice): a row that holds a
-    /// photo says plain words and `needs_update`, an offer it kept as it
-    /// came the line that asks for an update, and nothing an app reads
-    /// starts with `RVNATT/`. With the gate open the same rows carry their
-    /// attachment.
+    /// A build with the gate shut (a release before 2026-11-28, or a debug
+    /// build's close switch): a row that holds a photo says plain words and
+    /// `needs_update`, an offer it kept as it came the line that asks for an
+    /// update, and nothing an app reads starts with `RVNATT/`. With the gate
+    /// open the same rows carry their attachment. It runs in both builds:
+    /// the rows are written while the friend is not verified yet, so that
+    /// theirs is kept as it came whatever the gate (a release build's gate
+    /// is open, and no switch shuts it); the look with the gate shut is a
+    /// debug build's only.
     #[test]
     fn a_row_never_shows_an_attachment_text_whatever_the_gate() {
-        if !cfg!(debug_assertions) {
-            // The rows of a build with the gate shut are written with the
-            // switch: a release build ignores it.
-            return;
-        }
-        let home = profile(&FRIEND);
+        let home = profile_with(&FRIEND, false);
         let d = home.path();
         let offer = offer_text("on the bridge");
         {
             // What a build with the gate shut writes: mine as its stored
-            // form, a friend's as it came.
+            // form, a friend's as it came (so does any build for a contact
+            // not verified).
             let _gate = Gate::shut();
             history_row(d, "out", &FRIEND, 1, "delivered", &offer);
             history_row(d, "in", &FRIEND, 2, "received", &offer);
@@ -2138,6 +2137,14 @@ mod tests {
             )
             .unwrap();
         }
+        // Verified now: the rows stay as they were written.
+        let book = json!([{
+            "petname": "Max",
+            "pub_hex": hex::encode(FRIEND),
+            "address": "",
+            "pinned": true,
+        }]);
+        std::fs::write(d.join("contacts.json"), book.to_string()).unwrap();
         let on_disk = ChatHistory::load(d).unwrap();
         assert_eq!(on_disk.entries.len(), 4);
         assert!(on_disk.entries[0].body.starts_with("RVNATT/1 ref\n"));
@@ -2179,8 +2186,7 @@ mod tests {
         };
 
         let needs_update = json!({"kind": "photo", "state": "needs_update"});
-        {
-            let _gate = Gate::shut();
+        if let Some(_gate) = Gate::shut() {
             let rows = shown("shut");
             assert_eq!(rows[0]["text"], "Photo");
             assert_eq!(rows[0]["attachment"], needs_update);

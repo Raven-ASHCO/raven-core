@@ -700,12 +700,10 @@ mod tests {
     /// verified friend's voice note or file stays in the history as it
     /// came (an app shows it as `needs_update`), gets no row and is not
     /// taken up at a start, and none of mine is made. A debug build's
-    /// kinds take each.
+    /// kinds take each. It runs in both builds: the friend's voice note and
+    /// file are offers made by hand (a release build makes neither).
     #[test]
     fn a_release_build_keeps_a_voice_note_or_a_file_as_it_came() {
-        if !cfg!(debug_assertions) {
-            return;
-        }
         let Some(_live) = Live::on() else { return };
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let d = b.path();
@@ -724,18 +722,38 @@ mod tests {
             name: "plan.pdf",
             caption: "",
         };
-        let v = prepare(a.path(), &FRIEND, &jpeg(20_000), &voice, 1).unwrap();
-        let f = prepare(a.path(), &FRIEND, &jpeg(20_000), &file, 1).unwrap();
+        // What a debug build makes for them: their offers, sealed and all.
+        let made = |salt: u8, media: &Media| {
+            let key = Key::from_bytes([salt; blob::KEY_LEN]);
+            let sealed = blob::seal(&key, &jpeg(20_000)).unwrap();
+            let blob = BlobRef {
+                shape: sealed.shape,
+                key,
+                root: sealed.root(),
+            };
+            let offer = match media {
+                Media::Voice {
+                    caption,
+                    duration_ms,
+                    levels,
+                } => Offer::voice(blob, caption, *duration_ms, *levels),
+                Media::File {
+                    mime,
+                    name,
+                    caption,
+                } => Offer::file(blob, mime, name, caption),
+                Media::Photo { .. } => unreachable!("a photo is prepared"),
+            }
+            .unwrap();
+            (offer.handle, offer.encode().unwrap())
+        };
+        let (v, f) = (made(1, &voice), made(2, &file));
         let p = prepare(a.path(), &FRIEND, &jpeg(20_000), &photo(), 1).unwrap();
         let take =
             |n: u8, offer: &str| history_body(d, "in", &FRIEND, &[n; 16], "received", offer, 5);
         attachment_gate::set_release_kinds_for_this_thread(true);
-        let (voice_kept, file_kept, photo_kept) =
-            (take(1, &v.offer), take(2, &f.offer), take(3, &p.offer));
-        let adopted = (
-            chat_offer(&v.offer).is_some(),
-            chat_offer(&f.offer).is_some(),
-        );
+        let (voice_kept, file_kept, photo_kept) = (take(1, &v.1), take(2, &f.1), take(3, &p.offer));
+        let adopted = (chat_offer(&v.1).is_some(), chat_offer(&f.1).is_some());
         let mine = prepare(d, &FRIEND, &jpeg(1_000), &voice, 6);
         attachment_gate::set_release_kinds_for_this_thread(false);
         assert!(matches!(voice_kept, Ok(None)), "{voice_kept:?}");
@@ -743,13 +761,15 @@ mod tests {
         assert!(matches!(photo_kept, Ok(Some(_))), "{photo_kept:?}");
         assert_eq!(adopted, (false, false), "taken up at a start");
         assert!(matches!(mine, Err(FlowError::Kind)));
-        assert!(store::get(d, &v.handle).unwrap().is_none());
-        assert!(store::get(d, &f.handle).unwrap().is_none());
+        assert!(store::get(d, &v.0).unwrap().is_none());
+        assert!(store::get(d, &f.0).unwrap().is_none());
         assert!(store::get(d, &p.handle).unwrap().is_some());
         assert_eq!(store::count(d), 1, "nothing of mine was written");
-        // A debug build's kinds: the voice note is taken.
-        assert!(matches!(take(1, &v.offer), Ok(Some(_))));
-        assert!(store::get(d, &v.handle).unwrap().is_some());
+        if attachment_gate::kind_live(offer::Kind::Voice) {
+            // A debug build's kinds: the voice note is taken.
+            assert!(matches!(take(1, &v.1), Ok(Some(_))));
+            assert!(store::get(d, &v.0).unwrap().is_some());
+        }
     }
 
     /// One friend's offers keep a share of the store and no more: the next

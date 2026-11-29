@@ -180,23 +180,38 @@ mod tests {
 
     /// A gate that is on in release builds, in both builds: a release build
     /// follows the const and the hold and reads no switch ("0" does not
-    /// close it there; CI's "every switch set" step sets it to "1"); a
-    /// debug build follows exactly its environment (the switch set to "0"
-    /// closes it, the Lab Test A unlock changes nothing) and changes none
-    /// of it (the other tests share it).
+    /// close it there, nor does this thread's switch; CI's "every switch
+    /// set" step sets the variable to "1"); a debug build follows this
+    /// thread's switch first (shut, the gate is shut, whatever the const),
+    /// then exactly its environment (the switch set to "0" closes it, the
+    /// Lab Test A unlock changes nothing), and changes none of it (the
+    /// other tests share it).
     #[test]
     fn attachments_close_switch_is_inert_in_release_builds() {
         let on = || crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_ATTACHMENTS);
+        let pinned = ATTACHMENTS_PRODUCTION_ENABLED && on();
+        set_lab_attachments_for_this_thread(Some(false));
+        let shut_here = attachments_live();
+        set_lab_attachments_for_this_thread(Some(true));
+        let open_here = attachments_live();
+        set_lab_attachments_for_this_thread(None);
         if !cfg!(debug_assertions) {
             // Edition 2021: a plain call. No release test needs it unset.
             std::env::set_var(LAB_ATTACHMENTS, "0");
             assert_eq!(
                 attachments_live(),
-                on(),
+                pinned,
                 "the switch closed the gate in a release build"
+            );
+            assert_eq!(
+                (shut_here, open_here),
+                (pinned, pinned),
+                "this thread's switch moved the gate in a release build"
             );
             return;
         }
+        assert!(!shut_here, "this thread's switch did not close the gate");
+        assert_eq!(open_here, on(), "this thread's switch did not open it");
         let set = std::env::var(LAB_ATTACHMENTS).ok();
         let want = crate::pair_init::lab_gate_value(
             true,
@@ -231,24 +246,41 @@ mod tests {
 
     /// Runs in both builds, as
     /// [`attachments_close_switch_is_inert_in_release_builds`] does: a
-    /// release build reads neither switch ("0" closes nothing there).
+    /// release build reads neither switch ("0" closes nothing there, nor
+    /// does this thread's switch); a debug build's thread switch shut
+    /// closes it.
     #[test]
     fn profile_pictures_close_switch_is_inert_in_release_builds() {
         let on = || {
             crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_ATTACHMENTS)
                 && crate::suite_policy::hold_allows(crate::suite_registry::FEATURE_PROFILE_PICTURES)
         };
+        let pinned = ATTACHMENTS_PRODUCTION_ENABLED && PROFILE_PICTURES_PRODUCTION_ENABLED && on();
+        set_lab_attachments_for_this_thread(Some(true));
+        set_lab_pictures_for_this_thread(Some(false));
+        let shut_here = pictures_live();
+        set_lab_pictures_for_this_thread(Some(true));
+        let open_here = pictures_live();
+        set_lab_pictures_for_this_thread(None);
+        set_lab_attachments_for_this_thread(None);
         if !cfg!(debug_assertions) {
             // Edition 2021: plain calls. No release test needs them unset.
             std::env::set_var(LAB_ATTACHMENTS, "0");
             std::env::set_var(LAB_PROFILE_PICTURES, "0");
             assert_eq!(
                 pictures_live(),
-                on(),
+                pinned,
                 "the switches closed the gate in a release build"
+            );
+            assert_eq!(
+                (shut_here, open_here),
+                (pinned, pinned),
+                "this thread's switch moved the gate in a release build"
             );
             return;
         }
+        assert!(!shut_here, "this thread's switch did not close the gate");
+        assert_eq!(open_here, on(), "this thread's switch did not open it");
         let set = std::env::var(LAB_PROFILE_PICTURES).ok();
         let want = attachments_live()
             && crate::pair_init::lab_gate_value(
