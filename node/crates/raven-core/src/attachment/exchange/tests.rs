@@ -15,15 +15,15 @@ const KB: [u8; 32] = [0xB2; 32];
 const KX: [u8; 32] = [0xC3; 32];
 const MID: [u8; 16] = [0x4D; 16];
 
-/// Attachments live for this test's thread.
+/// Attachments live for this test's thread. A release build reads no
+/// switch: it follows its const (on since 2026-11-28), and the test runs
+/// there too; `None` only while the gate is shut all the same.
 struct Live;
 impl Live {
     fn on() -> Option<Live> {
-        // The lab switch opens nothing in a release build.
-        cfg!(debug_assertions).then(|| {
-            attachment_gate::set_lab_attachments_for_this_thread(Some(true));
-            Live
-        })
+        attachment_gate::set_lab_attachments_for_this_thread(Some(true));
+        let live = Live;
+        attachment_gate::attachments_live().then_some(live)
     }
 }
 impl Drop for Live {
@@ -639,9 +639,14 @@ fn a_pull_fetches_what_is_missing_and_says_done() {
     assert!(a.plans(even_later).is_empty() && b.plans(even_later).is_empty());
 }
 
+/// A build that takes files (a debug build: a release build takes none,
+/// [`a_release_build_exchanges_no_voice_note`]).
 #[test]
 fn a_file_waits_until_the_user_asks_for_it() {
     let Some(_live) = Live::on() else { return };
+    if !attachment_gate::kind_live(offer::Kind::File) {
+        return;
+    }
     let (a, b) = (Side::new(), Side::new());
     let now = crate::clock::now_ms();
     let file = Media::File {
@@ -677,32 +682,53 @@ fn a_file_waits_until_the_user_asks_for_it() {
 /// A release build exchanges photos and profile pictures only: a voice
 /// note's rows (made and kept as a debug build makes them) are not pushed,
 /// pulled or served, and a chunk of theirs that comes is not taken. With a
-/// debug build's kinds the same row is pushed.
+/// debug build's kinds the same row is pushed, with the frames this test
+/// sends. It runs in both builds: the rows and the push are made by hand
+/// (a release build makes no voice note).
 #[test]
 fn a_release_build_exchanges_no_voice_note() {
     let Some(_live) = Live::on() else { return };
     let (a, b) = (Side::new(), Side::new());
     let now = crate::clock::now_ms();
-    let voice = Media::Voice {
-        caption: "",
-        duration_ms: 4_000,
-        levels: [7; offer::LEVELS],
+    let key = Key::from_bytes([5u8; KEY_LEN]);
+    let sealed = blob::seal(&key, &jpeg(100_000)).unwrap();
+    let blob_ref = BlobRef {
+        shape: sealed.shape,
+        key,
+        root: sealed.root(),
     };
-    let made = flow::prepare(a.d(), &KB, &jpeg(100_000), &voice, now).unwrap();
-    keep(&b, &made.offer, now);
-    delivered(&a, &made.offer, now);
+    let voice = Offer::voice(blob_ref, "", 4_000, [7; offer::LEVELS]).unwrap();
+    let (handle, text) = (voice.handle, voice.encode().unwrap());
+    // Mine, sealed and sent as a debug build's prepare leaves it; theirs
+    // kept; then its ACK.
+    let mine = Row::of_offer(&voice, &text, Chat::Friend(&KB), &MID, true, now).unwrap();
+    store::write_blob(a.d(), &handle, &sealed).unwrap();
+    store::put(a.d(), &mine).unwrap();
+    keep(&b, &text, now);
+    delivered(&a, &text, now);
     let fresh = |side: &Side, at: u64| {
         Exchange::new(side.d(), &Mutex::default())
             .plans(at, &|_| true)
             .plans
     };
     // What a debug build pushes: every chunk, then HAVE.
-    let plan = fresh(&a, now).remove(0);
-    assert_eq!(ops(&plan).first(), Some(&0x04));
+    let chunks = sealed.shape.chunks();
+    let push: Vec<Vec<u8>> = (0..chunks)
+        .map(|index| {
+            Body::Push(ChunkBody {
+                handle,
+                index: index as u16,
+                bytes: sealed.chunk(index).unwrap().to_vec(),
+                path: sealed.path(index).unwrap(),
+            })
+        })
+        .chain([Body::Have(vec![(handle, chunks as u16)])])
+        .map(|body| Frame { req: [8; 4], body }.encode())
+        .collect();
     let want = Frame {
         req: [9; 4],
         body: Body::Want {
-            handle: made.handle,
+            handle,
             first: 0,
             count: 1,
         },
@@ -710,28 +736,39 @@ fn a_release_build_exchanges_no_voice_note() {
     .encode();
     attachment_gate::set_release_kinds_for_this_thread(true);
     let pushes = fresh(&a, now);
-    let replies = dial(&b, &KA, &plan, now);
+    let replies: Vec<Vec<u8>> = push
+        .iter()
+        .flat_map(|f| b.x().listener_frame(&KA, f, now))
+        .collect();
     let pulls = fresh(&b, now + PULL_AFTER_MS);
     let served = a.x().listener_frame(&KB, &want, now);
     attachment_gate::set_release_kinds_for_this_thread(false);
     assert!(pushes.is_empty(), "pushed");
     assert!(pulls.is_empty(), "pulled");
     assert_eq!(
-        store::progress(b.d(), &b.row(&made.handle)).0,
+        store::progress(b.d(), &b.row(&handle)).0,
         0,
         "a chunk was taken"
     );
     assert_eq!(replies.len(), 1);
     assert_eq!(
         link::decode_for_dialer(&replies[0]).unwrap().body,
-        Body::Lack(vec![(made.handle, Lack::NotKnown)])
+        Body::Lack(vec![(handle, Lack::NotKnown)])
     );
     assert_eq!(served.len(), 1);
     assert_eq!(
         link::decode_for_dialer(&served[0]).unwrap().body,
         Body::Error(ErrorCode::NotFound)
     );
-    assert!(!fresh(&a, now).is_empty(), "a debug build pushes it");
+    if attachment_gate::kind_live(offer::Kind::Voice) {
+        // A debug build's kinds: the row is pushed, with these frames.
+        let body = |f: &Vec<u8>| link::decode_for_listener(f).unwrap().body;
+        let planned = fresh(&a, now).remove(0);
+        assert_eq!(
+            planned.frames.iter().map(body).collect::<Vec<_>>(),
+            push.iter().map(body).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

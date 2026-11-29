@@ -1655,24 +1655,23 @@ mod tests {
 
     /// The attachments gate for this test's thread; back to the build's own
     /// when dropped. A release build follows its const alone and ignores
-    /// the switch: `None` there, and the test has nothing to do. (Since
-    /// 2026-11-28 the gate is open in a release build, and no switch shuts
-    /// it.)
+    /// the switch: since 2026-11-28 the gate is open there, so `open` is
+    /// `Some` in both builds (the test runs in release too) and `shut` only
+    /// in a debug build (no switch shuts a release build's gate). Each is
+    /// `None` when the gate is not as asked.
     struct Gate;
 
     impl Gate {
         fn open() -> Option<Gate> {
-            cfg!(debug_assertions).then(|| {
-                attachment_gate::set_lab_attachments_for_this_thread(Some(true));
-                Gate
-            })
+            attachment_gate::set_lab_attachments_for_this_thread(Some(true));
+            let gate = Gate;
+            attachment_gate::attachments_live().then_some(gate)
         }
 
         fn shut() -> Option<Gate> {
-            cfg!(debug_assertions).then(|| {
-                attachment_gate::set_lab_attachments_for_this_thread(Some(false));
-                Gate
-            })
+            attachment_gate::set_lab_attachments_for_this_thread(Some(false));
+            let gate = Gate;
+            (!attachment_gate::attachments_live()).then_some(gate)
         }
     }
 

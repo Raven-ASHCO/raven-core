@@ -66,11 +66,13 @@ STUB
 
   stub "$tmp/switches.log" switches RAVEN_LAB_STRAY=1
   check $? "switches with every test passing must pass"
-  [[ "$(grep -c '^run test_a=1 stray=1 clock=file args=test --locked --release ' "$tmp/switches.log")" == 3 ]]
-  check $? "switches must make three release test runs with every switch and the lab clock file set"
+  [[ "$(grep -c '^run test_a=1 stray=1 clock=file args=test --locked --release ' "$tmp/switches.log")" == 4 ]]
+  check $? "switches must make four release test runs with every switch and the lab clock file set"
   grep -q -- '--features nearby-radio --lib -- netwatch:: ' "$tmp/switches.log"
   check $? "switches must test raven-node with the nearby radio built in"
-  grep -q 'PASS: switches, 9 release tests in 3 runs' "$tmp/switches.log.out"
+  grep -q -- '-p ash --bin raven -- attach_lab:: picture_lab::$' "$tmp/switches.log"
+  check $? "switches must test ash's lab commands for photos and pictures"
+  grep -q 'PASS: switches, 12 release tests in 4 runs' "$tmp/switches.log.out"
   check $? "switches must count the tests the runs report"
 
   stub "$tmp/pinned.log" pinned RAVEN_LAB_STRAY=1 RAVEN_LAB_TEST_A=1
@@ -289,6 +291,10 @@ core_inert=(
   update_downloads::tests::auto_approve_is_inert_without_debug_assertions
   group::tests::the_lab_switch_is_inert_without_debug_assertions
   onion_gate:: internet_gate:: attachment_gate::
+  # Photos and profile pictures, on in release builds since 2026-11-28:
+  # every attachment test, which a release build runs too (its helpers
+  # follow the consts there; review of the switch-on, M2).
+  attachment::
   custody_gate::tests::custody_flags_are_on_and_handoff_stays_off
   custody_gate::tests::gates_follow_the_consts_and_the_debug_close_switches
   custody_gate::tests::hold_text_names_the_flag_and_the_close_switch
@@ -315,7 +321,15 @@ node_inert=(
   security::tests::nothing_is_noted_or_reported_while_the_gate_is_shut
   security::tests::status_is_reported_only_while_the_gate_is_live
   ipc_server::tests::seal_under_session_refused_without_lab_unlock
+  # The attachments task (photos and profile pictures, on in release builds
+  # since 2026-11-28; review of the switch-on, M2).
+  attachments::
 )
+# ash: the lab commands for photos and profile pictures (raven lab attach,
+# picture-set and the others), which a release build refuses before it
+# reads anything, whatever its gates say (attach_lab::LAB_ONLY; review of
+# the switch-on, M2).
+ash_inert=(attach_lab:: picture_lab::)
 
 total=0
 runs=0
@@ -387,6 +401,7 @@ if [[ "$mode" == switches ]]; then
   run_tests cargo test --locked --release -p raven-core --lib -- "${core_inert[@]}"
   run_tests cargo test --locked --release -p raven-node --lib -- "${node_inert[@]}"
   run_tests cargo test --locked --release -p raven-node --features nearby-radio --lib -- "${node_inert[@]}"
+  run_tests cargo test --locked --release -p ash --bin raven -- "${ash_inert[@]}"
 else
   run_tests cargo test --locked --release -p raven-core --lib -- inert production_flag
   # raven-node's tests live in its library; its binaries have none.

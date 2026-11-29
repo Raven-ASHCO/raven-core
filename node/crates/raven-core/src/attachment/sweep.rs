@@ -193,13 +193,15 @@ mod tests {
 
     const FRIEND: [u8; 32] = [7u8; 32];
 
+    /// Attachments live for this test's thread. A release build reads no
+    /// switch: it follows its const (on since 2026-11-28), and the test
+    /// runs there too; `None` only while the gate is shut all the same.
     struct Live;
     impl Live {
         fn on() -> Option<Live> {
-            cfg!(debug_assertions).then(|| {
-                attachment_gate::set_lab_attachments_for_this_thread(Some(true));
-                Live
-            })
+            attachment_gate::set_lab_attachments_for_this_thread(Some(true));
+            let live = Live;
+            attachment_gate::attachments_live().then_some(live)
         }
     }
     impl Drop for Live {

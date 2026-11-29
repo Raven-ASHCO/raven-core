@@ -540,12 +540,15 @@ mod tests {
     }
 
     /// The lab switch for this test's thread; back to the variables when
-    /// dropped.
+    /// dropped. A release build reads no switch: it follows its const (on
+    /// since 2026-11-28), and the test runs there too; `None` only while
+    /// the gate is shut all the same.
     struct Live;
     impl Live {
-        fn on() -> Live {
+        fn on() -> Option<Live> {
             attachment_gate::set_lab_attachments_for_this_thread(Some(true));
-            Live
+            let live = Live;
+            attachment_gate::attachments_live().then_some(live)
         }
     }
     impl Drop for Live {
@@ -571,10 +574,7 @@ mod tests {
 
     #[test]
     fn a_photo_of_mine_is_sealed_written_and_offered() {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let _live = Live::on();
+        let Some(_live) = Live::on() else { return };
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let bytes = jpeg(300_000);
@@ -612,10 +612,7 @@ mod tests {
 
     #[test]
     fn what_cannot_be_sent_is_refused_and_nothing_is_written() {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let _live = Live::on();
+        let Some(_live) = Live::on() else { return };
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         assert!(matches!(
@@ -650,10 +647,7 @@ mod tests {
 
     #[test]
     fn a_friends_offer_is_kept_once() {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let _live = Live::on();
+        let Some(_live) = Live::on() else { return };
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let made = prepare(a.path(), &FRIEND, &jpeg(100_000), &photo(), 1).unwrap();
         let offer = chat_offer(&made.offer).unwrap();
@@ -698,7 +692,7 @@ mod tests {
         if !cfg!(debug_assertions) {
             return;
         }
-        let _live = Live::on();
+        let Some(_live) = Live::on() else { return };
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let d = b.path();
         let book = format!(
@@ -751,10 +745,7 @@ mod tests {
     /// there is room again.
     #[test]
     fn one_friends_offers_keep_their_share_of_the_store_and_no_more() {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let _live = Live::on();
+        let Some(_live) = Live::on() else { return };
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let d = b.path();
         let other: [u8; 32] = [8u8; 32];

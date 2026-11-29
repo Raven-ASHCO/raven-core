@@ -1430,16 +1430,16 @@ mod tests {
     const T0: u64 = 20_000 * DAY_MS + 1_000;
 
     /// Both gates open for this test's thread; back to the variables when
-    /// dropped. `None` in a release build, where no switch opens them.
+    /// dropped. A release build reads no switch: it follows its consts (on
+    /// since 2026-11-28), and the test runs there too; `None` only while a
+    /// gate is shut all the same.
     struct Live;
     impl Live {
         fn on() -> Option<Live> {
-            if !cfg!(debug_assertions) {
-                return None;
-            }
             attachment_gate::set_lab_attachments_for_this_thread(Some(true));
             attachment_gate::set_lab_pictures_for_this_thread(Some(true));
-            Some(Live)
+            let live = Live;
+            attachment_gate::pictures_live().then_some(live)
         }
     }
     impl Drop for Live {

@@ -802,13 +802,13 @@ mod tests {
     /// contact who stays a friend loses nothing.
     #[test]
     fn the_tasks_look_forgets_the_pictures_of_a_contact_no_longer_verified() {
-        if !cfg!(debug_assertions) {
-            // A release build follows its consts alone: the per-thread
-            // switches this test sets are read in debug builds only.
-            return;
-        }
+        // Read in debug builds only: a release build follows its consts (on
+        // since 2026-11-28), and the test runs there too.
         attachment_gate::set_lab_attachments_for_this_thread(Some(true));
         attachment_gate::set_lab_pictures_for_this_thread(Some(true));
+        if !attachment_gate::pictures_live() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let friend = [9u8; 32];

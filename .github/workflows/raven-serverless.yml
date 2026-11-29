@@ -449,6 +449,23 @@ jobs:
           python3 -I ../scripts/release/third_party_licences.py verify --all
       - name: test raven-core + ash
         run: cargo test --locked -p raven-core -p ash -p raven-node
+      # The apps' engine (raven-client): its library's tests and the test
+      # binaries that drive it against the raven-node and raven built here,
+      # photos and profile pictures among them (review of the 2026-11-28
+      # switch-on, M2: no job ran them). Debug, with the lab file backends
+      # (each test binary that starts a node sets its own; step-level env, so
+      # the same step works under the Windows shell).
+      - name: test raven-client
+        env:
+          RAVEN_IDENTITY_BACKEND: locked-file
+          RAVEN_SESSION_BACKEND: locked-file
+          RAVEN_PREKEY_BACKEND: locked-file
+          RAVEN_CHAT_HISTORY_BACKEND: locked-file
+          RAVEN_ALLOW_EPHEMERAL_DATA_DIR: "1"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ash -p raven-node
+          cargo test --locked -p raven-client
       # Phase 6b (P6.51): the vectors Rust writes (shared-vectors/rvn1/update:
       # the release key set, RAD1, RTL1, RRB1/RRBC, RUP1; rvn1/link: PAD1 and
       # the RLK1 knock; rvn1/pair_seed: the pair-seed KDF; rvn1/lan: the
@@ -1065,6 +1082,23 @@ jobs:
           cargo test --locked -p igd-next --lib
           cargo build --locked -p raven-swarm -p raven-node
           cargo build --locked --release -p raven-core -p raven-node -p ash
+      # The apps' engine (raven-client): its library's tests and the test
+      # binaries that drive it against the raven-node and raven built here,
+      # photos and profile pictures among them (review of the 2026-11-28
+      # switch-on, M2: no job ran them). Debug, with the lab file backends
+      # (each test binary that starts a node sets its own; step-level env, so
+      # the same step works under the Windows shell).
+      - name: test raven-client
+        env:
+          RAVEN_IDENTITY_BACKEND: locked-file
+          RAVEN_SESSION_BACKEND: locked-file
+          RAVEN_PREKEY_BACKEND: locked-file
+          RAVEN_CHAT_HISTORY_BACKEND: locked-file
+          RAVEN_ALLOW_EPHEMERAL_DATA_DIR: "1"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ash -p raven-node
+          cargo test --locked -p raven-client
       # The app channel tests (submit, probe, pairing budget, the guard). The
       # channel is on in release builds since 2026-10; the lab unlock here
       # registers the lab content type test/1 for this test run only.
@@ -1341,6 +1375,24 @@ jobs:
           cargo test --locked -p raven-swarm --features p2p-host,wss --lib
           cargo build --locked -p ash -p raven-node -p raven-swarm
           cargo build --locked --release -p raven-core -p raven-node -p ash
+      # The apps' engine (raven-client): its library's tests and the test
+      # binaries that drive it against the raven-node and raven built here,
+      # photos and profile pictures among them (review of the 2026-11-28
+      # switch-on, M2: no job ran them). Debug, with the lab file backends
+      # (each test binary that starts a node sets its own; step-level env, so
+      # the same step works under the Windows shell).
+      - name: test raven-client
+        shell: bash
+        env:
+          RAVEN_IDENTITY_BACKEND: locked-file
+          RAVEN_SESSION_BACKEND: locked-file
+          RAVEN_PREKEY_BACKEND: locked-file
+          RAVEN_CHAT_HISTORY_BACKEND: locked-file
+          RAVEN_ALLOW_EPHEMERAL_DATA_DIR: "1"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ash -p raven-node
+          cargo test --locked --no-fail-fast -p raven-client
       # The app channel tests (submit, probe, pairing budget, the guard). The
       # channel is on in release builds since 2026-10; the lab unlock here
       # registers the lab content type test/1 for this test run only.
