@@ -430,8 +430,11 @@ A sender looks at its contact book and its own records, not at events:
   no app open; the sender's own look forgets too. An offer of the sender's
   still waiting in its outbox for that contact is withdrawn first (given
   up, never written again): a contact that is not verified still gets
-  messages over the local network. One a carrier already wrote may have
-  arrived.
+  messages over the local network. Until that look no link carries it: a
+  send that takes it up again asks first whether the contact is a verified
+  friend. One a carrier already wrote may have arrived, and one a mail
+  friend holds for the contact (a deposit, or a sealed letter left before
+  the look) may still be handed over.
   While the contact book cannot be read nothing is shown, and nothing is
   forgotten or offered.
 

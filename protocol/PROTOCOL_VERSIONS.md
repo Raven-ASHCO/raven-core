@@ -171,9 +171,13 @@ asked for no route hints).
   with `RAVEN_LAB_ADVISORY=1` and `RAVEN_LAB_TEST_A=1`): nothing remote can
   close the gates in a release build while advisories are off
   (`ADVISORY_PRODUCTION_ENABLED = false`). §10.3: an offer still waiting in
-  the outbox for a contact no longer verified, or blocked, is withdrawn; a
-  picture already delivered stays with the contact. Before, both `false`
-  and lab only; the entries below describe them as they were then.
+  the outbox for a contact no longer verified, or blocked, is no longer
+  sent over a link from that moment (every send that takes it up asks
+  first) and is withdrawn at the next look, with any sealed letter that
+  carries it; a copy that already left is not called back: a picture
+  already delivered stays with the contact, and a mail friend who holds a
+  copy for them (left before the look) may still hand it over. Before, both `false` and
+  lab only; the entries below describe them as they were then.
 - **Security Advisory V1 (draft).** [`RAVEN_SECURITY_ADVISORY_V1.md`](RAVEN_SECURITY_ADVISORY_V1.md):
   the feature table says "on since 2026-11-28" for those two ids.
 

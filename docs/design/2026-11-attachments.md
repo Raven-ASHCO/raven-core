@@ -68,8 +68,12 @@ Sizes: 1 MiB is 1,048,576 bytes; 64 MB is 64,000,000 bytes.
    friends whose node announced it.
 8. **Storage.** A new `attachments.sqlite` with sealed rows and secure
    delete, registered for key rotation like `friend_custody.sqlite`, and a
-   folder of ciphertext blobs. History rows never hold the key, so the
-   history format does not change.
+   folder of ciphertext blobs. A history row holds an offer this build
+   takes in its stored form, without the key; one it keeps as it came (from
+   a contact who is not a verified friend, with no room in the store, of a
+   kind this build does not take, or over 1 MiB) holds the offer with its
+   key, inside the encrypted history, so that a later build can open it.
+   The history format does not change.
 9. **Privacy** (§18). Content, kind, names, captions and previews are end to
    end; sizes are rounded; every offer has the same size; photos lose their
    metadata; mail friends and the network learn counts, size classes and
