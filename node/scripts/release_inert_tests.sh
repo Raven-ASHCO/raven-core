@@ -70,7 +70,7 @@ STUB
   check $? "switches must make four release test runs with every switch and the lab clock file set"
   grep -q -- '--features nearby-radio --lib -- netwatch:: ' "$tmp/switches.log"
   check $? "switches must test raven-node with the nearby radio built in"
-  grep -q -- '-p ash --bin raven -- attach_lab:: picture_lab::$' "$tmp/switches.log"
+  grep -q -- '-p ash --bin raven -- attach_lab::$' "$tmp/switches.log"
   check $? "switches must test ash's lab commands for photos and pictures"
   grep -q 'PASS: switches, 12 release tests in 4 runs' "$tmp/switches.log.out"
   check $? "switches must count the tests the runs report"
@@ -328,8 +328,11 @@ node_inert=(
 # ash: the lab commands for photos and profile pictures (raven lab attach,
 # picture-set and the others), which a release build refuses before it
 # reads anything, whatever its gates say (attach_lab::LAB_ONLY; review of
-# the switch-on, M2).
-ash_inert=(attach_lab:: picture_lab::)
+# the switch-on, M2). Their tests are all in attach_lab:: (its
+# a_release_build_refuses_the_lab_commands asks picture_lab's cmd_list
+# too); picture_lab.rs has none, so a picture_lab:: filter matched nothing
+# (review of the follow-up, L4).
+ash_inert=(attach_lab::)
 
 total=0
 runs=0
