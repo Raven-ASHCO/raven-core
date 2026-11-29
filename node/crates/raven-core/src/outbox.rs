@@ -859,6 +859,119 @@ pub fn abandon_undelivered_to_peer(
 /// Why messages to a revoked peer lineage were abandoned.
 pub const PEER_REVOKED: &str = "PEER_REVOKED";
 
+/// Withdraws every message to `peer` still waiting in the outbox whose
+/// body is a profile picture's offer (an `RVNATT/1 offer` of the `profile`
+/// kind): given up with history [`HISTORY_CANCELLED`], as `raven outbox
+/// cancel` gives one up (a parked copy and a sealed letter too), so no
+/// carrier writes it again. For a contact who is a verified friend no
+/// longer (verification removed, or blocked): both picture looks
+/// ([`crate::attachment::picture::forget_strangers`] and
+/// [`crate::attachment::picture::pass`]) ask it before they forget what was
+/// sent to them. An offer carries the picture's key and its small preview,
+/// and by the outbox's rule a contact that is not verified still gets
+/// messages over the local network. A copy a carrier already wrote may have
+/// arrived; one an ACK confirmed meanwhile is recorded as delivered. Only
+/// the staged bodies are read, and no lock is taken, while no such offer is
+/// staged for `peer`; the rest runs under the peer's send lock (an error
+/// when it stays taken: the caller tries again). How many were withdrawn.
+pub fn withdraw_profile_offers(
+    data_dir: &Path,
+    peer: &[u8; 32],
+    now_ms: u64,
+) -> Result<usize, String> {
+    use crate::attachment::shown::{class, AttClass};
+    let peer_hex = hex::encode(peer);
+    let offers: Vec<[u8; 16]> = crate::chat_history::list_staged_outbound_bodies(data_dir)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|s| {
+            s.peer_pub_hex.eq_ignore_ascii_case(&peer_hex)
+                && matches!(class(s.body.as_bytes()), AttClass::Profile { .. })
+        })
+        .filter_map(|s| {
+            let mut mid = [0u8; 16];
+            hex::decode_to_slice(&s.message_id_hex, &mut mid)
+                .ok()
+                .map(|()| mid)
+        })
+        .collect();
+    if offers.is_empty() {
+        return Ok(0);
+    }
+    // Opened before the lock, as every send opens it: the profile's keys
+    // are loaded by then.
+    let mut store = IndexedSessionStore::open(data_dir).map_err(|e| e.redacted_display())?;
+    let _lock = PeerSendLock::acquire_within(data_dir, peer, WITHDRAW_LOCK_WAIT)?;
+    let mut rows = store
+        .pending_endpoint_outbound_for_recipient(Some(peer))
+        .map_err(|e| e.redacted_display())?;
+    rows.extend(
+        store
+            .awaiting_ack_endpoint_outbound_for_recipient(Some(peer))
+            .map_err(|e| e.redacted_display())?,
+    );
+    let mut gone: Vec<[u8; 16]> = Vec::new();
+    let mut settled: Vec<[u8; 16]> = Vec::new();
+    for row in rows {
+        if row.kind != EndpointOutboundKind::Message
+            || !offers.contains(&row.message_id)
+            || settled.contains(&row.message_id)
+        {
+            continue;
+        }
+        let Some(key) = store
+            .record_key_for_session_id(&row.session_id)
+            .map_err(|e| e.redacted_display())?
+        else {
+            continue;
+        };
+        // A parked copy beside it (a leftover the horizon step would seal
+        // again) goes first, as `raven outbox cancel` does it.
+        store
+            .give_up_parked(peer, &row.message_id)
+            .map_err(|e| e.redacted_display())?;
+        let outcome = give_up_outbound(
+            data_dir,
+            &mut store,
+            &key,
+            peer,
+            &row.session_id,
+            &row.object_digest,
+            &row.message_id,
+            HISTORY_CANCELLED,
+        )?;
+        settled.push(row.message_id);
+        if outcome == GiveUp::Abandoned {
+            gone.push(row.message_id);
+        }
+    }
+    for parked in store
+        .parked_for_recipient(peer)
+        .map_err(|e| e.redacted_display())?
+    {
+        if !offers.contains(&parked.message_id) || settled.contains(&parked.message_id) {
+            continue;
+        }
+        let outcome =
+            crate::horizon::cancel_parked(data_dir, &mut store, peer, &parked.message_id)?;
+        settled.push(parked.message_id);
+        if outcome == Some(GiveUp::Abandoned) {
+            gone.push(parked.message_id);
+        }
+    }
+    for mid in &gone {
+        // A sealed letter that carries it is withdrawn too (Phase 5b).
+        let _ = crate::letter_deposits::cancel_message(data_dir, peer, mid, now_ms);
+    }
+    // Hints only: a record left behind plans nothing for a message gone.
+    let _ = clear_object_routes(data_dir, &gone);
+    Ok(gone.len())
+}
+
+/// How long [`withdraw_profile_offers`] waits for a send to the same
+/// contact: its caller looks again within seconds.
+const WITHDRAW_LOCK_WAIT: Duration = Duration::from_secs(2);
+
 /// After an ACK that arrived on an inbound link (pushed by the receiver's
 /// outbox, transports design F8) was committed: the history row of the message
 /// it confirms becomes `delivered` and its staged body is cleared. Best effort

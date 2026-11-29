@@ -365,10 +365,15 @@ fn friends_now(data_dir: &Path) -> Option<Vec<[u8; 32]>> {
 }
 
 /// Forgets every friend whose key is not in `current`: what they sent me,
-/// what I sent them, and the rows of both in the attachment store. A book
-/// is written only when it holds somebody to forget, and never made; the
-/// rows go once the books are written. How many were forgotten.
-fn forget_all_but(data_dir: &Path, current: &HashSet<String>) -> Result<usize, PictureError> {
+/// and the rows of it in the attachment store; and what I sent them, with
+/// its rows, unless their key is in `sent_stays` (which holds `current`).
+/// A book is written only when it holds somebody to forget, and never made;
+/// the rows go once the books are written. How many were forgotten.
+fn forget_all_but(
+    data_dir: &Path,
+    current: &HashSet<String>,
+    sent_stays: &HashSet<String>,
+) -> Result<usize, PictureError> {
     let mut gone: HashSet<String> = HashSet::new();
     let mut rows: Vec<String> = Vec::new();
     let theirs_names_one = path(data_dir, THEIRS_FILE).exists()
@@ -392,11 +397,11 @@ fn forget_all_but(data_dir: &Path, current: &HashSet<String>) -> Result<usize, P
         && load::<SentBook>(data_dir, SENT_FILE)
             .friends
             .keys()
-            .any(|key| !current.contains(key));
+            .any(|key| !sent_stays.contains(key));
     if sent_names_one {
         edit(data_dir, SENT_FILE, |book: &mut SentBook| {
             book.friends.retain(|key, sent| {
-                let stays = current.contains(key);
+                let stays = sent_stays.contains(key);
                 if !stays {
                     gone.insert(key.clone());
                     rows.extend(sent.handle.take());
@@ -413,9 +418,11 @@ fn forget_all_but(data_dir: &Path, current: &HashSet<String>) -> Result<usize, P
 
 /// A contact who is a verified friend no longer (not verified any more,
 /// blocked, removed) keeps no picture on this device, and none of mine is
-/// kept for them: their entries and the rows of both go now. A picture of
-/// theirs is hidden from the moment they are no friend
-/// ([`Views::theirs`]); this takes its bytes and its key off the disk.
+/// kept for them: their entries and the rows of both go now, and an offer
+/// of mine still waiting in the outbox for them is withdrawn first
+/// ([`withdraw_and_forget`]). A picture of theirs is hidden from the moment
+/// they are no friend ([`Views::theirs`]); this takes its bytes and its key
+/// off the disk.
 ///
 /// raven-node calls it every few seconds, so it holds whichever program
 /// changed the contact, and with no app open. It costs a profile without
@@ -433,7 +440,34 @@ pub fn forget_strangers(data_dir: &Path) -> Result<usize, PictureError> {
         return Ok(0);
     };
     let current: HashSet<String> = friends.iter().map(key_of).collect();
-    forget_all_but(data_dir, &current)
+    withdraw_and_forget(data_dir, &current)
+}
+
+/// [`forget_all_but`], once an offer of mine still waiting in the outbox
+/// for each contact it forgets is withdrawn
+/// ([`crate::outbox::withdraw_profile_offers`]): by the outbox's rule a
+/// contact that is not verified still gets messages over the local
+/// network, and an offer carries the picture's key and its preview. For a
+/// contact whose offer cannot be withdrawn now (their send lock stays
+/// taken), what was sent to them stays for the next look; what they sent
+/// goes at once.
+fn withdraw_and_forget(data_dir: &Path, current: &HashSet<String>) -> Result<usize, PictureError> {
+    let mut sent_stays = current.clone();
+    if path(data_dir, SENT_FILE).exists() {
+        for key in load::<SentBook>(data_dir, SENT_FILE).friends.keys() {
+            if current.contains(key) {
+                continue;
+            }
+            let withdrawn = peer_of(key).is_none_or(|peer| {
+                crate::outbox::withdraw_profile_offers(data_dir, &peer, crate::clock::now_ms())
+                    .is_ok()
+            });
+            if !withdrawn {
+                sent_stays.insert(key.clone());
+            }
+        }
+    }
+    forget_all_but(data_dir, current, &sent_stays)
 }
 
 // ── Mine ────────────────────────────────────────────────────────────────
@@ -803,8 +837,9 @@ fn remove_row(data_dir: &Path, handle: Option<&str>) {
 ///
 /// 1. A friend who is no longer one (not verified any more, blocked,
 ///    removed) is forgotten: what I sent them, what they sent me, and the
-///    rows of both in the attachment store ([`forget_strangers`] does the
-///    same between looks).
+///    rows of both in the attachment store, once an offer of mine still
+///    waiting in the outbox for them is withdrawn ([`forget_strangers`]
+///    does the same between looks).
 /// 2. What was sent is followed: an offer whose message arrived is taken,
 ///    one whose chunk the friend's node has is there (its row and its key
 ///    go), one whose message ended or was never made is due again.
@@ -834,8 +869,9 @@ pub fn pass(data_dir: &Path, now_ms: u64) -> Result<Vec<ToSend>, PictureError> {
     let current: HashSet<String> = friends.iter().map(key_of).collect();
     adopt_kept(data_dir, now_ms);
 
-    // 1. Friends who are no longer friends.
-    forget_all_but(data_dir, &current)?;
+    // 1. Friends who are no longer friends, an offer still waiting for
+    //    them withdrawn first.
+    withdraw_and_forget(data_dir, &current)?;
     let theirs: TheirsBook = load(data_dir, THEIRS_FILE);
 
     let waiting: HashSet<String> = load::<SentBook>(data_dir, SENT_FILE)

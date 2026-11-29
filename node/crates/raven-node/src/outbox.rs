@@ -10005,6 +10005,89 @@ mod tests {
         assert!(rig.bob_inbox().is_empty());
     }
 
+    /// A profile picture's offer still waiting in the outbox for a contact
+    /// who is a verified friend no longer is withdrawn when raven-node's
+    /// look or the engine's forgets that contact's pictures (verification
+    /// removed, or the contact blocked): given up as cancelled and never
+    /// written, while a chat message to them still goes; and no new offer
+    /// is made for them (flip list G 7). While a send to them holds their
+    /// lock the offer cannot be withdrawn, and what was sent to them stays
+    /// for the next look.
+    #[test]
+    fn a_waiting_picture_offer_is_withdrawn_once_the_contact_is_no_friend() {
+        use raven_core::attachment::{jpeg, peers, picture};
+        use raven_core::attachment_gate as gate;
+        if !lab_backends() {
+            return;
+        }
+        gate::set_lab_attachments_for_this_thread(Some(true));
+        gate::set_lab_pictures_for_this_thread(Some(true));
+        let rig = Rig::new(0x13);
+        rig.set(UP);
+        let a = rig.a.path();
+        let verified = |pinned: bool| contacts(a, &rig.bob_pub, "127.0.0.1:9", "", pinned);
+        verified(true);
+        peers::note(a, &rig.bob_pub, true, 1).unwrap();
+        let now = now_ms();
+        picture::set_mine(a, &jpeg::flat(64, false), &jpeg::flat(32, false), now).unwrap();
+        let offer = |at: u64| {
+            let due = picture::pass(a, at).unwrap();
+            assert_eq!(due.len(), 1, "one offer for the friend");
+            let mid = rig.stage_queued(&due[0].offer, DAY);
+            picture::offer_sent(a, &rig.bob_pub, due[0].seq, &mid, at).unwrap();
+            mid
+        };
+        // Verification removed: the offer that waits goes, the message
+        // stays and is delivered.
+        let first = offer(now);
+        rig.stage_queued("hello", DAY);
+        verified(false);
+        // A send to them holds their lock: nothing is withdrawn or
+        // forgotten at this look (it waits 2 s for the lock).
+        let held = PeerSendLock::acquire_within(a, &rig.bob_pub, Duration::ZERO).unwrap();
+        let while_held = crate::attachments::forget_pictures(a);
+        let history_while_held = rig.history(&first);
+        drop(held);
+        let forgotten = crate::attachments::forget_pictures(a);
+        let first_history = rig.history(&first);
+        let none_due = picture::pass(a, now + 1).unwrap().is_empty();
+        rig.attempt();
+        let inbox = rig.bob_inbox();
+        // Verified again, then blocked: the same for the new offer, this
+        // time at the engine's look (raven-client's).
+        verified(true);
+        let second = offer(now + 2);
+        raven_core::chat_history::BlockList {
+            pub_hex: vec![hex::encode(rig.bob_pub)],
+        }
+        .save(a)
+        .unwrap();
+        let due_blocked = picture::pass(a, now + 3).unwrap();
+        let second_history = rig.history(&second);
+        let forgotten_after = crate::attachments::forget_pictures(a);
+        gate::set_lab_pictures_for_this_thread(None);
+        gate::set_lab_attachments_for_this_thread(None);
+        assert_eq!(while_held, 0, "forgotten while the offer still waited");
+        assert_eq!(history_while_held.as_deref(), Some("queued"));
+        assert_eq!(forgotten, 1, "the next look");
+        assert_eq!(
+            first_history.as_deref(),
+            Some(raven_core::outbox::HISTORY_CANCELLED)
+        );
+        assert!(none_due, "a new offer for a contact no longer verified");
+        assert!(inbox.iter().any(|t| t == "hello"), "{} rows", inbox.len());
+        assert!(
+            !inbox.iter().any(|t| t.starts_with("RVNATT/")),
+            "the offer was written"
+        );
+        assert!(due_blocked.is_empty(), "a new offer for a blocked contact");
+        assert_eq!(
+            second_history.as_deref(),
+            Some(raven_core::outbox::HISTORY_CANCELLED)
+        );
+        assert_eq!(forgotten_after, 0, "the engine's look forgot them");
+    }
+
     /// The Internet gate and the verified-contact rule hold for the worker.
     #[test]
     fn the_internet_gate_and_the_verified_contact_rule_hold() {
