@@ -9599,13 +9599,36 @@ enum C86Link {
     Internet,
 }
 
+/// Does a connection whose dialer sent `dialer` (message lengths: m1, m3,
+/// the LAN bind or the hello, then frames) read: does the dialer send a
+/// frame after the first one each side sends behind the bind or the hello?
+/// A frame-less probe (a dial that only asks whether the friend is there)
+/// sends none.
+fn c86_reads(dialer: &[usize]) -> bool {
+    dialer.len() > 4
+}
+
+/// Message 3 of a LAN dial from a node that does not knock: a dial that
+/// reads always carries RLX1 with `LINK_CAPS` (75 bytes: bit 12 since
+/// attachments are on in every build of this tree, 2026-11-28; bit 9 too
+/// when the node pads); a frame-less probe asks for nothing and has no
+/// payload (64 bytes: the static and two tags). On Internet direct the caps
+/// ride the signed hello and message 3 has no payload (64).
+fn c86_plain_m3(link: C86Link, reads: bool) -> usize {
+    match link {
+        C86Link::Lan if reads => 75,
+        C86Link::Lan | C86Link::Internet => 64,
+    }
+}
+
 /// C86: every complete connection a split proxy carried, checked against
 /// what PAD1 should do on it. Each is the dialer's messages (m1, m3, then
 /// the LAN bind or the hello, then frames) and the listener's (m2, bind or
-/// hello, frames). `padded`: both ends pad. A LAN dial that offered PAD1 has
-/// a payload in m3 (an empty one is 64 bytes: the static and two tags); a
-/// frame-less probe does not, and is never padded. Returns how many
-/// connections were padded.
+/// hello, frames). `padded`: both ends pad. Neither side knocks, so message
+/// 3 is exactly [`c86_plain_m3`]. A LAN dial that reads offers PAD1 (bit 9
+/// of its `LINK_CAPS`) when its node pads; a frame-less probe offers
+/// nothing and is never padded. On Internet direct the hello offers it.
+/// Returns how many connections were padded.
 fn c86_check(proxy: &RecordingProxy, link: C86Link, padded: bool, label: &str) -> usize {
     let mut padded_conns = 0;
     for [dialer, listener] in proxy.messages() {
@@ -9613,8 +9636,14 @@ fn c86_check(proxy: &RecordingProxy, link: C86Link, padded: bool, label: &str) -
         if dialer.len() < 3 || listener.len() < 2 {
             continue;
         }
+        let reads = c86_reads(&dialer);
+        assert_eq!(
+            dialer[1],
+            c86_plain_m3(link, reads),
+            "{label}: message 3 of a {link:?} dial (reads: {reads}): {dialer:?}"
+        );
         let offered = match link {
-            C86Link::Lan => dialer[1] > 64,
+            C86Link::Lan => reads,
             C86Link::Internet => true,
         };
         // After the handshake: the dialer's bind (LAN, bare, 96 bytes) or
@@ -9670,7 +9699,9 @@ fn c86_check(proxy: &RecordingProxy, link: C86Link, padded: bool, label: &str) -
 /// the flip), both ways round on both carriers: each message exactly once,
 /// no padded message on any connection (the LAN listener's bind stays 96
 /// bytes), and neither log has a link padding refusal or a frame the
-/// dispatcher refused.
+/// dispatcher refused. On every connection message 3 is exactly what a
+/// dialer that does not knock sends ([`c86_plain_m3`]: 75 bytes for a LAN
+/// dial that reads, 64 for a LAN probe and on Internet direct).
 #[test]
 #[ignore = "multi-process harness: cargo build -p ash first, then run with --ignored"]
 fn c86_pad1_between_new_nodes_and_mixed_pairs() {
@@ -9773,41 +9804,60 @@ fn c86_pad1_between_new_nodes_and_mixed_pairs() {
 // ── Phase 6b: RLK1 link knock (C86 part 2) ─────────────────────────────────
 
 /// C86 part 2: the handshake of every connection a split proxy carried, as
-/// the lengths of messages 1, 2 and 3 (connections that ended before message
-/// 3 left out).
-fn c86_handshakes(proxy: &RecordingProxy) -> Vec<[usize; 3]> {
+/// the lengths of messages 1, 2 and 3 and whether the dial reads
+/// ([`c86_reads`]; connections that ended before message 3 left out).
+fn c86_handshakes(proxy: &RecordingProxy) -> Vec<([usize; 3], bool)> {
     proxy
         .messages()
         .into_iter()
         .filter(|[dialer, listener]| dialer.len() >= 2 && !listener.is_empty())
-        .map(|[dialer, listener]| [dialer[0], listener[0], dialer[1]])
+        .map(|[dialer, listener]| ([dialer[0], listener[0], dialer[1]], c86_reads(&dialer)))
         .collect()
 }
 
-/// C86 part 2: every handshake through `proxy` has the shape RLK1 gives it
-/// (`RAVEN_LINK_KNOCK_V1.md` §6) when the dialer (`dialer_knocks`) and the
-/// listener (`listener_knocks`) run the knock, and today's otherwise:
-/// message 1 32 bytes or 64-95, message 2 96 or 112-143, message 3 64 or
-/// 71-128 (an RLX1 `PAD` entry, no caps: route hints are off here). Returns
-/// how many there were.
+/// C86 part 2: every handshake through `proxy` (in front of a `link`
+/// listener) has the shape RLK1 gives it (`RAVEN_LINK_KNOCK_V1.md` §6) when
+/// the dialer (`dialer_knocks`) and the listener (`listener_knocks`) run
+/// the knock, and today's otherwise: message 1 32 bytes or 64-95, message 2
+/// 96 or 112-143. Message 3 from a dialer that does not knock is exactly
+/// [`c86_plain_m3`]: on LAN 75 for a dial that reads (RLX1 with
+/// `LINK_CAPS`) and 64 for a frame-less probe, on Internet direct 64. From
+/// a knocking dialer it carries an RLX1 `PAD` entry that brings the payload
+/// to a random length up to 64 bytes: on LAN 77-128 for a dial that reads
+/// (`LINK_CAPS` and the entry) and 71-128 for a probe (the entry alone), on
+/// Internet direct 71-128 (the caps ride the hello). Route hints are off
+/// here. Returns how many there were.
 fn c86_knock_shapes(
     proxy: &RecordingProxy,
+    link: C86Link,
     dialer_knocks: bool,
     listener_knocks: bool,
     label: &str,
 ) -> usize {
     let all = c86_handshakes(proxy);
-    for [m1, m2, m3] in &all {
-        let ok = if dialer_knocks {
-            (64..=95).contains(m1) && (71..=128).contains(m3)
+    for ([m1, m2, m3], reads) in &all {
+        let m3_ok = if !dialer_knocks {
+            *m3 == c86_plain_m3(link, *reads)
+        } else if link == C86Link::Lan && *reads {
+            (77..=128).contains(m3)
         } else {
-            *m1 == 32 && *m3 == 64
-        } && if listener_knocks {
-            (112..=143).contains(m2)
-        } else {
-            *m2 == 96
+            (71..=128).contains(m3)
         };
-        assert!(ok, "{label}: handshake {m1}/{m2}/{m3}: {all:?}");
+        let ok = m3_ok
+            && if dialer_knocks {
+                (64..=95).contains(m1)
+            } else {
+                *m1 == 32
+            }
+            && if listener_knocks {
+                (112..=143).contains(m2)
+            } else {
+                *m2 == 96
+            };
+        assert!(
+            ok,
+            "{label}: {link:?} handshake {m1}/{m2}/{m3} (reads: {reads}): {all:?}"
+        );
     }
     all.len()
 }
@@ -9955,8 +10005,13 @@ fn c86_knock_mixed_builds_strict_and_silent() {
     let b = node("kb", true);
     let (a_svc, b_svc, [a_lan, b_lan, a_inet, b_inet]) = exchange(&a, &b, "both knock");
     let mut knocked = 0;
-    for proxy in [&a_lan, &b_lan, &a_inet, &b_inet] {
-        knocked += c86_knock_shapes(proxy, true, true, "both knock");
+    for (proxy, link) in [
+        (&a_lan, C86Link::Lan),
+        (&b_lan, C86Link::Lan),
+        (&a_inet, C86Link::Internet),
+        (&b_inet, C86Link::Internet),
+    ] {
+        knocked += c86_knock_shapes(proxy, link, true, true, "both knock");
     }
     assert!(knocked >= 4, "both knock: {knocked} handshakes");
     let strict = wait_until(Duration::from_secs(10), || {
@@ -9989,10 +10044,10 @@ fn c86_knock_mixed_builds_strict_and_silent() {
     let (c_svc, d_svc, [c_lan, d_lan, c_inet, d_inet]) = exchange(&c, &d, "mixed");
     // D dials C (C knocks, D does not): today's message 1, C's answer
     // jittered; C dials D: a knocked message 1, D's plain message 2.
-    let at_c = c86_knock_shapes(&c_lan, false, true, "d dials c")
-        + c86_knock_shapes(&c_inet, false, true, "d dials c");
-    let at_d = c86_knock_shapes(&d_lan, true, false, "c dials d")
-        + c86_knock_shapes(&d_inet, true, false, "c dials d");
+    let at_c = c86_knock_shapes(&c_lan, C86Link::Lan, false, true, "d dials c")
+        + c86_knock_shapes(&c_inet, C86Link::Internet, false, true, "d dials c");
+    let at_d = c86_knock_shapes(&d_lan, C86Link::Lan, true, false, "c dials d")
+        + c86_knock_shapes(&d_inet, C86Link::Internet, true, false, "c dials d");
     assert!(at_c >= 2 && at_d >= 2, "mixed: at c {at_c}, at d {at_d}");
     let (x, y) = (
         stranger_probe(&c_svc.lan_dial),

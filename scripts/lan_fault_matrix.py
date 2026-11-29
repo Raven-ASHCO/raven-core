@@ -117,8 +117,10 @@ RAVEN_FAULT_PADDING=1): every node with the noise pins (M0,
 RAVEN_LAB_NOISE_PIN=1), the knocking ones with RAVEN_LAB_LINK_KNOCK=1 and
 RAVEN_LAB_TEST_A=1. Two knocking nodes: every message once and every
 handshake knocked both ways (message 1 64-95 bytes, message 2 112-143,
-message 3 71-128). A knocking node and an M0-only one (RAVEN_FAULT_PADDING_OLD_BIN's
-older build when given), both ways round: every message once, the knocking
+message 3 77-128 on a dial that reads and 71-128 on a frame-less probe; from
+a node that does not knock exactly 75 and 64, or 64 from an older build). A
+knocking node and an M0-only one (RAVEN_FAULT_PADDING_OLD_BIN's older build
+when given), both ways round: every message once, the knocking
 side's handshakes knocked and the other's plain, no pin mismatch in either
 log. The impostor rows (s113) wait for P6.32.
 RAVEN_FAULT_RANDOM_PORT=1 (Phase 6b P6.36, design B section 4) runs s04r, a
@@ -13023,10 +13025,25 @@ def s105_carry_choice_by_encounters(root: Path) -> dict:
 # §8): a bucket and the 16-byte tag.
 PAD1_MESSAGES = {b + 16 for b in (512, 4_096, 16_384, 65_519)}
 # The LAN bind (96 bytes) as a Noise transport message, and message 3 with an
-# empty payload (the dialer's static and two tags): a dial that offered
-# nothing, a frame-less probe or a build without PAD1.
+# empty payload (the dialer's static and two tags): a frame-less probe, or a
+# dial from an older build that asked for nothing.
 PAD1_BIND = 96 + 16
 PAD1_EMPTY_M3 = 64
+# Message 3 of a LAN dial that reads from this build without the knock: RLX1
+# with LINK_CAPS (bit 12 since attachments are on in every build of this
+# tree, 2026-11-28; bit 9 too when the node pads). The knock's PAD entry with
+# it: 77-128; the entry alone (a probe): 71-128.
+CAPS_M3 = 75
+KNOCK_CAPS_M3 = range(77, 129)
+KNOCK_M3 = range(71, 129)
+
+
+def lan_reads(d: list) -> bool:
+    """Does a LAN connection whose dialer sent the message lengths `d` (m1,
+    m3, bind, then frames) read: does the dialer send a frame after the first
+    one each side sends behind the bind? A frame-less probe (a dial that only
+    asks whether the friend is there) sends none."""
+    return len(d) > 4
 
 
 def pad1_pair(root: Path, envs: tuple, bins: tuple = ('', '')) -> tuple:
@@ -13067,16 +13084,19 @@ def pad1_connections(*proxies: Proxy) -> list:
 
 def pad1_breaks(conns: list, padded: bool) -> list:
     """Where `conns` break PAD1's LAN rule (empty: nowhere). Both ends pad
-    (`padded`) and the dial offered it (a payload in m3): every message after
-    the dialer's bind is a bucket plus the tag, the listener's bind first.
-    Otherwise nothing is padded: the listener's bind stays 96 bytes, and no
-    message is a bucket's size."""
+    (`padded`: both run this build) and the dial reads (lan_reads; it offers
+    PAD1 in its LINK_CAPS): message 3 is CAPS_M3 bytes and every message after
+    the dialer's bind is a bucket plus the tag, the listener's bind first; a
+    probe's message 3 is PAD1_EMPTY_M3 bytes. Otherwise nothing is padded:
+    the listener's bind stays 96 bytes, and no message is a bucket's size."""
     bad = []
     for d, l in conns:
         frames = d[3:] + l[1:]
         if d[2] != PAD1_BIND:
             bad.append(('dialer bind', d, l))
-        elif padded and d[1] > PAD1_EMPTY_M3:
+        elif padded and d[1] != (CAPS_M3 if lan_reads(d) else PAD1_EMPTY_M3):
+            bad.append(('message 3', d, l))
+        elif padded and lan_reads(d):
             if not all(n in PAD1_MESSAGES for n in frames):
                 bad.append(('not padded', d, l))
         elif l[1] != PAD1_BIND or any(n in PAD1_MESSAGES for n in frames):
@@ -13096,18 +13116,30 @@ def pad1_logs(*nodes: Node) -> dict:
     return {k: v[:3] for k, v in bad.items() if v}
 
 
-def knock_shapes(proxy: Proxy, dialer_knocks: bool, listener_knocks: bool) -> list:
-    """Where the handshakes `proxy` carried break RLK1's shape
+def knock_shapes(proxy: Proxy, dialer_knocks: bool, listener_knocks: bool,
+                 old_dialer: bool = False) -> list:
+    """Where the LAN handshakes `proxy` carried break RLK1's shape
     (protocol/RAVEN_LINK_KNOCK_V1.md §6; empty: nowhere): message 1 is 32
     bytes, or 64-95 from a knocking dialer; message 2 96, or 112-143 from a
-    knocking listener; message 3 64, or 71-128 from a knocking dialer (an
-    RLX1 PAD entry; route hints are off here)."""
+    knocking listener. Message 3 from a dialer that does not knock is
+    PAD1_EMPTY_M3 for a frame-less probe and CAPS_M3 for a dial that reads
+    (lan_reads); an older build's dialer (`old_dialer`,
+    RAVEN_FAULT_PADDING_OLD_BIN) may send PAD1_EMPTY_M3 for that too (it
+    asked for nothing with route hints off). From a knocking dialer it
+    carries an RLX1 PAD entry: KNOCK_CAPS_M3 for a dial that reads (with
+    LINK_CAPS), KNOCK_M3 for a probe. Route hints are off here."""
     bad = []
     for d, l in proxy.messages():
         if len(d) < 2 or not l:
             continue
         m1, m2, m3 = d[0], l[0], d[1]
-        ok = ((64 <= m1 <= 95 and 71 <= m3 <= 128) if dialer_knocks else (m1 == 32 and m3 == 64))
+        reads = lan_reads(d)
+        if dialer_knocks:
+            ok = 64 <= m1 <= 95 and m3 in (KNOCK_CAPS_M3 if reads else KNOCK_M3)
+        else:
+            plain = ((CAPS_M3, PAD1_EMPTY_M3) if old_dialer else (CAPS_M3,)) if reads \
+                else (PAD1_EMPTY_M3,)
+            ok = m1 == 32 and m3 in plain
         ok = ok and ((112 <= m2 <= 143) if listener_knocks else m2 == 96)
         if not ok:
             bad.append((m1, m2, m3))
@@ -13152,8 +13184,10 @@ def knock_phases(root: Path) -> dict:
         done = pad1_exchange(a, b, f'knock-mixed-{knocker}')
         # pa stands in front of a's listener (b dials a), pb of b's.
         a_knocks = knocker == 'a'
-        breaks = (knock_shapes(pa, not a_knocks, a_knocks)
-                  + knock_shapes(pb, a_knocks, not a_knocks))
+        # The side without the knock runs the older build when one is given.
+        old = PADDING_OLD_BIN != ''
+        breaks = (knock_shapes(pa, not a_knocks, a_knocks, old_dialer=old and a_knocks)
+                  + knock_shapes(pb, a_knocks, not a_knocks, old_dialer=old and not a_knocks))
         bad = knock_logs(a, b)
         for n in (a, b):
             n.stop()
@@ -13202,7 +13236,7 @@ def s115_pad1_mixed_builds(root: Path) -> dict:
         done = pad1_exchange(a, b, 'new')
         conns = pad1_connections(pa, pb)
         breaks = pad1_breaks(conns, True)
-        each_way = [sum(1 for d, _ in pad1_connections(p) if d[1] > PAD1_EMPTY_M3) for p in (pa, pb)]
+        each_way = [sum(1 for d, _ in pad1_connections(p) if lan_reads(d)) for p in (pa, pb)]
         bad = pad1_logs(a, b)
         for n in (a, b):
             n.stop()
