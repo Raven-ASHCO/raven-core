@@ -2013,6 +2013,208 @@ pub fn rup1_frame(data: &[u8]) {
     }
 }
 
+/// RVNATT/1 attachment frames (`attachment::offer::parse_frame`,
+/// `parse_ref`, `offer_kind`, `shown::class`, RAVEN_ATTACHMENT_V1.md): what
+/// a friend's message says about a photo, a voice note, a file or a profile
+/// picture, and the stored `ref` form a history row holds. `data` is read as
+/// a text, and as the fields of an offer: behind the offer head, padded to
+/// the offer's length. An accepted offer is exactly 8,192 bytes and
+/// re-encodes byte for byte; its handle is its key's, and only the empty
+/// profile form has no blob; its stored form is shorter, has no key, root
+/// or pad member (a profile picture's no preview either), reads back as its
+/// own text and as itself (but for that preview), and never as an offer;
+/// the readers' class and the build without attachments (`offer_kind`)
+/// agree with it. A
+/// `gone` frame is its own text. A `ref` that parses re-encodes byte for
+/// byte and is never an offer.
+pub fn rvnatt_frame(data: &[u8]) {
+    use raven_core::attachment::offer::OFFER_LEN;
+    fn check(text: &[u8]) {
+        use raven_core::attachment::offer::{
+            gone_text, is_att_text, offer_kind, parse_frame, parse_ref, Content, Frame, Kind,
+            OFFER_LEN,
+        };
+        use raven_core::attachment::shown::{class, is_silent, AttClass};
+        let (kind, att) = (offer_kind(text), is_att_text(text));
+        match parse_frame(text) {
+            Some(Frame::Offer(offer)) => {
+                assert!(att && text.len() == OFFER_LEN, "an offer of another length");
+                let again = offer.encode().expect("an accepted offer encodes");
+                assert_eq!(
+                    again.as_bytes(),
+                    text,
+                    "an accepted offer does not re-encode"
+                );
+                assert_eq!(kind, Some(offer.kind()));
+                match &offer.blob {
+                    Some(blob) => assert_eq!(blob.key.handle(), offer.handle),
+                    None => assert!(matches!(offer.content, Content::NoProfile { .. })),
+                }
+                let stored = offer.stored();
+                let row = stored.encode();
+                assert!(row.len() < OFFER_LEN);
+                let fields: serde_json::Map<String, serde_json::Value> = row
+                    .strip_prefix("RVNATT/1 ref\n")
+                    .and_then(|json| serde_json::from_str(json).ok())
+                    .expect("a stored form is the ref head and a JSON object");
+                let profile = offer.kind() == Kind::Profile;
+                assert!(
+                    ["key", "root", "pad"]
+                        .iter()
+                        .all(|k| !fields.contains_key(*k)),
+                    "a stored form holds the key, the root or the pad"
+                );
+                assert!(
+                    !(profile && fields.contains_key("preview")),
+                    "a profile picture's stored form holds the preview"
+                );
+                // It reads back as its own text; but for a profile picture's
+                // dropped preview, as the stored form itself.
+                let back = parse_ref(row.as_bytes()).expect("a stored form parses");
+                assert_eq!(back.encode(), row, "a stored form does not re-encode");
+                assert!(profile || back == stored, "a stored form reads as another");
+                assert!(parse_frame(row.as_bytes()).is_none());
+                assert_eq!(stored.list_words().is_none(), profile);
+                match (class(text), &offer.content) {
+                    (
+                        AttClass::Profile { seq },
+                        Content::Profile { seq: s, .. } | Content::NoProfile { seq: s, .. },
+                    ) => assert_eq!(seq, *s),
+                    (AttClass::Offer(k), _) => assert!(k == offer.kind() && !profile),
+                    (other, _) => panic!("readers class an offer as {other:?}"),
+                }
+                assert_eq!(is_silent(text), profile);
+            }
+            Some(Frame::Gone(handle)) => {
+                assert_eq!(gone_text(&handle).as_bytes(), text);
+                assert_eq!(kind, None);
+                assert_eq!(class(text), AttClass::Other);
+                assert!(is_silent(text));
+            }
+            None => {
+                assert_eq!(kind, None);
+                assert_eq!(class(text), AttClass::Other);
+                assert_eq!(is_silent(text), att);
+            }
+        }
+        if let Some(stored) = parse_ref(text) {
+            assert!(att && text.len() < OFFER_LEN);
+            assert_eq!(stored.encode().as_bytes(), text, "a ref does not re-encode");
+            assert!(parse_frame(text).is_none(), "a ref reads as an offer");
+            let _ = stored.list_words();
+        }
+    }
+    check(data);
+    // The fields behind the offer head, with the pad that fills the rest.
+    const HEAD: &[u8] = b"RVNATT/1 offer\n{";
+    const PAD: (&[u8], &[u8]) = (b",\"pad\":\"", b"\"}");
+    if let Some(zeros) = OFFER_LEN.checked_sub(HEAD.len() + data.len() + PAD.0.len() + PAD.1.len())
+    {
+        let fill = vec![b'0'; zeros];
+        check(&[HEAD, data, PAD.0, &fill, PAD.1].concat());
+    }
+}
+
+/// RAX1 attachment link frames (`attachment::link::decode_for_listener`,
+/// `decode_for_dialer`, the dial classifiers, `exchange::refuse`,
+/// RAVEN_ATTACHMENT_V1.md): what a friend's node sends to fetch and push the
+/// sealed chunks. `data` is read as a frame, and as a body behind a valid
+/// version 1 header whose op is the input's first byte. An accepted frame is
+/// at most 65,511 bytes, keeps the entry, WANT, chunk and path caps,
+/// re-encodes byte for byte and is taken by one side only; the classifiers
+/// agree with what it is; a LACK's bitmap names at least one chunk and none
+/// past the last; and a refusal answers only a HAVE or a WANT, with one
+/// ERROR that echoes its request id and ends the answer.
+pub fn rax1_frame(data: &[u8]) {
+    use raven_core::attachment::link::{RAX1_MAGIC, RAX1_VERSION};
+    fn check(frame: &[u8]) {
+        use raven_core::attachment::blob::{CHUNK_LEN, MAX_CHUNKS, MAX_PATH_LEN};
+        use raven_core::attachment::exchange::refuse;
+        use raven_core::attachment::link::{
+            decode_for_dialer, decode_for_listener, frame_expects_reply, frame_never_answered,
+            is_rax1, reply_is_terminal, Body, ErrorCode, Lack, HEADER_LEN, MAX_ENTRIES,
+            MAX_FRAME_LEN, MAX_WANT,
+        };
+        let (expects, never, terminal) = (
+            frame_expects_reply(frame),
+            frame_never_answered(frame),
+            reply_is_terminal(frame),
+        );
+        assert!(
+            u8::from(expects) + u8::from(never) + u8::from(terminal) <= 1,
+            "a RAX1 header is of two classes"
+        );
+        let (listener, dialer) = (decode_for_listener(frame), decode_for_dialer(frame));
+        assert!(
+            listener.is_err() || dialer.is_err(),
+            "both sides take a frame"
+        );
+        for (decoded, by_listener) in [(&listener, true), (&dialer, false)] {
+            let Ok(f) = decoded else { continue };
+            assert!((HEADER_LEN..=MAX_FRAME_LEN).contains(&frame.len()));
+            assert!(is_rax1(frame) && frame[4] == 0x01);
+            assert_eq!(f.req[..], frame[6..HEADER_LEN]);
+            assert_eq!(
+                f.encode(),
+                frame,
+                "an accepted RAX1 frame does not re-encode"
+            );
+            assert_eq!(f.expects_reply(), expects);
+            assert_eq!(f.is_terminal_reply(), terminal);
+            assert_eq!(
+                by_listener,
+                expects || never,
+                "a frame taken by the wrong side"
+            );
+            let chunk_ok = |c: &raven_core::attachment::link::ChunkBody| {
+                (1..=CHUNK_LEN).contains(&c.bytes.len())
+                    && u32::from(c.index) < MAX_CHUNKS
+                    && c.path.len() <= MAX_PATH_LEN
+            };
+            match &f.body {
+                Body::Have(entries) => {
+                    assert!((1..=MAX_ENTRIES).contains(&entries.len()));
+                    assert!(entries
+                        .iter()
+                        .all(|(_, n)| *n >= 1 && u32::from(*n) <= MAX_CHUNKS));
+                }
+                Body::Want { first, count, .. } => {
+                    assert!((1..=MAX_WANT).contains(count));
+                    assert!(u32::from(*first) + u32::from(*count) <= MAX_CHUNKS);
+                }
+                Body::Push(c) | Body::Chunk(c) => assert!(chunk_ok(c)),
+                Body::ChunksEnd { sent, .. } => assert!(*sent <= MAX_WANT),
+                Body::Lack(entries) => {
+                    assert!((1..=MAX_ENTRIES).contains(&entries.len()));
+                    for (_, lack) in entries {
+                        if let Lack::Wants { chunks, .. } = lack {
+                            let named = lack.wanted_indices();
+                            assert!(!named.is_empty());
+                            assert!(named.iter().all(|i| *i < u32::from(*chunks)));
+                            assert_eq!(&Lack::wanting(*chunks, &named), lack);
+                        }
+                    }
+                }
+                Body::Done(_) | Body::Error(_) => {}
+            }
+        }
+        let refusal = refuse(frame);
+        let asks = frame.len() >= HEADER_LEN && is_rax1(frame) && matches!(frame[5], 0x01 | 0x02);
+        assert_eq!(refusal.len(), usize::from(asks));
+        for reply in &refusal {
+            let f = decode_for_dialer(reply).expect("a refusal reads");
+            assert_eq!(f.req[..], frame[6..HEADER_LEN]);
+            assert_eq!(f.body, Body::Error(ErrorCode::PolicyDenied));
+            assert!(reply_is_terminal(reply) && decode_for_listener(reply).is_err());
+        }
+    }
+    check(data);
+    if let Some((&op, rest)) = data.split_first() {
+        let framed = [&RAX1_MAGIC[..], &[RAX1_VERSION, op], b"AX\x00\x01", rest].concat();
+        check(&framed);
+    }
+}
+
 /// A fuzz target body.
 pub type Target = fn(&[u8]);
 
@@ -2048,4 +2250,6 @@ pub const ALL_TARGETS: &[(&str, Target)] = &[
     ("rrb1_manifest", rrb1_manifest),
     ("rrbc_container", rrbc_container),
     ("rup1_frame", rup1_frame),
+    ("rvnatt_frame", rvnatt_frame),
+    ("rax1_frame", rax1_frame),
 ];

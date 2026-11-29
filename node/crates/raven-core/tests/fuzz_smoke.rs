@@ -1339,6 +1339,149 @@ fn fuzz_rup1_frame_edges() {
     }
 }
 
+/// Attachment seeds (RAVEN_ATTACHMENT_V1.md has no shared vectors yet,
+/// §12): an offer of each kind and its stored form, the fields of each
+/// offer behind its head (the `rvnatt_frame` target's second reading), a
+/// `gone`, and a RAX1 frame of every op. With `big`, also a PUSH and a
+/// CHUNK at the chunk and path caps (61 KiB each).
+fn attachment_seeds(big: bool) -> Vec<Vec<u8>> {
+    use raven_core::attachment::blob::{Key, Shape, CHUNK_LEN, MAX_CHUNKS, MAX_PATH_LEN};
+    use raven_core::attachment::link::{Body, ChunkBody, ErrorCode, Frame, Lack, MAX_ENTRIES};
+    use raven_core::attachment::offer::{gone_text, BlobRef, Offer, LEVELS};
+    let blob = |shape: Shape, k: u8| BlobRef {
+        shape,
+        key: Key::from_bytes([k; 32]),
+        root: [k ^ 0x5A; 32],
+    };
+    let offers = [
+        Offer::photo(
+            blob(Shape::of(300_000).unwrap(), 1),
+            "Look at this",
+            1600,
+            1200,
+            &[1; 900],
+        ),
+        Offer::voice(
+            blob(Shape::of(120_000).unwrap(), 2),
+            "",
+            42_000,
+            [5; LEVELS],
+        ),
+        Offer::file(
+            blob(Shape::of(1_000_000).unwrap(), 3),
+            "application/pdf",
+            "Plan 2026.pdf",
+            "the plan",
+        ),
+        Offer::profile(
+            blob(Shape::one_chunk(40_000).unwrap(), 4),
+            1_794_700_000_000,
+            0,
+            384,
+            &[2; 1_000],
+        ),
+        Offer::no_profile([4; 16], 1_794_700_000_001, 17),
+    ];
+    let mut seeds = Vec::new();
+    for offer in offers {
+        let offer = offer.expect("a seed offer");
+        let text = offer.encode().expect("a seed offer encodes");
+        let pad = text.rfind(",\"pad\":\"").expect("the pad");
+        seeds.push(text.as_bytes()[16..pad].to_vec());
+        seeds.push(offer.stored().encode().into_bytes());
+        seeds.push(text.into_bytes());
+    }
+    seeds.push(gone_text(&[9; 16]).into_bytes());
+    let h = |n: u8| [n; 16];
+    let chunk = |len: usize, hashes: usize| ChunkBody {
+        handle: h(5),
+        index: 3,
+        bytes: vec![0xC3; len],
+        path: vec![[0x77; 32]; hashes],
+    };
+    let mut bodies = vec![
+        Body::Have(vec![(h(1), 1), (h(2), MAX_CHUNKS as u16)]),
+        Body::Have((0..MAX_ENTRIES as u8).map(|n| (h(n), 7)).collect()),
+        Body::Want {
+            handle: h(1),
+            first: 0,
+            count: 16,
+        },
+        Body::Want {
+            handle: h(1),
+            first: (MAX_CHUNKS - 16) as u16,
+            count: 16,
+        },
+        Body::Done(h(3)),
+        Body::Push(chunk(100, 2)),
+        Body::Chunk(chunk(1, 0)),
+        Body::ChunksEnd { code: 0, sent: 16 },
+        Body::ChunksEnd { code: 7, sent: 0 },
+        Body::Lack(vec![
+            (h(1), Lack::wanting(20, &[0, 19])),
+            (h(2), Lack::Complete),
+            (h(3), Lack::Later),
+            (h(4), Lack::Declined),
+            (h(5), Lack::NotKnown),
+        ]),
+        Body::Lack(vec![(
+            h(6),
+            Lack::wanting(MAX_CHUNKS as u16, &[MAX_CHUNKS - 1]),
+        )]),
+        Body::Error(ErrorCode::Gone),
+    ];
+    if big {
+        bodies.push(Body::Push(chunk(CHUNK_LEN, MAX_PATH_LEN)));
+        bodies.push(Body::Chunk(chunk(CHUNK_LEN, MAX_PATH_LEN)));
+    }
+    for (n, body) in bodies.into_iter().enumerate() {
+        seeds.push(
+            Frame {
+                req: [0xA0, 0, 0, n as u8],
+                body,
+            }
+            .encode(),
+        );
+    }
+    seeds
+}
+
+/// The attachment targets on their seeds: each seed whole, a byte short, a
+/// byte long, and RAX1's body behind its op (the second reading). Every
+/// seed offer, stored form and frame is accepted, so the targets' checks of
+/// an accepted input run here on stable.
+#[test]
+fn fuzz_attachment_frame_edges() {
+    use raven_core::attachment::link::{decode_for_dialer, decode_for_listener, is_rax1};
+    use raven_core::attachment::offer::{parse_frame, parse_ref};
+    let seeds = attachment_seeds(true);
+    let mut read = 0;
+    for s in &seeds {
+        if is_rax1(s) {
+            assert!(decode_for_listener(s).is_ok() != decode_for_dialer(s).is_ok());
+            read += 1;
+        } else if s.starts_with(b"RVNATT/") {
+            assert!(parse_frame(s).is_some() || parse_ref(s).is_some());
+            read += 1;
+        }
+        let inputs = [
+            s[..s.len() - 1].to_vec(),
+            [&s[..], &[0]].concat(),
+            [
+                &[s.get(5).copied().unwrap_or(0)][..],
+                s.get(10..).unwrap_or(&[]),
+            ]
+            .concat(),
+            s.clone(),
+        ];
+        for d in &inputs {
+            fuzz_targets::rvnatt_frame(d);
+            fuzz_targets::rax1_frame(d);
+        }
+    }
+    assert_eq!(read, seeds.len() - 5, "a seed that no decoder takes");
+}
+
 /// Deterministic byte mutations — CI-safe fuzz smoke (not a long campaign).
 #[test]
 fn fuzz_smoke_envelope_and_frames() {
@@ -1594,6 +1737,9 @@ fn fuzz_smoke_all_targets_random() {
         3,
     );
     seeds.extend([schedule.into_bytes(), b"raven-relay-schedule/1".to_vec()]);
+    // Attachment frames (`rvnatt_frame`, `rax1_frame`): no shared vectors
+    // yet.
+    seeds.extend(attachment_seeds(false));
     // LAN beacon datagrams (`lan_beacon_datagram`): the committed query and
     // answer come from shared-vectors/rvn1/lan_beacon; all zeros at both
     // ends of each length range (Phase 6b W-B3) and one byte outside each.

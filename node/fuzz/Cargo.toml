@@ -242,3 +242,17 @@ path = "fuzz_targets/rup1_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rvnatt_frame"
+path = "fuzz_targets/rvnatt_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rax1_frame"
+path = "fuzz_targets/rax1_frame.rs"
+test = false
+doc = false
+bench = false
