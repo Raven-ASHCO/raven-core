@@ -9118,6 +9118,54 @@ mod send_path_tests {
         (errors.into_inner(), sends.get())
     }
 
+    /// The next message index Alice's session with Bob would seal.
+    fn alice_next_index(rig: &Rig) -> u64 {
+        let mut store = IndexedSessionStore::open(rig.a.path()).unwrap();
+        let key = store
+            .find_confirmed_session_for_peer(&rig.bob.public_key_bytes())
+            .unwrap()
+            .unwrap();
+        store.message_send_next_index(&key).unwrap()
+    }
+
+    /// Review of the follow-up, weak tests: Bob stopped being a verified
+    /// friend after the look made his picture offer. The loop asks again
+    /// right before the send: the send never starts, no message is sealed
+    /// and none noted, nothing reaches Bob, and Bob, verified again, is
+    /// due an offer at the next look.
+    #[test]
+    fn a_picture_offer_is_not_sent_to_a_contact_unverified_since_the_look() {
+        use raven_core::attachment::picture;
+        use raven_core::attachment_gate as gate;
+        gate::set_lab_attachments_for_this_thread(Some(true));
+        gate::set_lab_pictures_for_this_thread(Some(true));
+        let rig = Rig::new(0x8e);
+        rig.send("hello").unwrap();
+        let (a, bob) = (rig.a.path(), rig.bob.public_key_bytes());
+        let now = now_ms();
+        let due = picture_look_for_bob(&rig, now);
+        let seq = due.first().map(|d| d.seq);
+        book_with_bob(&rig, false);
+        let index_before = alice_next_index(&rig);
+        let (errors, sends) = send_picture_offers(&rig, due, &|| {});
+        let index_after = alice_next_index(&rig);
+        let noted = seq.is_some_and(|seq| picture::offer_has_message(a, &bob, seq));
+        let inbox = rig.bob_inbox();
+        book_with_bob(&rig, true);
+        let again = picture::pass(a, now + 1).unwrap();
+        gate::set_lab_pictures_for_this_thread(None);
+        gate::set_lab_attachments_for_this_thread(None);
+        assert!(seq.is_some(), "the look made an offer for Bob");
+        assert_eq!(
+            index_after, index_before,
+            "a message was sealed for the offer"
+        );
+        assert!(!noted, "a message id was noted for the offer");
+        assert!(!inbox.iter().any(|t| t.starts_with("RVNATT/")), "{inbox:?}");
+        assert_eq!(again.len(), 1, "Bob, verified again, is due an offer");
+        assert_eq!((sends, errors.len()), (0, 0), "{errors:?}");
+    }
+
     /// Review of the follow-up, L2: Bob stops being a verified friend after
     /// the loop's check, right before his offer's send, so the send notes
     /// the offer's message id and the stage then refuses it. Nothing
