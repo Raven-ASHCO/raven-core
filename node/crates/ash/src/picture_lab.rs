@@ -111,6 +111,38 @@ fn send_due(data_dir: &Path) -> Result<(), String> {
     }
     let contacts = super::load_contacts(data_dir)?;
     let id = super::require_identity(data_dir);
+    send_offers(
+        data_dir,
+        due,
+        &contacts,
+        &|contact| {
+            super::resolve_send_target(
+                data_dir,
+                &send_name(contact),
+                "",
+                "",
+                SEND_LISTEN,
+                super::CarrierChoice::Auto,
+            )
+        },
+        &|target, offer| super::run_send(data_dir, &id, target, offer, super::CarrierChoice::Auto),
+    );
+    Ok(())
+}
+
+/// Sends each offer one look made ([`picture::pass`]) as a message of its
+/// own: `resolve` finds the contact's way, `send` sends the offer over it
+/// as `raven send` sends a message (the tests send over a stand-in peer).
+/// Whether the contact is a verified friend is asked again right before
+/// each send; a send that made no message leaves the friend due again
+/// ([`picture::offer_send_failed`]).
+pub(super) fn send_offers<T>(
+    data_dir: &Path,
+    due: Vec<picture::ToSend>,
+    contacts: &[super::Contact],
+    resolve: &dyn Fn(&super::Contact) -> Result<T, String>,
+    send: &dyn Fn(&T, &str) -> Result<pair_init_lab::DialRoute, String>,
+) {
     for to_send in due {
         let peer_hex = hex::encode(to_send.peer);
         let unsent = || {
@@ -130,14 +162,7 @@ fn send_due(data_dir: &Path) -> Result<(), String> {
             continue;
         }
         let name = sanitize_terminal_line(&contact.primary_label());
-        let target = match super::resolve_send_target(
-            data_dir,
-            &send_name(contact),
-            "",
-            "",
-            SEND_LISTEN,
-            super::CarrierChoice::Auto,
-        ) {
+        let target = match resolve(contact) {
             Ok(target) => target,
             Err(e) => {
                 unsent();
@@ -157,13 +182,7 @@ fn send_due(data_dir: &Path) -> Result<(), String> {
             let _noting = pair_init_lab::OwnIdNoteGuard::set(Box::new(move |mid: &[u8; 16]| {
                 let _ = picture::offer_sent(&dir, &peer, seq, mid, now_ms());
             }));
-            super::run_send(
-                data_dir,
-                &id,
-                &target,
-                &to_send.offer,
-                super::CarrierChoice::Auto,
-            )
+            send(&target, &to_send.offer)
         };
         match outcome {
             Ok(used) if to_send.handle.is_some() => println!(
@@ -180,10 +199,9 @@ fn send_due(data_dir: &Path) -> Result<(), String> {
                 super::ext::shown_outcome(&pair_init_lab::send_failure_line(&error))
             ),
             Err(error) => {
-                // No message was made for it: the friend is due again.
-                if !picture::offer_has_message(data_dir, &to_send.peer, to_send.seq) {
-                    unsent();
-                }
+                // No message was made for it (the stage's refusal among
+                // them): the friend is due again.
+                let _ = picture::offer_send_failed(data_dir, &to_send.peer, to_send.seq, &error);
                 println!(
                     "{name}: not sent: {}",
                     super::ext::shown_outcome(&pair_init_lab::send_failure_line(&error))
@@ -191,7 +209,6 @@ fn send_due(data_dir: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
 }
 
 /// `raven lab pictures`: my picture and how far it is, then one line for

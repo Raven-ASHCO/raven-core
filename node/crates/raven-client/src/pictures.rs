@@ -420,9 +420,10 @@ impl Inner {
                 own_id,
             );
             // A message that waits is the outbox's to finish; no message
-            // at all: the friend is due again.
-            if sent.is_err() && !picture::offer_has_message(&dir, &to_send.peer, to_send.seq) {
-                unsent();
+            // at all (the stage's refusal among them): the friend is due
+            // again.
+            if let Err(e) = &sent {
+                let _ = picture::offer_send_failed(&dir, &to_send.peer, to_send.seq, e);
             }
         }
         self.invalidate_history();

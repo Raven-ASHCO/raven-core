@@ -1160,6 +1160,30 @@ pub fn offer_unsent(data_dir: &Path, peer: &[u8; 32], seq: u64) -> Result<(), St
     })
 }
 
+/// The send of the offer `seq` for `peer` failed with `error`: when it
+/// made no message, the friend is due again ([`offer_unsent`]). A send
+/// that failed after its message was made is the outbox's to finish. The
+/// stage's refusal ([`crate::chat_history::is_not_a_friend_refusal`]: the
+/// contact stopped being a verified friend right before it) made none,
+/// although [`offer_sent`] was told the id first, as a send tells it
+/// before the stage write: until 2026-11-29 such an offer's record kept
+/// that id and stayed waiting, and a contact verified again before a look
+/// forgot them got no picture until it changed (review of the follow-up,
+/// L2).
+pub fn offer_send_failed(
+    data_dir: &Path,
+    peer: &[u8; 32],
+    seq: u64,
+    error: &str,
+) -> Result<(), StoreError> {
+    if crate::chat_history::is_not_a_friend_refusal(error)
+        || !offer_has_message(data_dir, peer, seq)
+    {
+        return offer_unsent(data_dir, peer, seq);
+    }
+    Ok(())
+}
+
 // ── Theirs ──────────────────────────────────────────────────────────────
 
 /// What became of a friend's profile offer.
@@ -1835,6 +1859,33 @@ mod tests {
         let fourth = pass(d, T0 + 3 + UNSENT_AGAIN_MS).unwrap();
         assert_eq!(fourth.len(), 1);
         assert_eq!(store::count(d), 1, "one row for one friend, never more");
+    }
+
+    /// The stage refused the offer (the contact stopped being a verified
+    /// friend right before it) after the send noted its id: no message was
+    /// made, and the friend is due again at the next look. A send that
+    /// failed once its message was made leaves it to that message.
+    #[test]
+    fn an_offer_the_stage_refused_after_its_id_was_noted_is_made_again() {
+        let Some(_live) = Live::on() else { return };
+        let home = profile(&[(FRIEND, true)]);
+        let d = home.path();
+        speaks(d, &FRIEND);
+        set_mine(d, &face(64), &small(), T0).unwrap();
+        let first = pass(d, T0).unwrap();
+        offer_sent(d, &FRIEND, first[0].seq, &[1u8; 16], T0).unwrap();
+        let refused = format!("NOT SENT: {}", crate::chat_history::NOT_A_FRIEND);
+        offer_send_failed(d, &FRIEND, first[0].seq, &refused).unwrap();
+        assert!(store::get(d, &first[0].handle.unwrap()).unwrap().is_none());
+        let second = pass(d, T0 + 1).unwrap();
+        assert_eq!(second.len(), 1, "due again at the next look");
+        offer_sent(d, &FRIEND, second[0].seq, &[2u8; 16], T0 + 1).unwrap();
+        offer_send_failed(d, &FRIEND, second[0].seq, "NOT SENT: the link closed").unwrap();
+        assert!(
+            pass(d, T0 + 2).unwrap().is_empty(),
+            "its message is on its way"
+        );
+        assert!(store::get(d, &second[0].handle.unwrap()).unwrap().is_some());
     }
 
     #[test]

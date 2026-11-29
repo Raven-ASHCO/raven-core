@@ -4768,14 +4768,26 @@ fn send_indexed_text(
                     || (binding.is_some() && !staged_for_retry.get())
                 {
                     if let Some((sid, digest, mid)) = binding {
-                        abandon_prepared_binding(
+                        match abandon_prepared_binding(
                             data_dir,
                             &mut store,
                             &peer_cert.device_ed_pub,
                             &sid,
                             &digest,
                             &mid,
-                        )?;
+                        ) {
+                            Ok(()) => {}
+                            // The stage refused a profile picture's offer
+                            // and wrote no history row, so marking one
+                            // failed fails after the row was dropped: the
+                            // refusal's own words are what the caller is
+                            // told (the picture pass reads them; review of
+                            // the follow-up, L2).
+                            Err(e)
+                                if raven_core::chat_history::is_not_a_friend_refusal(&detail)
+                                    && e.starts_with("chat history row missing") => {}
+                            Err(e) => return Err(e),
+                        }
                         // Nothing is queued: no record of it either.
                         let _ = clear_object_routes(data_dir, &[mid]);
                     }
@@ -9049,6 +9061,101 @@ mod send_path_tests {
             "the offer reached a contact no longer verified"
         );
         assert_eq!(rig.alice_pending(), 1, "the offer waits, held");
+    }
+
+    /// Alice's book with Bob, verified (`pinned`) or not.
+    fn book_with_bob(rig: &Rig, pinned: bool) {
+        let json = contacts_json(&rig.bob.public_key_bytes());
+        let json = if pinned {
+            json.replace(r#""pinned":false"#, r#""pinned":true"#)
+        } else {
+            json
+        };
+        std::fs::write(rig.a.path().join("contacts.json"), json).unwrap();
+    }
+
+    /// The look of `raven lab picture-send` for the verified friend Bob
+    /// (a session with him already): his offer, made at `now`.
+    fn picture_look_for_bob(rig: &Rig, now: u64) -> Vec<raven_core::attachment::picture::ToSend> {
+        use raven_core::attachment::{jpeg, peers, picture};
+        let a = rig.a.path();
+        book_with_bob(rig, true);
+        peers::note(a, &rig.bob.public_key_bytes(), true, now).unwrap();
+        picture::set_mine(a, &jpeg::flat(64, false), &jpeg::flat(32, false), now).unwrap();
+        picture::pass(a, now).unwrap()
+    }
+
+    /// `raven lab picture-send`'s sends (`picture_lab::send_offers`) of
+    /// `due`, each over the real send to the stand-in Bob, with `before`
+    /// run right before it (after the loop's own check). The errors the
+    /// sends gave back, and how many sends ran.
+    fn send_picture_offers(
+        rig: &Rig,
+        due: Vec<raven_core::attachment::picture::ToSend>,
+        before: &dyn Fn(),
+    ) -> (Vec<String>, usize) {
+        let contacts = super::super::load_contacts(rig.a.path()).unwrap();
+        let errors = std::cell::RefCell::new(Vec::new());
+        let sends = std::cell::Cell::new(0);
+        super::super::picture_lab::send_offers(
+            rig.a.path(),
+            due,
+            &contacts,
+            &|_| Ok(()),
+            &|_: &(), offer: &str| {
+                sends.set(sends.get() + 1);
+                before();
+                let sent = rig.send(offer);
+                if let Err(e) = &sent {
+                    errors.borrow_mut().push(e.clone());
+                }
+                sent.map(|()| DialRoute {
+                    carrier: rig.carrier,
+                    dial: rig.route.clone(),
+                })
+            },
+        );
+        (errors.into_inner(), sends.get())
+    }
+
+    /// Review of the follow-up, L2: Bob stops being a verified friend after
+    /// the loop's check, right before his offer's send, so the send notes
+    /// the offer's message id and the stage then refuses it. Nothing
+    /// reaches Bob, and the picture's record does not wait for a message
+    /// that was never made: verified again, Bob is due an offer at the next
+    /// look.
+    #[test]
+    fn a_picture_offer_the_stage_refused_leaves_the_friend_due_again() {
+        use raven_core::attachment::picture;
+        use raven_core::attachment_gate as gate;
+        gate::set_lab_attachments_for_this_thread(Some(true));
+        gate::set_lab_pictures_for_this_thread(Some(true));
+        let rig = Rig::new(0x8f);
+        rig.send("hello").unwrap();
+        let (a, bob) = (rig.a.path(), rig.bob.public_key_bytes());
+        let now = now_ms();
+        let due = picture_look_for_bob(&rig, now);
+        let seq = due.first().map(|d| d.seq);
+        let (errors, sends) = send_picture_offers(&rig, due, &|| book_with_bob(&rig, false));
+        let noted = seq.is_some_and(|seq| picture::offer_has_message(a, &bob, seq));
+        let inbox = rig.bob_inbox();
+        book_with_bob(&rig, true);
+        let again = picture::pass(a, now + 1).unwrap();
+        gate::set_lab_pictures_for_this_thread(None);
+        gate::set_lab_attachments_for_this_thread(None);
+        assert!(seq.is_some(), "the look made an offer for Bob");
+        assert_eq!((sends, errors.len()), (1, 1), "{errors:?}");
+        assert!(
+            raven_core::chat_history::is_not_a_friend_refusal(&errors[0]),
+            "{}",
+            errors[0]
+        );
+        assert!(
+            noted,
+            "the send noted the offer's id before the stage refused it"
+        );
+        assert!(!inbox.iter().any(|t| t.starts_with("RVNATT/")), "{inbox:?}");
+        assert_eq!(again.len(), 1, "Bob, verified again, is due an offer");
     }
 
     /// First contact: the PairInit itself is refused silently (the stranger case,
