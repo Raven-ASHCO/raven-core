@@ -313,7 +313,7 @@ JSON with unknown fields refused.
 ### 8.2 Sending an offer
 The offer is sealed like a chat message, and the outbound stage keeps its
 exact text for re-send (`core/lan_dispatch.rs:381-421`, `core/horizon.rs:903`,
-`core/chat_history.rs:2848-2850`). The history row never holds K. Every
+`core/chat_history.rs:2848-2850`). The sender's history row never holds K. Every
 history write goes through `persist_lan_chat_history`
 (`core/lan_dispatch.rs:232-255`), including the paths that write a staged
 body back: delivery (`core/outbox.rs:498-509, 567-571, 857-891`), failure,

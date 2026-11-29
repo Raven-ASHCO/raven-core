@@ -10,9 +10,10 @@
 //! the engine.
 //!
 //! - **The offer is never text.** A history row holds the offer's stored
-//!   form, which has no key. A row that holds one shows its caption as its
-//!   text and carries an `attachment` member. Nothing an app reads holds
-//!   text that starts with `RVNATT/`.
+//!   form, which has no key, or the offer as it came (with its key, for a
+//!   later build: one this build does not take up). A row that holds the
+//!   stored form shows its caption as its text and carries an `attachment`
+//!   member. Nothing an app reads holds text that starts with `RVNATT/`.
 //! - **A send keeps the stored form only.** `attachments.send` seals the
 //!   bytes, and the message goes through the same queue, keeping row and
 //!   worker as `messages.send`. The offer holds the attachment's key: it is
@@ -24,7 +25,9 @@
 //!   its attachment at once, and clearing a chat removes that chat's.
 //! - **On in release builds since 2026-11-28.** While the attachments gate
 //!   is shut (a debug build with `RAVEN_LAB_ATTACHMENTS=0`, or a security
-//!   notice) every operation but `attachments.can_send` answers
+//!   notice where advisories are on; nothing remote can close it in a
+//!   release build while advisories are off) every operation but
+//!   `attachments.can_send` answers
 //!   `NOT_AVAILABLE_YET`, and a row with an attachment says `needs_update`
 //!   with a line of plain words. So does a friend's voice note or file in a
 //!   release build, which keeps it as it came, and one that a debug build
@@ -1064,9 +1067,9 @@ impl Inner {
             book.forget();
             return;
         }
-        // Shut (a debug build's close switch, or a security notice holds
-        // attachments): each
-        // says its words, as a build without attachments shows it.
+        // Shut (a debug build's close switch, or a security notice where
+        // advisories are on; a release build has them off): each says its
+        // words, as a build without attachments shows it.
         if !attachment_gate::attachments_live() {
             for v in views.iter_mut() {
                 let Some(att) = v.attachment.as_mut() else {

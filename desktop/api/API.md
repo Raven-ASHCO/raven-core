@@ -316,7 +316,8 @@ A photo is one message and sealed bytes that never travel as a message
 (`protocol/RAVEN_ATTACHMENT_V1.md`). The engine makes the message and reads the bytes for the
 app; raven-node moves the bytes by itself. Voice messages and files will use the same operations.
 **On in release builds** since 2026-11-28 (`ATTACHMENTS_PRODUCTION_ENABLED = true`). While the
-gate is shut (a debug build with `RAVEN_LAB_ATTACHMENTS=0`, or a security notice)
+gate is shut (a debug build with `RAVEN_LAB_ATTACHMENTS=0`, or a security notice where advisories
+are on; nothing remote can close it in a release build while advisories are off)
 `attachments.can_send` answers `{photos: false, why}` and every other `attachments.*` op answers
 `NOT_AVAILABLE_YET`, so an app shows no attach button.
 
@@ -416,7 +417,8 @@ pictures gate needs the photo gate): a person sets **one** picture, and the frie
 - **A friend who is one no longer.** After `contacts.unverify`, `contacts.block` or the
   contact's removal their picture is absent from the row at the next look, and `picture.read`
   says `NOT_VERIFIED`. raven-node takes its bytes and its key off the device within seconds,
-  also with no app open, and what was kept of yours for them goes too. Verified again, they get
+  also with no app open, and what was kept of yours for them goes too (a copy their device
+  already has stays there). Verified again, they get
   your picture at the engine's next look, and theirs comes back once their Raven has heard that
   yours holds none (it sends a picture again for that reason at most once a day).
 - **Sending** needs no call: the engine sends while an app listens for events, at once after

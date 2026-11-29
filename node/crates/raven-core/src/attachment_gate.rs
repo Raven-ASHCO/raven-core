@@ -10,8 +10,12 @@
 //! keeps an offer and shows a line of words, [`crate::attachment::shown`])
 //! has no gate. A debug build closes it again with
 //! `RAVEN_LAB_ATTACHMENTS=0` ([`crate::pair_init::lab_gate`]); a release
-//! build reads no variable. A security notice can hold
-//! `feature/attachments` (close only).
+//! build reads no variable. A security notice could hold
+//! `feature/attachments` (close only), but only while the advisory gate is
+//! live ([`crate::suite_policy::hold_allows`]): that is a debug build with
+//! `RAVEN_LAB_ADVISORY=1` and `RAVEN_LAB_TEST_A=1`. Nothing remote can close
+//! the gates in a release build while advisories are off
+//! (`ADVISORY_PRODUCTION_ENABLED = false`).
 //!
 //! A release build takes, fetches, serves and makes photos and profile
 //! pictures only ([`kind_live`]): no app sends a voice note or a file yet,
@@ -25,11 +29,13 @@ pub const ATTACHMENTS_PRODUCTION_ENABLED: bool = true;
 pub const LAB_ATTACHMENTS: &str = "RAVEN_LAB_ATTACHMENTS";
 
 /// The refusal every attachment entry point gives while the gate is closed:
-/// since the 2026-11-28 switch-on only a debug build closes it, or a
-/// security notice.
+/// since the 2026-11-28 switch-on only a debug build closes it (its lab
+/// switch, or a security notice while advisories are on there).
 pub const ATTACHMENTS_HOLD: &str = "ATTACHMENTS_HOLD: photos, voice messages and files are \
-    closed in this process (a debug build with RAVEN_LAB_ATTACHMENTS=0, or a security notice); \
-    release builds have photos on (ATTACHMENTS_PRODUCTION_ENABLED=true)";
+    closed in this process (a debug build with RAVEN_LAB_ATTACHMENTS=0, or a security notice in \
+    a debug build with advisories on); release builds have photos on \
+    (ATTACHMENTS_PRODUCTION_ENABLED=true), and nothing remote can close them there while \
+    advisories are off";
 
 thread_local! {
     static ATTACHMENTS_LAB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -38,7 +44,8 @@ thread_local! {
 /// Attachments are live: the const (a release build follows it alone), or
 /// in a debug build this thread's override, else the const unless
 /// `RAVEN_LAB_ATTACHMENTS=0` closes it; unless a security notice holds
-/// `feature/attachments`.
+/// `feature/attachments`, which only a build with advisories on reads (a
+/// release build has them off).
 pub fn attachments_live() -> bool {
     let over = if cfg!(debug_assertions) {
         ATTACHMENTS_LAB.with(std::cell::Cell::get)
@@ -117,11 +124,13 @@ const _: () = assert!(ATTACHMENTS_PRODUCTION_ENABLED || !PROFILE_PICTURES_PRODUC
 pub const LAB_PROFILE_PICTURES: &str = "RAVEN_LAB_PROFILE_PICTURES";
 
 /// The refusal every profile picture entry point gives while the gate is
-/// closed: since the 2026-11-28 switch-on only a debug build closes it, or a
-/// security notice.
+/// closed: since the 2026-11-28 switch-on only a debug build closes it (its
+/// lab switches, or a security notice while advisories are on there).
 pub const PROFILE_PICTURES_HOLD: &str = "PROFILE_PICTURES_HOLD: profile pictures are closed in \
     this process (a debug build with RAVEN_LAB_PROFILE_PICTURES=0 or RAVEN_LAB_ATTACHMENTS=0, or \
-    a security notice); release builds have them on (PROFILE_PICTURES_PRODUCTION_ENABLED=true)";
+    a security notice in a debug build with advisories on); release builds have them on \
+    (PROFILE_PICTURES_PRODUCTION_ENABLED=true), and nothing remote can close them there while \
+    advisories are off";
 
 thread_local! {
     static PICTURES_LAB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -130,7 +139,9 @@ thread_local! {
 /// Profile pictures are live: attachments are ([`attachments_live`]), and
 /// the const (a release build follows it alone), or in a debug build this
 /// thread's override, else the const unless `RAVEN_LAB_PROFILE_PICTURES=0`
-/// closes it; unless a security notice holds `feature/profile-pictures`.
+/// closes it; unless a security notice holds `feature/profile-pictures`,
+/// which only a build with advisories on reads (a release build has them
+/// off).
 pub fn pictures_live() -> bool {
     let over = if cfg!(debug_assertions) {
         PICTURES_LAB.with(std::cell::Cell::get)

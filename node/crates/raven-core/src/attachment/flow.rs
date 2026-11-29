@@ -7,10 +7,12 @@
 //!   once the message exists ([`sent`]), or takes everything back when it
 //!   could not be made ([`discard`]).
 //! - **A friend's.** [`history_body`] is what the history write calls for
-//!   every body: an offer of a photo, a voice note or a file becomes its
-//!   stored form there (never the key), and, while attachments are live and
-//!   the sender is a verified friend who is not blocked ([`is_friend`]),
-//!   its row is kept so the chunks can come ([`keep_offer`]).
+//!   every body: while attachments are live, an offer of a photo, a voice
+//!   note or a file that this build takes, from a verified friend who is
+//!   not blocked ([`is_friend`]), becomes its stored form there (without
+//!   the key), and its row is kept so the chunks can come ([`keep_offer`]).
+//!   Any other, and one whose row finds no room now, stays as it came, its
+//!   key with it, inside the encrypted history.
 //!
 //! With the gate shut nothing here sends or keeps anything: a friend's
 //! offer stays as it came (phase 1a).
@@ -350,13 +352,15 @@ fn takes(offer: &Offer) -> bool {
 /// and its list words ("Photo"); `None` for everything else, which is kept
 /// as it is.
 ///
-/// An offer of mine is always stored so: a history row never holds a key.
-/// A friend's offer is while attachments are live, and then its row is
-/// kept too when the friend is verified; with the gate shut it stays as it
-/// came, for a later build to open (phase 1a), and so does one whose row
-/// has no room now (the store is full, or that friend's share of it). An
-/// error means the row could not be written now: the message is not
-/// answered and comes again.
+/// An offer of mine is always stored so: my rows never hold a key. A
+/// friend's offer is stored so, and gets its row, while attachments are
+/// live, when this build takes it ([`takes`]) and the friend is verified.
+/// Any other stays as it came, its key with it inside the encrypted
+/// history, for a later build to open (phase 1a): with the gate shut, of a
+/// kind or a size this build does not take, from a contact who is not a
+/// verified friend, and one whose row has no room now (the store is full,
+/// or that friend's share of it). An error means the row could not be
+/// written now: the message is not answered and comes again.
 pub fn history_body(
     data_dir: &Path,
     direction: &str,

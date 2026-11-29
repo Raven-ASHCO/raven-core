@@ -5,7 +5,7 @@
 | **Status** | Draft; on in release builds since 2026-11-28 (`ATTACHMENTS_PRODUCTION_ENABLED = true`), switched on after the field rounds W6 to W10; not independently reviewed. A release build takes, fetches and serves photos and profile pictures only: a voice note's or a file's offer stays as it came (§9). A debug build closes it with `RAVEN_LAB_ATTACHMENTS=0`. Phase 1a (§9) has no gate. |
 | **Design** | `docs/design/2026-11-attachments.md`; profile pictures: `docs/design/2026-11-profile-pictures.md` |
 | **Code** | `node/crates/raven-core/src/attachment/` (`blob.rs`, `offer.rs`, `shown.rs`, `store.rs`, `flow.rs`, `link.rs`, `exchange.rs`, `peers.rs`; profile pictures: `jpeg.rs`, `picture.rs`), `node/crates/raven-node/src/attachments.rs` |
-| **Feature id** | `feature/attachments`; profile pictures (§10): `feature/profile-pictures`, gate `PROFILE_PICTURES_PRODUCTION_ENABLED = true` since 2026-11-28 (a security notice can hold either; close only) |
+| **Feature id** | `feature/attachments`; profile pictures (§10): `feature/profile-pictures`, gate `PROFILE_PICTURES_PRODUCTION_ENABLED = true` since 2026-11-28 (a security notice could hold either, close only, where advisories are on: nothing remote can close them in a release build while advisories are off) |
 | **Not frozen** | Not in a release with the gate open. No test vectors yet (§12). |
 
 A photo, a voice note or a file is one sealed message, the **offer**, and a
@@ -114,15 +114,17 @@ and dropped.
 
 - The offer is sealed and sent like a chat message. The staged copy for a
   re-send holds the offer; the history row holds the stored form from its
-  first write. A history row never holds `K`.
+  first write. The sender's history row never holds `K`.
 - The sender keeps a row for the attachment: handle, message id, friend,
   `K`, `R`, the SHA-256 of the offer as it travels, the stored form, the
   state. The offer can be made again from that row, byte for byte.
 - **Receiving, attachments live.** An offer of a photo, a voice note or a
-  file is accepted and ACKed like chat. Its history row holds the stored
-  form. When the sender is a verified friend, the node also keeps a row
-  (with `K` and `R`), so the chunks can come. From anyone else no row is
-  kept: the attachment can never be fetched.
+  file is accepted and ACKed like chat. When the sender is a verified
+  friend and the build takes the offer (of a kind it takes, in a release
+  build a photo, and at most 1 MiB), its history row holds the stored form
+  and the node also keeps a row (with `K` and `R`), so the chunks can come.
+  Any other offer stays in the history as it came (§9), `K` with it: from
+  anyone else no row is kept, and the attachment can never be fetched.
 - **Room.** One friend's offers keep rows for at most 1,024 attachments, a
   quarter of the store. An offer that finds no room (that share is used up,
   or the store is full) is kept as it came, as in §9, and gets its row when
@@ -131,9 +133,10 @@ and dropped.
 - A copy of the same offer that comes again (a re-send after a lost ACK) is
   compared with the kept row's SHA-256, and by what a reader shows: only
   another offer under the same message id marks the row as a conflict.
-- Offers a phase 1a build kept as they came (§9) take the stored form when
-  a build with attachments live first starts; a verified friend's gets its
-  row then.
+- A verified friend's offers that the history kept as they came (§9, or
+  from before the friend was verified) take the stored form, and get their
+  rows, at the next start of a build that takes them; anyone else's stay
+  as they came.
 - An offer whose handle already belongs to another attachment keeps the
   first: nothing is replaced.
 
@@ -269,6 +272,8 @@ build sets it while the gate is shut; old nodes ignore it.
 - `attachments/<handle>/blob`: the sealed chunks as they travel (ciphertext
   under `K`), and `have`: one bit per chunk that is here.
 - `attachment_peers.json`: which friends' nodes showed bit 12, sealed.
+- The chat history (protected by the platform's key): an offer kept as it
+  came (§4, §9) holds `K`; the stored form does not.
 - `attachments_staging/`: a file an app wrote to be sent; sealed into a
   blob and deleted at once. It is the attachment as the app wrote it, not
   sealed: one that was never sent (the app ended in between) is removed

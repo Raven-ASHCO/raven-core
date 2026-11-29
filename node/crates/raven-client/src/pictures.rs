@@ -19,8 +19,10 @@
 //!
 //! On in release builds since 2026-11-28. While the gate is shut (a debug
 //! build with `RAVEN_LAB_PROFILE_PICTURES=0` or `RAVEN_LAB_ATTACHMENTS=0`,
-//! or a security notice) every operation answers NOT_AVAILABLE_YET, no row
-//! has a picture member, no event comes, and no file is read.
+//! or a security notice where advisories are on; nothing remote can close it
+//! in a release build while advisories are off) every operation answers
+//! NOT_AVAILABLE_YET, no row has a picture member, no event comes, and no
+//! file is read.
 
 use std::collections::HashMap;
 use std::path::Path;

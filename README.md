@@ -60,7 +60,8 @@ Website: https://raven-messager.com
     after the field rounds of November 2026, **not independently reviewed**): a photo of up to
     1 MiB travels sealed under a key of its own, its bytes only on the encrypted links between
     the two friends (the same network, the internet or Tor), never through a mail friend or over
-    Bluetooth; one profile picture, shown only to friends you verified
+    Bluetooth; one profile picture, shown only to friends you verified (a friend who already
+    got it keeps that copy if you later unverify or block them)
     ([RAVEN_ATTACHMENT_V1](protocol/RAVEN_ATTACHMENT_V1.md), a draft).
     Voice messages and files are not sent from the apps; a release build keeps a friend's as it
     came and shows a line that asks for an update.
