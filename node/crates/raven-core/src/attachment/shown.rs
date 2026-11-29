@@ -81,9 +81,12 @@ pub fn same_attachment(a: &str, b: &str) -> bool {
     matches!((stored_form(a), stored_form(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// The line a build that cannot open attachments shows for one a friend
-/// sent ("Max sent a photo. Update Raven to see it."). Plain words, no
-/// hyphens, dashes or apostrophes. A profile offer has no line.
+/// The line shown for a friend's attachment whose offer the history keeps
+/// as it came ("Max sent a photo. Update Raven to see it."): in a build
+/// that cannot open attachments, and in one that does not take this offer
+/// up (a voice note or a file in a release build, a sender not verified,
+/// no room for its row, more bytes than the exchange carries). Plain
+/// words, no hyphens, dashes or apostrophes. A profile offer has no line.
 pub fn update_words(kind: Kind, name: &str) -> String {
     let name = name.trim();
     let name = if name.is_empty() { "A friend" } else { name };
@@ -113,10 +116,14 @@ pub fn shown(body: &str, name: &str) -> Shown {
     if !offer::is_att_text(body.as_bytes()) {
         return Shown::Text;
     }
-    // The stored form of an attachment this build keeps (a history row
-    // never holds an offer of mine, nor a friend's once attachments are
-    // live): its list words. A reader that can show the attachment itself
-    // reads the row's stored form and the attachment store.
+    // The stored form of an attachment this build keeps (every offer of
+    // mine, and a friend's that it took up): its list words. A reader that
+    // can show the attachment itself reads the row's stored form and the
+    // attachment store. A friend's offer kept as it came (the gate shut, a
+    // sender not verified, no room for its row, a kind this build does not
+    // take, such as a voice note or a file in a release build, or more
+    // bytes than the exchange carries) is the whole offer, key and all, and
+    // shows the line of `update_words`.
     if let Some(stored) = offer::parse_ref(body.as_bytes()) {
         return stored.list_words().map_or(Shown::Hidden, Shown::Words);
     }
