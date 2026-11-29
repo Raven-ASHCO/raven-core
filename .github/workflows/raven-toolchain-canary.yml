@@ -3,7 +3,8 @@
 #    early when a new stable rustc / clippy would break them.
 #  * reliability-matrix: the looped software-path matrix behind the checklist's
 #    reliability claims (scripts/reliability_matrix_20.sh), one iteration.
-#  * fuzz: short cargo-fuzz campaign over every node/fuzz target (nightly).
+#  * fuzz: short cargo-fuzz campaign over every node/fuzz target (nightly),
+#    the targets split over three jobs so each ends within its timeout.
 name: Raven Toolchain Canary
 
 on:
@@ -81,10 +82,22 @@ jobs:
             !node/proof_artifacts/LATEST_RELIABILITY
           if-no-files-found: warn
 
+  # Every target fuzzed for 2 minutes. One job took them one after the
+  # other: 33 targets of 120 s each are 66 minutes against its 60 (review of
+  # the follow-up, L5), so the last ones were never fuzzed. Now each of three
+  # jobs takes every third target of `cargo fuzz list` (the first job the
+  # 1st, 4th, 7th, ...): together they fuzz every target, once. A job whose
+  # share would take more than 40 minutes of fuzzing (the rest of its hour
+  # goes to the install and the builds) fails before it fuzzes anything and
+  # says so: add a part to the matrix and to PARTS.
   fuzz:
-    name: cargo-fuzz short campaign
+    name: cargo-fuzz short campaign (part ${{ matrix.part }} of 3)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     defaults:
       run:
         working-directory: node/fuzz
@@ -95,17 +108,38 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Fuzz every target for 2 minutes
+      - name: Fuzz this part's targets for 2 minutes each
+        env:
+          PART: ${{ matrix.part }}
+          PARTS: "3"
+          SECONDS_EACH: "120"
+          FUZZ_BUDGET_SECONDS: "2400"
         run: |
           set -euo pipefail
-          for target in $(cargo fuzz list); do
+          all=()
+          while IFS= read -r target; do
+            [ -n "$target" ] && all+=("$target")
+          done < <(cargo fuzz list)
+          [ "${#all[@]}" -gt 0 ] || { echo "cargo fuzz list named no target" >&2; exit 1; }
+          mine=()
+          for i in "${!all[@]}"; do
+            if [ $((i % PARTS + 1)) -eq "$PART" ]; then
+              mine+=("${all[$i]}")
+            fi
+          done
+          echo "part $PART of $PARTS: ${#mine[@]} of ${#all[@]} targets, $SECONDS_EACH s each"
+          if [ $((${#mine[@]} * SECONDS_EACH)) -gt "$FUZZ_BUDGET_SECONDS" ]; then
+            echo "part $PART: ${#mine[@]} targets of $SECONDS_EACH s are over its $FUZZ_BUDGET_SECONDS s: add a part" >&2
+            exit 1
+          fi
+          for target in "${mine[@]}"; do
             echo "=== $target ==="
-            cargo fuzz run "$target" -- -max_total_time=120 -rss_limit_mb=2048
+            cargo fuzz run "$target" -- -max_total_time="$SECONDS_EACH" -rss_limit_mb=2048
           done
       - name: Upload crash reproducers
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fuzz-artifacts
+          name: fuzz-artifacts-part-${{ matrix.part }}
           path: node/fuzz/artifacts/
           if-no-files-found: ignore
