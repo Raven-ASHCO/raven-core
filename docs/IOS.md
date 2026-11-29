@@ -482,16 +482,18 @@ otherwise when it next opens or refreshes, provided a friend holds its mail.
 Between two phones with no always-on friend, a message waits on the sender's
 phone until both apps are open at the same time.
 
-### 8.1 Keep watch (lab): what the VPN slot gives
+### 8.1 Keep watch: what the VPN slot gives
 
-A fourth way is being measured, not built: a packet tunnel extension that
-carries no traffic and stays in iOS's VPN slot, where a node could keep
-listening while the app is closed. The iPhone app's lab build has that
-tunnel (it reads and writes no packet), and it keeps a diary of what iOS
-lets its process do: how much of the time it runs while the iPhone is
-locked, how much memory it may take, what the battery does.
+A fourth way, Keep watch: a packet tunnel extension that carries no traffic
+and stays in iOS's VPN slot, where the profile's node keeps listening while
+the app is closed (8.2). The tunnel is the iPhone app's (it reads and writes
+no packet); the engine's part is in builds for iOS, release builds included
+since 2026-11-28 (the profile's move, 8.2). The app's lab builds measured
+there what iOS lets the tunnel's process do: how much of the time it runs
+while the iPhone is locked, how much memory it may take, what the battery
+does.
 
-Before the node moves in, Tor is measured there alone. Debug builds of the
+Before the node moved in, Tor was measured there alone. Debug builds of the
 engine with Tor in process have one more C function for it,
 `raven_watch_probe` (raven-client `src/watch_probe.rs`, raven-node
 `src/onion/watch_probe.rs`). It runs the same in-process Tor helper as the
@@ -507,7 +509,7 @@ starts another. Its answer holds numbers and the helper's fixed words,
 never an address. Release builds, and builds without Tor in process, answer
 that it is not there.
 
-### 8.2 Keep watch with the node (the engine's part built)
+### 8.2 Keep watch with the node (on in release builds since 2026-11-28)
 
 With Keep watch on, the profile's one node runs in the tunnel's process all
 the time, and the app is its client, as a desktop app is the client of the
@@ -646,17 +648,30 @@ What the engine does for it:
   written in the group and read from there. The tunnel cannot read the app's items outside the
   group at all: moving them is the profile move (below), before the
   tunnel opens such a profile.
+- **The profile's move** (the op `profile.move`, and `raven_profile_move`
+  for a step at the app's launch, before its first `raven_call`; raven-core
+  `profile_move`): the profile's folder into the same place below the app
+  group's folder (it binds alike there, section 4), its keychain items into
+  the shared access group, the old copy kept until `finish`, and the way
+  back (`back`), each step run again after a stop. An engine chooses its
+  mode once per process, so the app moves the profile, or takes it back, at
+  a launch. Builds for iOS have it, release builds included since
+  2026-11-28 (`KEEP_WATCH_PRODUCTION_ENABLED = true`, the owner's decision
+  after the lab rounds of November 2026 on two iPhones; not independently
+  reviewed). A debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`: every
+  step, the way back and `look` included, then answers `NOT_AVAILABLE_YET`
+  with `KEEP_WATCH_HOLD`. Every other build answers `NOT_AVAILABLE_YET`. No
+  security notice can hold it: it has no feature id (one notice names at
+  most 64 ids, and the registry has 64). A profile with a Raven passphrase
+  is not moved yet. The engine has no erase of its own (`privacy.erase` is
+  the CLI's): nothing here erases a moved profile, or the items it left
+  outside the group before `finish`.
 
-The iPhone app's lab build runs this on a device: the tunnel's node on a
-lab profile in the group's folder, and the app as its client when a lab
-switch says so (section 10). Not built yet, in this order: turning Keep
-watch on or off while the app runs (an engine chooses its mode once per
-process today, so the app would have to stop its own node and then connect
-over the file, and the other way round); moving a profile into the app
-group (its keys into the shared group, the profile binding of section 4
-for a path in the group, the old profile kept until the move is proven; an
-erase must then reach the items left outside the group too); a notice from
-the tunnel when a message comes; the Keep watch page. The send notes of the
+The iPhone app's lab builds (debug) ran this on two iPhones: the tunnel's
+node on a profile in the group's folder and the app as its client (section
+10), and trial profiles moved into the group's folder and back. No release
+build has run it on a device yet. The tunnel's notice when a message comes and
+the Keep watch page are the app's. The send notes of the
 app's engine go into the profile's service log beside the tunnel's lines,
 as `raven-client send: contact #tag (the app's tag), ...` (its tags are its
 own, not the tunnel's; the file is opened for each note, so the app holds
@@ -794,7 +809,8 @@ Open decisions:
 2. **The iOS profile binding** (section 4) changes what an iOS profile's
    keys and sealed files are bound to; a review of it before the first
    release.
-3. **Keep watch at review** (section 8.2). An app with a VPN must come from
+3. **Keep watch at review** (section 8.2; the profile's move is on in
+   release builds since 2026-11-28). An app with a VPN must come from
    an organization's developer account (App Review guideline 5.4), and
    Apple writes that a packet tunnel is for a VPN's traffic (TN3120), while
    Keep watch runs Raven's node there and carries no traffic. TestFlight

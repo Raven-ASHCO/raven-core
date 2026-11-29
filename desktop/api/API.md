@@ -537,7 +537,7 @@ version is too old for the Tor network; update Raven"); the node and the app kee
 Architecture, lifecycle and limits:
 [`docs/IOS.md`](../../docs/IOS.md).
 
-**Keep watch (iOS, lab).** The node can run in the app's tunnel instead, and the app's engine is
+**Keep watch (iOS).** The node can run in the app's tunnel instead, and the app's engine is
 then its client over the profile's socket file (docs/IOS.md section 8.2). The tunnel's engine
 runs with `RAVEN_NODE_SERVES_SOCKET=1` (its node answers on the socket file as well as in
 process); the app's with `RAVEN_NODE_MODE=external` (no node in its process). In that engine
@@ -572,6 +572,17 @@ engine's own network kind (typing warm-ups read it). `mail.check` answers `NOT_A
 keychain items in the access group the two programs share; a key that is only ever added (the
 identity's seed, the chat history's key) and that the program keeps outside that group is never
 added again inside it (the add is refused as a duplicate).
+`profile.move {step, to, group}` moves this engine's profile into the same place below the app
+group's folder (`to`) and its keychain items into the access group `group`, and takes it back:
+`step` is `state`, `move`, `finish` (removes the old copy), `undo`, `back` (the way back) or
+`look`. The answer is `{stage, files, bytes, keys_copied, keys_already, keys_removed, one_step}`
+(no path, key or group). While a step runs, and once the profile left its old place, every op but
+`profile.move` and `app.info` is refused with `PROFILE_UNREADABLE`; the tunnel's client never moves
+the profile. The app runs each step at its launch through the C entry `raven_profile_move`, before
+its first `raven_call`. Builds for iOS only, release builds included since 2026-11-28
+(`KEEP_WATCH_PRODUCTION_ENABLED`); a debug build closes it with `RAVEN_LAB_KEEP_WATCH=0`, and every
+step then answers `NOT_AVAILABLE_YET` with `KEEP_WATCH_HOLD`; every other build answers
+`NOT_AVAILABLE_YET`.
 
 ### Warm-ups (Tor, lab)
 
