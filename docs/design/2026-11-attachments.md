@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| **Status** | Architecture, third draft. The owner confirmed all ten decisions of §23 on 2026-11-05. Nothing is built yet. Not normative: the wire spec and the custody amendment it calls for (§22) do not exist yet. It changes no frozen byte. |
+| **Status** | Architecture, third draft. The owner confirmed all ten decisions of §23 on 2026-11-05. Phase 1a and phase 1b (up to 1 MiB) are built (§26); photos are on in release builds since 2026-11-28 (the owner's decision after the field rounds W6 to W10, not independently reviewed), and a release build keeps a friend's voice note or file as it came. Not normative: the wire spec is `protocol/RAVEN_ATTACHMENT_V1.md` (a draft); the custody amendment it calls for (§22) does not exist yet. It changes no frozen byte. |
 | **Review** | Two independent reads of the code on 2026-11-05. The first found 17 problems in the first draft (chunks sent as messages, mail friends, groups, link limits, storage, several numbers); the second found 13 in the second draft. This draft fixes all 30; §25 lists each one. |
 | **Requested** | By the owner, 2026-11-05: photos, voice notes and files, over Tor, and fast. "Only the architecture." |
-| **Gates (new)** | `ATTACHMENTS_PRODUCTION_ENABLED = false` (offers and live chunks up to 1 MiB, §9); `ATTACHMENT_CUSTODY_PRODUCTION_ENABLED = false` (mail friends hold chunks, §12; asserts the first and `FRIEND_CUSTODY_PRODUCTION_ENABLED` at compile time); `ATTACHMENT_EXCHANGE_PRODUCTION_ENABLED = false` (transfer links up to 64 MB, §10; asserts the first). Lab switches `RAVEN_LAB_ATTACHMENTS=1`, `RAVEN_LAB_ATTACHMENT_CUSTODY=1` and `RAVEN_LAB_ATTACHMENT_EXCHANGE=1` with `RAVEN_LAB_TEST_A=1`, debug builds only. |
+| **Gates (new)** | `ATTACHMENTS_PRODUCTION_ENABLED = true` since 2026-11-28 (offers and live chunks up to 1 MiB, §9; a debug build closes it with `RAVEN_LAB_ATTACHMENTS=0`), the only one of the three in the code; `ATTACHMENT_CUSTODY_PRODUCTION_ENABLED = false` (mail friends hold chunks, §12; asserts the first and `FRIEND_CUSTODY_PRODUCTION_ENABLED` at compile time); `ATTACHMENT_EXCHANGE_PRODUCTION_ENABLED = false` (transfer links up to 64 MB, §10; asserts the first). Lab switches `RAVEN_LAB_ATTACHMENTS=1`, `RAVEN_LAB_ATTACHMENT_CUSTODY=1` and `RAVEN_LAB_ATTACHMENT_EXCHANGE=1` with `RAVEN_LAB_TEST_A=1`, debug builds only. |
 | **Wire (to write)** | `protocol/RAVEN_ATTACHMENT_V1.md`: the blob, the `RVNATT/1` offer and its stored form, the `RAX1` link frames, link caps bits 12 and 13. An amendment to `protocol/RAVEN_FRIEND_CUSTODY_V1.md`: RFC1 ops 0x09 to 0x0B for chunk objects, under its existing op registry. |
 | **Builds on** | RRB1's chunk tree and audit paths, RUP1's frame rules and download order, `RVNGRP/1` messages exactly as they are, RFC1 friend custody (mail friends), the outbox and the long horizon. |
 | **Owner constraints** | No Raven server (D1). Everything private and encrypted: nothing a third party can read, no address in anything copied around. No new crate or package without approval. Plain words in the apps. |
@@ -1045,8 +1045,11 @@ On the branch `feature/attachments-phase1`, on top of the 3.1 fix line:
   with `RVNATT/`. No gate: this step only stops a frame from showing as
   text.
 
-- **The gate** of phase 1b (§22): `ATTACHMENTS_PRODUCTION_ENABLED`, false,
-  with its lab switch and its feature id `feature/attachments`.
+- **The gate** of phase 1b (§22): `ATTACHMENTS_PRODUCTION_ENABLED`, false
+  when this was built and `true` since 2026-11-28, with its lab switch (a
+  close switch since then) and its feature id `feature/attachments`. A
+  release build takes, fetches and serves photos and profile pictures only:
+  a friend's voice note or file stays as it came, as phase 1a keeps it.
 - **The store** (§14), with one difference from this design: a sealed row
   of its own per attachment (`attachment_rows/<handle>.row`) in place of
   one SQLite file, beside the blob folder `attachments/<handle>/` (`blob`,
@@ -1103,7 +1106,8 @@ release build to open the gate. What it did find, and what changed:
 | Hex copies of the key in a row and in an offer's fields were freed as they were | Wiped when dropped |
 | A staged photo (not sealed) stayed an hour when the app ended before sending | Removed when the engine next stages, and by the sweep after 10 minutes |
 
-Left open, to be decided before the gate opens in a release:
+Left open, to be decided before the gate opens in a release (it opened in
+release builds on 2026-11-28 with each still open):
 
 - **Rows in a profile that is not sealed.** There a row is a plain file with
   `K`, as that profile's other files are plain, while the chat history is

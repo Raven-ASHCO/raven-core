@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| **Status** | Design, first draft, built on the owner's five decisions of 2026-11-06 (§24.1). Version 1, one picture, is built in the core and the terminal's lab commands behind its gate (§28, 2026-11-16); the rest is design. Not normative: the wire text belongs in `protocol/RAVEN_ATTACHMENT_V1.md`, which is not written yet. It changes no frozen byte. |
+| **Status** | Design, first draft, built on the owner's five decisions of 2026-11-06 (§24.1). Version 1, one picture, is built in the core, the engine and the terminal's lab commands behind its gate (§28, 2026-11-16), on in release builds since 2026-11-28 (the owner's decision after the field rounds W7, W8 and W10, not independently reviewed); the rest is design. Not normative: the wire text is `protocol/RAVEN_ATTACHMENT_V1.md` §10 (a draft). It changes no frozen byte. |
 | **Review** | On 2026-11-06: checked against the code while writing (14 findings), then a skeptical read of the whole draft and of the attachments doc (16 more). §27 lists each finding and its fix. |
 | **Requested** | By the owner, 2026-11-06: profile pictures that only verified friends see, a face for each circle, and a picture taken when friends meet. Design only. |
-| **Gate (new)** | `PROFILE_PICTURES_PRODUCTION_ENABLED = false`. It asserts `ATTACHMENTS_PRODUCTION_ENABLED` at compile time. Lab switch `RAVEN_LAB_PROFILE_PICTURES=1` with `RAVEN_LAB_TEST_A=1`, debug builds only. |
+| **Gate (new)** | `PROFILE_PICTURES_PRODUCTION_ENABLED = true` since 2026-11-28 (`false` before). It asserts `ATTACHMENTS_PRODUCTION_ENABLED` at compile time. A debug build closes it with `RAVEN_LAB_PROFILE_PICTURES=0` (or `RAVEN_LAB_ATTACHMENTS=0`); before 2026-11-28 the lab switch opened it with `RAVEN_LAB_TEST_A=1`. |
 | **Wire (to write)** | A section of `protocol/RAVEN_ATTACHMENT_V1.md`: the `profile` kind of `RVNATT/1 offer`, its empty form, the `seq` and `held` fields, and the picture as one chunk. No new frame, link frame, caps bit or custody op. |
 | **Builds on** | `docs/design/2026-11-attachments.md`, which the owner approved on 2026-11-05: the offer, the blob, RAX1, mail friends, `attachments.sqlite` and phases 1a to 1c. The outbox, the group copy rules and the chat controls, as they are. |
 | **Owner constraints** | No Raven server. Only verified friends. Never in a card, on the Lock Screen, in a notice or in an iPhone backup. No new crate or package. Plain words in the apps. |
@@ -1248,7 +1248,8 @@ without the two extras of §24.1. Built on 2026-11-16 in raven-core
 (`attachment::jpeg`, `attachment::picture`), in the engine the apps call
 (raven-client `src/pictures.rs`) and as lab commands of the terminal app
 (`raven lab picture-set`, `picture-clear`, `picture-send`, `pictures`,
-`picture-save`), behind `PROFILE_PICTURES_PRODUCTION_ENABLED` (false). The
+`picture-save`), behind `PROFILE_PICTURES_PRODUCTION_ENABLED` (false then,
+`true` since 2026-11-28; the lab commands run in debug builds only). The
 wire text is `protocol/RAVEN_ATTACHMENT_V1.md` §10.
 
 | This design | Version 1 |
@@ -1260,7 +1261,7 @@ wire text is `protocol/RAVEN_ATTACHMENT_V1.md` §10.
 | The offer, `seq`, `held`, the empty form (§9) | As written (the codec is phase 1a's) |
 | The profile pass in raven-node, on each outbox scan (§10.1) | The same look, `attachment::picture::pass`, taken by whoever sends: an app's engine while it runs, or `raven lab picture-send`. raven-node makes no offer by itself, so a friend verified while no app runs gets the picture when one next runs |
 | A friend already verified when the store is new gets nothing before a choice; one verified later gets an offer, the empty form too (§10.1 step 2) | As written: the store's first look notes who is verified, and a later friend is due an offer that carries `held` |
-| Parked like a group copy, friends who are away at random times within an hour (§10.2) | Sent as a message of the user's is, at once. A change is one burst of messages that a watcher of the network could count; §19.2 leaned on the spread. Open before the gate opens |
+| Parked like a group copy, friends who are away at random times within an hour (§10.2) | Sent as a message of the user's is, at once. A change is one burst of messages that a watcher of the network could count; §19.2 leaned on the spread. Open before the gate opens (it opened in release builds on 2026-11-28 with this still open) |
 | A newer offer stops the one still waiting (§10.2) | Both may arrive, and the higher `seq` wins. The older one's row is gone, so its chunk is never served |
 | Repair by `held` (§9.4) | As written, and only for an offer of the friend's that came after mine was made: what a friend held before it had my newest asks for nothing. Found in the first run between two nodes, where an older offer made a picture go twice |
 | An offer before the receiver verified the sender: kept hidden with its chunk for 7 days (§11.4) | The offer is kept as phase 1a keeps it (one hidden history row, the newest). It is taken up, and its chunk pulled, once the words match. So nothing but that one message is taken from a contact that is not verified |
@@ -1273,6 +1274,7 @@ wire text is `protocol/RAVEN_ATTACHMENT_V1.md` §10.
 | The app API `faces.*`, `pictures.*` (§17) | `picture.mine`, `picture.set`, `picture.clear`, `picture.read`, the members `picture` and `my_picture` of a friend's row and the events `picture` and `picture_mine` (`desktop/api/API.md`, "Your picture"; raven-client `src/pictures.rs`) |
 | Changing a face 3 times a day, 4 offers a friend a day (§21) | A picture can be set 3 times a day. Removing it is never refused and uses up none: taking a picture away must always work (the builder of the iPhone screens pointed at this). So a friend may be offered 7 in a day |
 | Group authors (§13) | Follows from the contact row: an app shows a verified friend's picture beside their group message |
+| A contact no longer verified, or blocked (§7) | Their picture and what was sent to them are forgotten at the next look (raven-node's every few seconds, or the engine's), and an offer of mine still waiting in the outbox for them is withdrawn first (given up as cancelled, never written again); no new one is made. A picture already with them is not taken back |
 
 Tried between two nodes on one computer (throwaway profiles, the same
 network way): a picture an encoder wrote with an Exif block arrived as the
