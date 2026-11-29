@@ -112,7 +112,7 @@ Website: https://raven-messager.com
 What backs the claims above, and what does not exist yet:
 
 - [docs/EVIDENCE.md](docs/EVIDENCE.md): what is tested and how (test counts per crate, shared test
-  vectors checked by Rust and a Python reference, 30 fuzz targets, CI), and a "not done yet" list.
+  vectors checked by Rust and a Python reference, 33 fuzz targets, CI), and a "not done yet" list.
 - [docs/FIELD_TEST_2026_10.md](docs/FIELD_TEST_2026_10.md): three computers on a home network and a
   phone hotspot, debug builds with lab features on. What worked, what failed, what is open.
 - [docs/HOW_RAVEN_CONNECTS.md](docs/HOW_RAVEN_CONNECTS.md): finding someone with no directory, NAT,

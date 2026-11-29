@@ -7,7 +7,7 @@ together with the [threat model](THREAT_MODEL.md), the
 [roadmap](ROADMAP.md).
 
 Short version: there are many automated tests, shared test vectors checked by two independent
-implementations, 30 fuzz targets, CI on three operating systems, one small field test on three
+implementations, 33 fuzz targets, CI on three operating systems, one small field test on three
 real computers, and an internal review (October 2026) whose fixes are in version 0.1.0 and later, except one
 taken back so that a contact added back is reached again at once ([THREAT_MODEL.md](THREAT_MODEL.md)
 §3.7a, limit 8).
