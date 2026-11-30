@@ -785,8 +785,9 @@ fn check_caption(caption: &str) -> Result<(), ApiError> {
 }
 
 /// A staged file that goes when this does: whatever became of the send, the
-/// photo's own bytes do not stay in the staging folder.
-struct Staged(PathBuf);
+/// photo's own bytes do not stay in the staging folder. Made only for a
+/// file of the staging folder ([`Inner::staged_for`]).
+pub(crate) struct Staged(PathBuf);
 
 impl Drop for Staged {
     fn drop(&mut self) {
@@ -1387,11 +1388,37 @@ impl Inner {
         }
     }
 
+    /// The guard over the file that `attachments.send` (`op`) names in
+    /// `args`: the engine holds it over the whole call (engine.rs
+    /// `dispatch`), so the file goes when the call ends, in every outcome, a
+    /// refusal before the send runs included (Lock v2, a profile that does
+    /// not open, the gate, no identity). Only a file of this profile's
+    /// staging folder (one `attachments.stage` gave), never another path an
+    /// app names. It needs nothing but the profile's folder: no gate, no
+    /// key, no identity, which a refused send may lack. `None` for any other
+    /// op and for a path that is not staged.
+    pub(crate) fn staged_for(&self, op: &str, args: &Args) -> Option<Staged> {
+        if op != "attachments.send" {
+            return None;
+        }
+        let dir = self.data_dir().ok()?;
+        let path = PathBuf::from(args.str("path").ok()?);
+        // Made only once the path is known to be staged (never with
+        // `then_some`: a guard made and dropped at once deletes its path).
+        if store::is_staged(dir, &path) {
+            Some(Staged(path))
+        } else {
+            None
+        }
+    }
+
     /// `attachments.send {address, path, kind: "photo", mime?, caption?,
     /// preview_b64, width, height}`: `{"message": ...}`, the new row with
     /// its attachment, at once. The staged file `path` is sealed into the
-    /// attachment store and deleted, whatever comes next; the message that
-    /// carries the offer goes as `messages.send` sends one.
+    /// attachment store and deleted, whatever comes next, also when the send
+    /// is refused: the engine holds its guard from before any refusal
+    /// ([`Inner::staged_for`]). The message that carries the offer goes as
+    /// `messages.send` sends one.
     pub(crate) fn attachments_send(&self, args: &Args) -> OpResult {
         gate()?;
         self.identity()?;
@@ -1404,7 +1431,6 @@ impl Inner {
                 "\"path\" is not a file attachments.stage gave",
             ));
         }
-        let _staged = Staged(path.clone());
         if args.has("group") {
             return Err(ApiError::new(
                 code::NOT_AVAILABLE_YET,
@@ -2099,6 +2125,172 @@ mod tests {
             call("attachments.can_send", json!({}))["error"]["code"],
             code::BAD_REQUEST
         );
+    }
+
+    /// A photo in the profile `dir`, staged as an app stages one: a file
+    /// `attachments.stage` gives, with the JPEG written into it.
+    fn staged_photo(dir: &Path) -> PathBuf {
+        let path = store::stage(dir, "photo.jpg").unwrap();
+        std::fs::write(&path, jpeg(5_000)).unwrap();
+        path
+    }
+
+    /// `attachments.send` of `path` through the engine, as an app calls
+    /// it, refused: the error's code and the answer.
+    fn send_refused(inner: &Inner, path: &Path) -> (String, Value) {
+        let args = json!({
+            "address": "rvn1max", "path": path.to_str().unwrap(), "kind": "photo",
+            "mime": "image/jpeg", "preview_b64": BASE64.encode([0xFF, 0xD8, 0xFF]),
+            "width": 800, "height": 600,
+        });
+        let answer =
+            inner.handle(&json!({"v": 1, "op": "attachments.send", "args": args}).to_string());
+        assert_eq!(answer["ok"], false, "{answer}");
+        (answer["error"]["code"].as_str().unwrap().to_owned(), answer)
+    }
+
+    /// Lock v2 holds the profile: `attachments.send` is refused before the
+    /// send runs (only the lock's own ops run then), and the photo the app
+    /// staged goes all the same. It stayed, as the app wrote it, until the
+    /// next stage (the Linux app's review, L3).
+    #[test]
+    fn a_send_refused_while_locked_leaves_no_staged_photo() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(home.path().to_path_buf()));
+        let path = staged_photo(home.path());
+        inner.hold_locked_for_test();
+        let (got, answer) = send_refused(&inner, &path);
+        assert_eq!(got, code::PROFILE_LOCKED, "{answer}");
+        assert!(!path.exists(), "the staged photo stayed while locked");
+    }
+
+    /// The gate shut after the photo was staged (a debug build's switch or a
+    /// security notice there): refused, and the photo goes.
+    #[test]
+    fn a_send_refused_by_the_gate_leaves_no_staged_photo() {
+        let Some(_gate) = Gate::shut() else { return };
+        let home = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(home.path().to_path_buf()));
+        let path = staged_photo(home.path());
+        let (got, answer) = send_refused(&inner, &path);
+        assert_eq!(got, code::NOT_AVAILABLE_YET, "{answer}");
+        assert!(!path.exists(), "the staged photo stayed behind the gate");
+    }
+
+    /// No identity to send with: refused, and the photo goes. Here a
+    /// profile with files and no identity, which the identity store
+    /// refuses to read (`PROFILE_UNREADABLE`); a keychain that does not give
+    /// the identity is refused at the same step.
+    #[test]
+    fn a_send_refused_for_want_of_an_identity_leaves_no_staged_photo() {
+        let Some(_gate) = Gate::open() else { return };
+        let home = tempfile::tempdir().unwrap();
+        let inner = Inner::new(Ok(home.path().to_path_buf()));
+        let path = staged_photo(home.path());
+        let (got, answer) = send_refused(&inner, &path);
+        assert_eq!(got, code::PROFILE_UNREADABLE, "{answer}");
+        assert!(
+            !path.exists(),
+            "the staged photo stayed without an identity"
+        );
+    }
+
+    /// Paths an app could name that `attachments.stage` did not give, in
+    /// and around the profile `dir` (and in `elsewhere`), each holding the
+    /// same bytes: a file elsewhere, a file of the profile, a way out of
+    /// the staging folder to it, a file one folder deeper, another
+    /// profile's staged file, and a link in the staging folder.
+    fn not_staged(dir: &Path, elsewhere: &Path) -> Vec<PathBuf> {
+        let staging = dir.join(store::STAGING_DIR);
+        std::fs::create_dir_all(staging.join("deeper")).unwrap();
+        let outside = elsewhere.join("photo.jpg");
+        let own = dir.join("kept.jpg");
+        let deeper = staging.join("deeper").join("photo.jpg");
+        for file in [&outside, &own, &deeper] {
+            std::fs::write(file, jpeg(2_000)).unwrap();
+        }
+        let another = elsewhere.join("another profile");
+        std::fs::create_dir_all(&another).unwrap();
+        let theirs = staged_photo(&another);
+        std::fs::write(&theirs, jpeg(2_000)).unwrap();
+        let link = staging.join("link.jpg");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut paths = vec![
+            outside,
+            own,
+            staging.join("..").join("kept.jpg"),
+            deeper,
+            theirs,
+        ];
+        // A system without links has none to name.
+        if link.exists() {
+            paths.push(link);
+        }
+        paths
+    }
+
+    /// Only a file `attachments.stage` gave is ever deleted: whatever else
+    /// an app names stays as it is, whether the send is refused before it
+    /// runs (Lock v2), for want of an identity, or (a debug build) at the
+    /// gate.
+    #[test]
+    fn a_path_that_is_not_staged_is_never_deleted() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let refused = |way: &str, locked: bool, want: &str| {
+            let home = tempfile::tempdir().unwrap();
+            let inner = Inner::new(Ok(home.path().to_path_buf()));
+            if locked {
+                inner.hold_locked_for_test();
+            }
+            for path in not_staged(home.path(), elsewhere.path()) {
+                let (got, answer) = send_refused(&inner, &path);
+                assert_eq!(got, want, "{way}: {path:?}: {answer}");
+                assert!(
+                    std::fs::symlink_metadata(&path).is_ok(),
+                    "{way}: {path:?} was deleted"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), jpeg(2_000), "{way}");
+            }
+        };
+        refused("locked", true, code::PROFILE_LOCKED);
+        if let Some(_gate) = Gate::open() {
+            refused("no identity", false, code::PROFILE_UNREADABLE);
+        }
+        if let Some(_gate) = Gate::shut() {
+            refused("the gate", false, code::NOT_AVAILABLE_YET);
+        }
+    }
+
+    /// A lock (Lock v2, as the engine learns it: `lock.now`, the node's
+    /// status, a passphrase profile it cannot open) takes the photos staged
+    /// and not sent: they are the photos as the app wrote them, and no send
+    /// runs before the unlock. Nothing else of the profile goes. Lock v2's
+    /// gate is shut in release builds: there the test has nothing to do.
+    #[test]
+    fn a_lock_takes_the_photos_staged_and_not_sent() {
+        use raven_core::security_gate::{set_lab_for_this_thread, SecGate};
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path();
+        let inner = Inner::new(Ok(d.to_path_buf()));
+        let staged = [staged_photo(d), staged_photo(d)];
+        let kept = d.join("kept.jpg");
+        std::fs::write(&kept, jpeg(2_000)).unwrap();
+        set_lab_for_this_thread(SecGate::LocalProtection, Some(true));
+        let live = crate::network::lock_v2_live();
+        if live {
+            inner.note_locked(true);
+        }
+        set_lab_for_this_thread(SecGate::LocalProtection, None);
+        if !live {
+            return;
+        }
+        assert!(inner.locked());
+        for path in &staged {
+            assert!(!path.exists(), "{path:?} stayed at the lock");
+        }
+        assert_eq!(std::fs::read(&kept).unwrap(), jpeg(2_000));
+        assert!(d.join(store::STAGING_DIR).is_dir(), "only its files go");
     }
 
     /// A build with the gate shut (a release before 2026-11-28, or a debug

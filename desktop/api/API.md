@@ -150,7 +150,7 @@ changes. Fields marked `?` may be missing.
 | `groups.clear` | `{group, include_pending?: bool}` | `{cleared, pending_kept}` (see "Chat controls") |
 | `attachments.can_send` | `{address}` or `{group}` | `{photos: bool, max_bytes, why?}` (see "Photos"; never an error for a known friend) |
 | `attachments.stage` | `{name?}` | `{path}` (a new, empty file in the profile's staging folder; the app writes the photo there) |
-| `attachments.send` | `{address, path, kind: "photo", mime?: "image/jpeg", caption?, preview_b64, width, height}` | `{message: Message}` (at once, with its `attachment`; the staged file is deleted in every outcome) |
+| `attachments.send` | `{address, path, kind: "photo", mime?: "image/jpeg", caption?, preview_b64, width, height}` | `{message: Message}` (at once, with its `attachment`; the staged file is deleted whatever comes next, also when the send is refused) |
 | `attachments.get` | `{id}` | `{attachment: Attachment}` |
 | `attachments.read` | `{id, offset, length}` | `{bytes_b64, eof}` (`length` at most 524,288; only a photo of yours, or a friend's that is `ready`) |
 | `attachments.download` | `{id}` | `{}` (asks for a friend's attachment that is not all here; photos come by themselves) |
@@ -740,7 +740,8 @@ the app is what `raven status`, `raven doctor` and the terminal app show, and th
   `node.*` op), so a lock made elsewhere (`raven lock`, the terminal app, a wake from sleep) counts
   too, and the same for an unlock. At the lock it lets go of the identity, the keys this process
   loaded (a sealed profile's at-rest key, a vault's derived key), its cached history, contacts and
-  read markers, and every event not read yet. Until the unlock: `profile.state` is `locked` with
+  read markers, and every event not read yet, and deletes a photo staged with `attachments.stage`
+  and not sent. Until the unlock: `profile.state` is `locked` with
   `lock_v2: true` and loads nothing; `events.poll` answers `{seq, events: [], reset: false, locked:
   true}` and nothing is queued (no message text waits in the engine); `lock.state`, `lock.now`,
   `lock.unlock`, `lock.passphrase_state`, `node.status`, `node.start`, `node.stop`, `node.pause` and

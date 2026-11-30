@@ -246,6 +246,14 @@ impl Inner {
         // Declared after the count, so let go of before it: a call the
         // pause waited for holds nothing in the group's folder any more.
         let _in_use = crate::watch_move::in_use(self, op)?;
+        // The photo the app staged for `attachments.send` goes when this
+        // call ends, whatever ends it: also a refusal before the send runs
+        // (Lock v2 or a profile that does not open, below; the gate or no
+        // identity in the send). Only a file of this profile's staging
+        // folder (attachments.rs `staged_for`), and only once the move's
+        // checks above let the call in: a profile that moved away is not
+        // touched. Declared after them, so it goes first, under them.
+        let _staged = self.staged_for(op, args);
         /// An operation that touches the profile.
         type ProfileOp = fn(&Inner, &Args) -> OpResult;
         let run: ProfileOp = match op {
@@ -556,8 +564,9 @@ impl Inner {
     /// lets go of what this engine holds of the profile's secrets: the
     /// identity, the at-rest keys and the vault's derived key this process
     /// loaded, the cached history (message text), contacts, read markers
-    /// and outbox, and every event not read yet; while it holds, no event
-    /// is queued ([`EventHub::set_locked`]). An unlock lets them load again
+    /// and outbox, and every event not read yet; a photo staged for sending
+    /// and not sent goes from the disk. While it holds, no event is queued
+    /// ([`EventHub::set_locked`]). An unlock lets them load again
     /// at their next use; `events.poll` then says `reset` once. An unlock
     /// of a node does not unlock this engine while it cannot open the
     /// profile's vault itself ([`Inner::vault_key_missing`]): `lock.unlock`
@@ -589,6 +598,10 @@ impl Inner {
             if let Ok(dir) = self.data_dir() {
                 raven_core::at_rest::forget_cached_keys(dir);
                 raven_core::keystore_vault::forget_process_key(dir);
+                // A photo staged and not sent yet, as the app wrote it (not
+                // sealed): no send runs before the unlock, and an app
+                // stages again for the next one.
+                raven_core::attachment::store::clear_staging(dir);
             }
         }
     }
