@@ -1020,4 +1020,71 @@ mod tests {
             "{detail}"
         );
     }
+
+    /// A send the move's checks refuse leaves the photo the app staged as
+    /// it is: in the old place of a profile that moved away (nothing opens
+    /// that place again), and in a profile a step of the move holds. The
+    /// engine makes its guard over the staged file only after these checks
+    /// (the review of the staged photo fix, L2). Once the step lets go, the
+    /// same send gets past them and its photo goes, as every refused one's.
+    #[cfg(unix)]
+    #[test]
+    fn a_send_the_move_refuses_leaves_its_staged_photo() {
+        use raven_core::attachment::store;
+        use raven_core::profile_use::{open_lock, MOVE_LOCK};
+        let photo = b"\xFF\xD8\xFF a photo as the app wrote it".to_vec();
+        let send = |inner: &Inner, path: &Path| -> (String, String) {
+            let args = json!({
+                "address": "rvn1max", "path": path, "kind": "photo", "mime": "image/jpeg",
+                "preview_b64": "/9j/", "width": 800, "height": 600,
+            });
+            let answer =
+                inner.handle(&json!({"v": 1, "op": "attachments.send", "args": args}).to_string());
+            let error = &answer["error"];
+            (
+                error["code"].as_str().unwrap_or("").to_owned(),
+                error["detail"].as_str().unwrap_or("").to_owned(),
+            )
+        };
+        let ios = AsIos::new();
+        // Moved away: its kept folder lies beside its old place.
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("Raven");
+        let staged = store::stage(&place, "photo.jpg").unwrap();
+        std::fs::write(&staged, &photo).unwrap();
+        std::fs::create_dir(dir.path().join("Raven.kept")).unwrap();
+        let away = Inner::new(Ok(place.clone()));
+        let (code, detail) = send(&away, &staged);
+        assert_eq!(code, code::PROFILE_UNREADABLE);
+        assert!(
+            detail.contains("moved into the app group's folder"),
+            "{detail}"
+        );
+        assert!(away.moved.away());
+        assert!(staged.exists(), "deleted in the old place");
+        assert!(store::is_staged(&place, &staged));
+        assert_eq!(std::fs::read(&staged).unwrap(), photo);
+        // A step of a move holds the profile in the group's folder (the
+        // tunnel's engine waits a moment for it, then refuses).
+        let profile = ios.root.join("Library/Raven");
+        let staged = store::stage(&profile, "photo.jpg").unwrap();
+        std::fs::write(&staged, &photo).unwrap();
+        let held = Inner::new(Ok(profile.clone()));
+        let step = open_lock(&ios.root.join(MOVE_LOCK)).unwrap();
+        assert!(alone(&step));
+        let (code, detail) = send(&held, &staged);
+        assert_eq!(code, code::PROFILE_UNREADABLE);
+        assert!(detail.contains("being moved"), "{detail}");
+        assert!(staged.exists(), "deleted under the step");
+        assert_eq!(std::fs::read(&staged).unwrap(), photo);
+        // The step done: past the move's checks, refused further on (here
+        // for want of an identity), and the photo goes.
+        drop(step);
+        let (code, detail) = send(&held, &staged);
+        assert!(
+            !code.is_empty() && !detail.contains("moved"),
+            "{code}: {detail}"
+        );
+        assert!(!staged.exists(), "the photo stayed after a refused send");
+    }
 }

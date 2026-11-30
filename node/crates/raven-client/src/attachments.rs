@@ -786,7 +786,8 @@ fn check_caption(caption: &str) -> Result<(), ApiError> {
 
 /// A staged file that goes when this does: whatever became of the send, the
 /// photo's own bytes do not stay in the staging folder. Made only for a
-/// file of the staging folder ([`Inner::staged_for`]).
+/// file of the staging folder, once `store::is_staged` said so
+/// ([`Inner::staged_for`], and [`Inner::attachments_send`] again).
 pub(crate) struct Staged(PathBuf);
 
 impl Drop for Staged {
@@ -1415,10 +1416,10 @@ impl Inner {
     /// `attachments.send {address, path, kind: "photo", mime?, caption?,
     /// preview_b64, width, height}`: `{"message": ...}`, the new row with
     /// its attachment, at once. The staged file `path` is sealed into the
-    /// attachment store and deleted, whatever comes next, also when the send
-    /// is refused: the engine holds its guard from before any refusal
-    /// ([`Inner::staged_for`]). The message that carries the offer goes as
-    /// `messages.send` sends one.
+    /// attachment store and deleted when the call ends, whatever ends it, a
+    /// refusal too: the engine holds its guard from before every refusal
+    /// but those of Keep watch's move ([`Inner::staged_for`]). The message
+    /// that carries the offer goes as `messages.send` sends one.
     pub(crate) fn attachments_send(&self, args: &Args) -> OpResult {
         gate()?;
         self.identity()?;
@@ -1431,6 +1432,11 @@ impl Inner {
                 "\"path\" is not a file attachments.stage gave",
             ));
         }
+        // A guard of its own too, made on this look at the folder: should
+        // the engine's look have said no (a file that came in between), the
+        // file still goes when the send ends. Where both hold it, the second
+        // delete finds nothing and does nothing.
+        let _staged = Staged(path.clone());
         if args.has("group") {
             return Err(ApiError::new(
                 code::NOT_AVAILABLE_YET,
@@ -2138,11 +2144,21 @@ mod tests {
     /// `attachments.send` of `path` through the engine, as an app calls
     /// it, refused: the error's code and the answer.
     fn send_refused(inner: &Inner, path: &Path) -> (String, Value) {
-        let args = json!({
-            "address": "rvn1max", "path": path.to_str().unwrap(), "kind": "photo",
+        send_refused_to(inner, "rvn1max", path)
+    }
+
+    /// An app's arguments to `attachments.send` of `path` to `address`.
+    fn send_args(address: &str, path: &Path) -> Value {
+        json!({
+            "address": address, "path": path.to_str().unwrap(), "kind": "photo",
             "mime": "image/jpeg", "preview_b64": BASE64.encode([0xFF, 0xD8, 0xFF]),
             "width": 800, "height": 600,
-        });
+        })
+    }
+
+    /// [`send_refused`] to the friend at `address`.
+    fn send_refused_to(inner: &Inner, address: &str, path: &Path) -> (String, Value) {
+        let args = send_args(address, path);
         let answer =
             inner.handle(&json!({"v": 1, "op": "attachments.send", "args": args}).to_string());
         assert_eq!(answer["ok"], false, "{answer}");
@@ -2193,6 +2209,61 @@ mod tests {
             !path.exists(),
             "the staged photo stayed without an identity"
         );
+    }
+
+    /// A send that gets past every check before the read finds the photo
+    /// still there: the engine holds its guard to the end of the call, not
+    /// for a moment (the review of the staged photo fix, L1). Two sends to
+    /// Max, verified, each refused only by the photo it read: one byte over
+    /// the most, from the file's length (`ATTACHMENT_TOO_BIG`), and bytes
+    /// that are no JPEG, once read whole (`ATTACHMENT_BAD`, "could not be
+    /// sent"). A guard let go at once would delete the file before either:
+    /// "could not find the photo" (`BAD_REQUEST`). After the call it goes;
+    /// the send's own guard takes it too, without the engine's.
+    #[test]
+    fn a_send_reads_the_photo_its_guard_holds_and_then_it_goes() {
+        use raven_core::identity::Identity;
+        let Some(_gate) = Gate::open() else { return };
+        let max = Identity::from_seed(&[2; 32]);
+        let key = max.public_key_bytes();
+        let home = profile(&key);
+        // Max with his address, as a friend is saved.
+        let rows = json!([{
+            "petname": "Max",
+            "pub_hex": hex::encode(key),
+            "address": max.address(),
+            "pinned": true,
+        }]);
+        std::fs::write(home.path().join("contacts.json"), rows.to_string()).unwrap();
+        let inner = Inner::new(Ok(home.path().to_path_buf()));
+        inner.keep_identity(Identity::from_seed(&[1; 32]));
+        let send = |bytes: &[u8]| {
+            let path = store::stage(home.path(), "photo.jpg").unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let (got, answer) = send_refused_to(&inner, &max.address(), &path);
+            assert!(!path.exists(), "the staged photo stayed: {answer}");
+            (got, answer)
+        };
+        let (got, answer) = send(&jpeg(LIVE_MAX_LEN as usize + 1));
+        assert_eq!(got, code::ATTACHMENT_TOO_BIG, "{answer}");
+        let too_big = format!("{} bytes; at most {LIVE_MAX_LEN}", LIVE_MAX_LEN + 1);
+        assert_eq!(answer["error"]["detail"], too_big, "{answer}");
+        let (got, answer) = send(&b"words, not a photo. ".repeat(100));
+        assert_eq!(got, code::ATTACHMENT_BAD, "{answer}");
+        assert_eq!(
+            answer["error"]["message"], "This photo could not be sent. Choose it again.",
+            "{answer}"
+        );
+        // The send called without the engine's guard (its own look at the
+        // folder only): the photo goes all the same.
+        let path = store::stage(home.path(), "photo.jpg").unwrap();
+        std::fs::write(&path, jpeg(LIVE_MAX_LEN as usize + 1)).unwrap();
+        let args = send_args(&max.address(), &path);
+        let refused = inner
+            .attachments_send(&Args(args.as_object().unwrap()))
+            .unwrap_err();
+        assert_eq!(refused.code, code::ATTACHMENT_TOO_BIG, "{refused:?}");
+        assert!(!path.exists(), "the send's own guard did not take it");
     }
 
     /// Paths an app could name that `attachments.stage` did not give, in

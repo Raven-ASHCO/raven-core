@@ -564,9 +564,9 @@ impl Inner {
     /// lets go of what this engine holds of the profile's secrets: the
     /// identity, the at-rest keys and the vault's derived key this process
     /// loaded, the cached history (message text), contacts, read markers
-    /// and outbox, and every event not read yet; a photo staged for sending
-    /// and not sent goes from the disk. While it holds, no event is queued
-    /// ([`EventHub::set_locked`]). An unlock lets them load again
+    /// and outbox, and every event not read yet; every photo staged for
+    /// sending and not sent yet goes from the disk. While it holds, no event
+    /// is queued ([`EventHub::set_locked`]). An unlock lets them load again
     /// at their next use; `events.poll` then says `reset` once. An unlock
     /// of a node does not unlock this engine while it cannot open the
     /// profile's vault itself ([`Inner::vault_key_missing`]): `lock.unlock`
@@ -576,9 +576,9 @@ impl Inner {
             return;
         }
         let locked = locked || self.vault_key_missing();
-        // All under the keys' mutex (then the queue's and the caches'), so
-        // a lock and an unlock noted at once by two threads end in one
-        // state.
+        // All but the staged files under the keys' mutex (then the queue's
+        // and the caches'), so a lock and an unlock noted at once by two
+        // threads end in one state.
         let mut keys = lock(&self.keys);
         let was = keys.locked;
         if locked == was {
@@ -598,8 +598,18 @@ impl Inner {
             if let Ok(dir) = self.data_dir() {
                 raven_core::at_rest::forget_cached_keys(dir);
                 raven_core::keystore_vault::forget_process_key(dir);
-                // A photo staged and not sent yet, as the app wrote it (not
-                // sealed): no send runs before the unlock, and an app
+            }
+        }
+        // The files go once the keys' mutex is let go: every op waits on it
+        // (the identity). Holding it kept no send from racing the lock (a
+        // send lets go of it before it reads its file), and an unlock that
+        // comes in between costs at most a photo staged in that moment: its
+        // send answers "Choose it again", never a message without its photo.
+        drop(keys);
+        if locked {
+            if let Ok(dir) = self.data_dir() {
+                // Every photo staged and not sent yet, as the app wrote it
+                // (not sealed): no send runs before the unlock, and an app
                 // stages again for the next one.
                 raven_core::attachment::store::clear_staging(dir);
             }
