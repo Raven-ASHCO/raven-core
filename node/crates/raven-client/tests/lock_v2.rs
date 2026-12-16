@@ -141,9 +141,20 @@ fn a_lock_lets_go_of_the_identity_and_the_events_until_the_unlock() {
             "lock.set_passphrase",
             json!({"new": "a long new passphrase"}),
         ),
+        // A friend's look is refused as a pin is, and nothing is written.
+        ("chats.pin", json!({"address": a.address(), "pinned": true})),
+        (
+            "contacts.set_looks",
+            json!({"looks": [{"address": a.address(), "look": 7}], "if_none": true}),
+        ),
     ] {
         assert_eq!(b.err(op, args), "PROFILE_LOCKED", "{op}");
     }
+    assert!(!b
+        .path
+        .join(raven_core::chat_prefs::CHAT_PREFS_FILE)
+        .exists());
+    assert_eq!(raven_core::chat_prefs::writes(&b.path), 0);
     let state = b.ok("profile.state", json!({}));
     assert_eq!(state["state"], "locked", "{state}");
     assert_eq!(state["lock_v2"], true, "{state}");

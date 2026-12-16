@@ -293,6 +293,197 @@ fn raven_lock_reads_as_locked_until_the_app_unlocks() {
     }
 }
 
+/// Every member named like a look, and every number that is one of
+/// `looks`, at any depth of `v`: where they are.
+fn look_leaks(v: &Value, looks: &[u64], at: &str, found: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                let here = format!("{at}.{key}");
+                if key.to_ascii_lowercase().contains("look") {
+                    found.push(here.clone());
+                }
+                look_leaks(inner, looks, &here, found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, inner) in items.iter().enumerate() {
+                look_leaks(inner, looks, &format!("{at}[{i}]"), found);
+            }
+        }
+        Value::Number(n) => {
+            if n.as_u64().is_some_and(|n| looks.contains(&n)) {
+                found.push(at.to_owned());
+            }
+        }
+        Value::String(text) => {
+            // A word of the text that is the number (not five digits that
+            // an address or a key happens to have in it).
+            let named = text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| looks.iter().any(|n| word == n.to_string()));
+            if named {
+                found.push(at.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Privacy of a friend's look (the number an app gives a friend with no
+/// picture): it is kept in the sealed chat controls file and shown on the
+/// friend's Contact, and nowhere else. No other answer of the engine has
+/// it (your own card and invite, a parsed card, the chat list, the routes,
+/// the node's and the network's state, the security view, the events), the
+/// profile's other files do not, and a closed profile takes none.
+#[test]
+fn a_look_is_in_the_sealed_file_and_on_the_contact_and_nowhere_else() {
+    // Two numbers no other answer holds by chance.
+    const LOOKS: [u64; 2] = [48_879, 51_966];
+    let a = profile("Desk K");
+    let (friend, address) = invite(0x61);
+    let (other, other_address) = invite(0x62);
+    for (text, name) in [(&friend, "Friend K"), (&other, "Friend L")] {
+        ok(
+            &a.client,
+            "contacts.add",
+            json!({"text": text, "name": name}),
+        );
+    }
+    let set = ok(
+        &a.client,
+        "contacts.set_looks",
+        json!({
+            "looks": [
+                {"address": address, "look": LOOKS[0]},
+                {"address": other_address, "look": LOOKS[1]},
+            ],
+            "if_none": true,
+        }),
+    );
+    assert_eq!(set["looks"][1]["look"], LOOKS[1], "{set}");
+
+    // The file: sealed, and nothing of it readable.
+    let file = a.path.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+    assert!(sealed(&file));
+    let key = hex::encode(Identity::from_seed(&[0x61; 32]).public_key_bytes());
+    let bytes = std::fs::read(&file).unwrap();
+    for needle in ["looks", "48879", "51966", key.as_str(), address.as_str()] {
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+            "the sealed file shows {needle:?}"
+        );
+    }
+    // No other file of the profile names a look in the clear (the friends
+    // list, the settings, the privacy record: none of them is told).
+    for entry in std::fs::read_dir(&a.path).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(text) = std::fs::read(&path) else {
+            continue;
+        };
+        for needle in ["\"looks\"", "\"look\""] {
+            assert!(
+                !text.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "{} shows {needle:?}",
+                path.display()
+            );
+        }
+    }
+
+    // The Contact has it, read from the sealed file, also once the key
+    // left this process and in a new engine.
+    raven_core::at_rest::forget_cached_keys(&a.path);
+    let again = Client::with_data_dir(&a.path);
+    for client in [&a.client, &again] {
+        let list = ok(client, "contacts.list", json!({}));
+        let looks: Vec<u64> = list["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["look"].as_u64().unwrap())
+            .collect();
+        assert_eq!(looks, LOOKS, "{list}");
+    }
+
+    // Every other answer: no member named like a look, neither number.
+    for (op, args) in [
+        ("app.info", json!({})),
+        ("profile.state", json!({})),
+        ("privacy.state", json!({})),
+        ("identity.me", json!({})),
+        ("card.make", json!({"include_address": false})),
+        ("card.make", json!({"include_address": true})),
+        ("card.parse", json!({"text": friend})),
+        ("chats.list", json!({})),
+        ("messages.history", json!({"address": address, "limit": 10})),
+        ("contacts.routes", json!({"address": address})),
+        ("settings.get", json!({})),
+        ("node.status", json!({})),
+        ("network.status", json!({})),
+        ("security.status", json!({})),
+        ("lock.state", json!({})),
+        ("updates.status", json!({})),
+        ("groups.list", json!({})),
+        ("nearby.status", json!({})),
+        ("picture.mine", json!({})),
+        ("events.poll", json!({"after_seq": 0})),
+    ] {
+        let answer = raw(&a.client, op, args);
+        let mut found = Vec::new();
+        look_leaks(&answer, &LOOKS, op, &mut found);
+        assert!(found.is_empty(), "{op} shows a look at {found:?}");
+    }
+    // The check finds one where there is one.
+    let mut found = Vec::new();
+    let list = ok(&a.client, "contacts.list", json!({}));
+    look_leaks(&list, &LOOKS, "contacts.list", &mut found);
+    assert_eq!(found.len(), 4, "{found:?}");
+
+    // A profile that is closed (an erase that did not finish) takes no
+    // look, as it takes no pin: refused alike, the file as it was.
+    let before = std::fs::read(&file).unwrap();
+    std::fs::write(a.path.join("erase_in_progress"), b"").unwrap();
+    let looks = json!({"looks": [{"address": address, "look": 1}], "if_none": false});
+    let pin = json!({"address": address, "pinned": true});
+    assert_eq!(
+        err(&a.client, "contacts.set_looks", looks),
+        "PROFILE_UNREADABLE"
+    );
+    assert_eq!(err(&a.client, "chats.pin", pin), "PROFILE_UNREADABLE");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    std::fs::remove_file(a.path.join("erase_in_progress")).unwrap();
+}
+
+/// Nothing of the chat controls file can be sent: raven-node, which does
+/// all the sending, and the swarm it speaks through never name the file or
+/// its type, so no look, pin or deleted chat is in their reach.
+#[test]
+fn the_node_never_reads_the_file_the_looks_are_in() {
+    fn scan(dir: &Path, hits: &mut Vec<String>, files: &mut usize) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, hits, files);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                *files += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                for word in ["chat_prefs", "ChatPrefs", "set_looks", "CHAT_PREFS"] {
+                    if text.contains(word) {
+                        hits.push(format!("{}: {word}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let (mut hits, mut files) = (Vec::new(), 0);
+    for sender in ["raven-node/src", "raven-swarm/src"] {
+        scan(&crates.join(sender), &mut hits, &mut files);
+    }
+    assert!(files > 50, "the scan read {files} files: wrong folder?");
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
 /// The delivery flow of tests/delivery.rs on sealed profiles (the engine
 /// and both raven-node processes seal): it failed before the engine loaded
 /// the at-rest key itself.

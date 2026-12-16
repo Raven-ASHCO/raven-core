@@ -92,6 +92,7 @@ changes. Fields marked `?` may be missing.
 | `contacts.block` | `{address}` | `{contact}` with `blocked: true` (see "Chat controls") |
 | `contacts.unblock` | `{address}` | `{contact}` |
 | `contacts.unverify` | `{address}` | `{contact}` with `verified: false` (see "Chat controls") |
+| `contacts.set_looks` | `{looks: [{address, look: 0..65535 \| null}], if_none: bool}` | `{looks: [{address, look?}], not_contacts: [address]}` (the number an app keeps for a friend who has no picture; see "Looks") |
 | `verify.check_words` | `{address, words: [10]}` | `{result: "match" \| "typo" \| "mismatch", contact?, reason?, position?, mismatches?}` (see below) |
 | `verify.check_old_code` | `{address, code}` | `{result: "match" \| "mismatch", contact?, case_only?: bool, mismatches?}` (see below) |
 | `verify.word_hint` | `{prefix}` | `{word?, known: bool}` (completes after 3 letters from Raven's word list; says nothing about the friend's words) |
@@ -467,6 +468,39 @@ this device: the other person is never told, and nothing about it is sent. Every
 Pins and deleted chats are kept in `chat_prefs.json` in the profile, encrypted with the rest when
 the privacy pack encrypts the profile.
 
+### Looks
+
+A friend who has set no picture is shown by a drawing the app chooses for them. So that the drawing
+stays the same when other friends are added or removed, the app gives each such friend one number
+and Raven keeps it: `look` on the friend's Contact, set with `contacts.set_looks`. The number is the
+app's own (which of its drawings); Raven does not read it, and keeps any whole number from 0 to
+65535 as it is. It is local to this device and never sent: it is in no card, no invite, no message
+and nothing else that the other person or a mail friend gets, and Raven writes it in no log.
+
+- `contacts.set_looks {looks: [{address, look}], if_none}` keeps the look of every friend it names
+  in one write of the file, however many friends. With `if_none: true` a friend who already has a
+  look keeps it (when two apps use one profile, the first one's choice stays); with
+  `if_none: false` the number given replaces the one kept. `look: null` forgets a friend's look,
+  whatever `if_none` says.
+- The answer: `looks` has each friend named, once, in the order named, with `look` when one is kept
+  now (so with `if_none: true` it says which look each friend really has); `not_contacts` has the
+  addresses given that are no saved friend. Those are skipped and the others are done: the call is
+  not refused for them.
+- Errors: `BAD_REQUEST` when the request does not read (no `if_none`, an entry without `address` or
+  `look`, a `look` that is neither a whole number from 0 to 65535 nor `null`), and nothing is
+  changed then. `PROFILE_LOCKED`, `PROFILE_UNREADABLE` and the rest as `chats.pin` gives them; a
+  file that cannot be read is never written over.
+- Friends only: a group has no look. Blocking a friend or removing their verification keeps the
+  look. Removing the contact forgets it, and a friend added again has none.
+- At most 1,024 looks are kept. Once that many are kept, a further friend's is not kept (the answer
+  has no `look` for them); no look that is kept is dropped to make room.
+- No event tells the other apps on the device (as with `chats.pin`): they see a change at their
+  next `contacts.list`.
+
+Looks are kept beside the pins in `chat_prefs.json`. A version of Raven from before looks reads that
+file and leaves the looks out when it next writes it (at a pin or a deleted chat); the app then
+gives looks anew.
+
 ### Node
 
 - `node.start` is refused before the identity exists, and with `PROFILE_LOCKED` while `raven lock`
@@ -808,7 +842,7 @@ Contact   { address, name, short_address, verified: bool, blocked: bool, pinned:
             presence: "in_touch" | "waiting" | "none" | "no_address",
             last_contact_ms?, waiting: {count, until_ms}?, avatar_index: 0..4, lan?: "ip:port",
             unread, picture?: {seq, state: "preview" | "ready"},
-            my_picture?: "has" | "waiting" | "needs_newer" }
+            my_picture?: "has" | "waiting" | "needs_newer", look?: 0..65535 }
             picture, my_picture: see "Your picture"; only for a verified friend who is not blocked.
             waiting.until_ms is 0 when not known (raven-node not running).
             last_contact_ms: the newest message from the friend or of yours they confirmed (the
@@ -818,6 +852,8 @@ Contact   { address, name, short_address, verified: bool, blocked: bool, pinned:
             (see "Read and unread").
             pinned: the chat is pinned (chat controls); hidden: the chat was deleted from the
             chat list and no message came since. A Group has both too.
+            look: the number an app keeps for this friend (see "Looks"); left out while none is
+            kept. An engine from before this field never sends it.
 Chat      { kind: "contact" | "group", address? (kind contact), group? (kind group), name,
             pinned: bool, last_ms (0 without a message), unread }
 Message   { id, address, direction: "in" | "out", text, at_ms,

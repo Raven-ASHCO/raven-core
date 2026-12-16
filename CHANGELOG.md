@@ -148,6 +148,9 @@ independent review.
   (`scripts/release/third_party_licences.py`). A release is not made when a crate has no licence
   text, or when a program holds a crate the file does not name. Releases before this one carried
   LICENSE and NOTICE only (the release folder of `build_unsigned.sh` not even those).
+- The engine keeps one small number for each friend, which an app sets (`contacts.set_looks`) so
+  that the drawing it shows for a friend who has no picture stays the same when other friends come
+  and go. The number stays on this device, beside the pins, and is never sent (API.md, "Looks").
 
 ### Tor and mail friends
 

@@ -1,8 +1,9 @@
 //! The chat controls (0.1.1): block, remove verification, clear history,
-//! delete a chat and pin one, through the engine API. Everything is local to
-//! this device. The first test needs no raven-node; the second sends between
-//! two real raven-node processes on 127.0.0.1 (without them it says so and
-//! passes).
+//! delete a chat and pin one, through the engine API; and the looks an app
+//! gives friends who have no picture (`contacts.set_looks`). Everything is
+//! local to this device. The second test sends between two real raven-node
+//! processes on 127.0.0.1 (without them it says so and passes); the others
+//! need no raven-node.
 
 mod common;
 
@@ -126,6 +127,326 @@ fn block_unverify_pin_and_delete_change_only_this_device() {
     let stranger = Peer::new("Ctl D");
     let why = a.err("contacts.block", json!({"address": stranger.address()}));
     assert_eq!(why, "NOT_A_CONTACT");
+}
+
+/// The file's writes by this process so far (raven-core counts them).
+fn writes(p: &Peer) -> u64 {
+    raven_core::chat_prefs::writes(&p.path)
+}
+
+fn set_looks(p: &Peer, looks: Value, if_none: bool) -> Value {
+    p.ok(
+        "contacts.set_looks",
+        json!({"looks": looks, "if_none": if_none}),
+    )
+}
+
+/// The looks of `contacts.list`, in the order of `friends` (`None`: the
+/// Contact has no `look` member at all).
+fn looks_of(p: &Peer, friends: &[&Peer]) -> Vec<Option<u64>> {
+    friends
+        .iter()
+        .map(|f| {
+            let c = contact_of(p, f);
+            assert!(
+                c.get("look").is_none_or(Value::is_u64),
+                "a look is a number or absent, never null: {c}"
+            );
+            c.get("look").and_then(Value::as_u64)
+        })
+        .collect()
+}
+
+/// Looks through the engine: many friends in ONE write of the file, shown
+/// on each Contact, kept across `if_none`, replaced without it, cleared
+/// with `null`; a block and an unverify keep one, a removed friend leaves
+/// none behind (also when added again); an address that is no friend is
+/// skipped and named; a request that does not read changes nothing.
+#[test]
+fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
+    let a = Peer::new("Look A");
+    let b = Peer::new("Look B");
+    let c = Peer::new("Look C");
+    let d = Peer::new("Look D");
+    let stranger = Peer::new("Look S");
+    for friend in [&b, &c, &d] {
+        a.befriend(friend, None);
+    }
+    let all = [&b, &c, &d];
+    let file = a.path.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+    assert_eq!(looks_of(&a, &all), [None, None, None]);
+    assert!(!file.exists());
+    let started = writes(&a);
+
+    // Three friends at once: one write, the answer in the order named.
+    let set = set_looks(
+        &a,
+        json!([
+            {"address": c.address(), "look": 65535},
+            {"address": b.address(), "look": 0},
+            {"address": d.address(), "look": 513},
+        ]),
+        true,
+    );
+    assert_eq!(
+        set,
+        json!({
+            "looks": [
+                {"address": c.address(), "look": 65535},
+                {"address": b.address(), "look": 0},
+                {"address": d.address(), "look": 513},
+            ],
+            "not_contacts": [],
+        })
+    );
+    assert_eq!(writes(&a), started + 1, "three friends, one write");
+    assert_eq!(looks_of(&a, &all), [Some(0), Some(65535), Some(513)]);
+    // The pin and the deleted mark of a Contact are as before.
+    let bob = contact_of(&a, &b);
+    assert_eq!(bob["pinned"], false, "{bob}");
+    assert_eq!(bob["hidden"], false, "{bob}");
+    // The chat list names no look.
+    for chat in chats(&a) {
+        assert!(chat.get("look").is_none(), "{chat}");
+    }
+
+    // if_none: who has a look keeps it; the answer says what is kept; and
+    // since nothing changed nothing is written.
+    let kept = set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": 7},
+            {"address": c.address(), "look": 7},
+        ]),
+        true,
+    );
+    assert_eq!(kept["looks"][0]["look"], 0, "{kept}");
+    assert_eq!(kept["looks"][1]["look"], 65535, "{kept}");
+    assert_eq!(writes(&a), started + 1, "nothing changed, nothing written");
+    assert_eq!(looks_of(&a, &all), [Some(0), Some(65535), Some(513)]);
+
+    // Without if_none the number is replaced; null forgets one; a friend
+    // named twice has one line in the answer; the display form of an
+    // address names the same friend. All of it one write.
+    let shown = raven_core::address::to_display(&d.address());
+    assert_ne!(shown, d.address());
+    let changed = set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": 7},
+            {"address": c.address(), "look": null},
+            {"address": shown, "look": 8},
+            {"address": d.address(), "look": 9},
+        ]),
+        false,
+    );
+    assert_eq!(
+        changed,
+        json!({
+            "looks": [
+                {"address": b.address(), "look": 7},
+                {"address": c.address()},
+                {"address": d.address(), "look": 9},
+            ],
+            "not_contacts": [],
+        })
+    );
+    assert_eq!(writes(&a), started + 2);
+    assert_eq!(looks_of(&a, &all), [Some(7), None, Some(9)]);
+
+    // An address that is no saved friend (a stranger, this profile's own,
+    // no address at all) is skipped and named; the friend beside it is
+    // done, in the same single write.
+    let mixed = set_looks(
+        &a,
+        json!([
+            {"address": stranger.address(), "look": 3},
+            {"address": c.address(), "look": 300},
+            {"address": a.address(), "look": 4},
+            {"address": "not an address", "look": 5},
+        ]),
+        true,
+    );
+    assert_eq!(
+        mixed,
+        json!({
+            "looks": [{"address": c.address(), "look": 300}],
+            "not_contacts": [stranger.address(), a.address(), "not an address"],
+        })
+    );
+    assert_eq!(writes(&a), started + 3);
+    assert_eq!(looks_of(&a, &all), [Some(7), Some(300), Some(9)]);
+    // Only strangers: nothing kept, nothing written.
+    let none = set_looks(
+        &a,
+        json!([{"address": stranger.address(), "look": 3}]),
+        false,
+    );
+    assert_eq!(
+        none,
+        json!({"looks": [], "not_contacts": [stranger.address()]})
+    );
+    assert_eq!(writes(&a), started + 3);
+
+    // The answer to any change of a friend carries the look too.
+    let renamed = a.ok(
+        "contacts.rename",
+        json!({"address": b.address(), "name": "Bee"}),
+    );
+    assert_eq!(renamed["contact"]["look"], 7, "{renamed}");
+
+    // A block and a removed verification keep the look.
+    a.ok("contacts.block", json!({"address": b.address()}));
+    a.ok("contacts.unverify", json!({"address": c.address()}));
+    assert_eq!(looks_of(&a, &all), [Some(7), Some(300), Some(9)]);
+    a.ok("contacts.unblock", json!({"address": b.address()}));
+
+    // A request that does not read is refused whole: nothing is written.
+    let before = std::fs::read(&file).unwrap();
+    for (what, args) in [
+        ("no if_none", json!({"looks": []})),
+        ("if_none no bool", json!({"looks": [], "if_none": 1})),
+        ("no looks", json!({"if_none": true})),
+        ("looks no list", json!({"looks": {}, "if_none": true})),
+        (
+            "no look",
+            json!({"looks": [{"address": b.address()}], "if_none": false}),
+        ),
+        (
+            "no address",
+            json!({"looks": [{"look": 1}], "if_none": false}),
+        ),
+        (
+            "address no string",
+            json!({"looks": [{"address": 5, "look": 1}], "if_none": false}),
+        ),
+        (
+            "an entry no object",
+            json!({"looks": [7], "if_none": false}),
+        ),
+    ] {
+        assert_eq!(a.err("contacts.set_looks", args), "BAD_REQUEST", "{what}");
+    }
+    for bad in [json!(65536), json!(-1), json!(1.5), json!("7"), json!(true)] {
+        // A good entry first: it must not be kept when a later one is bad.
+        let args = json!({
+            "looks": [
+                {"address": b.address(), "look": 1},
+                {"address": c.address(), "look": bad},
+            ],
+            "if_none": false,
+        });
+        assert_eq!(a.err("contacts.set_looks", args), "BAD_REQUEST", "{bad}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(writes(&a), started + 3);
+    assert_eq!(looks_of(&a, &all), [Some(7), Some(300), Some(9)]);
+
+    // A removed friend leaves nothing behind: the file names their key no
+    // more, and added again they have no look.
+    let key = ash_engine::engine::contact_views(&a.path)
+        .unwrap()
+        .into_iter()
+        .find(|v| v.address == d.address())
+        .unwrap()
+        .pub_hex
+        .to_ascii_lowercase();
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&key));
+    a.ok("contacts.remove", json!({"address": d.address()}));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&key));
+    let gone = set_looks(&a, json!([{"address": d.address(), "look": 9}]), true);
+    assert_eq!(gone, json!({"looks": [], "not_contacts": [d.address()]}));
+    a.befriend(&d, None);
+    assert_eq!(looks_of(&a, &all), [Some(7), Some(300), None]);
+
+    // Another engine on the same profile (the app opened again, another
+    // app) reads the same looks.
+    let again = raven_client::Client::with_data_dir(&a.path);
+    let list = common::ok(&again, "contacts.list", json!({}));
+    let look_of = |friend: &Peer| {
+        list["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["address"] == friend.address().as_str())
+            .and_then(|c| c.get("look").cloned())
+    };
+    assert_eq!(look_of(&b), Some(json!(7)));
+    assert_eq!(look_of(&c), Some(json!(300)));
+    assert_eq!(look_of(&d), None);
+
+    // The last looks cleared: nothing left, the file goes.
+    set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": null},
+            {"address": c.address(), "look": null},
+        ]),
+        true,
+    );
+    assert!(!file.exists());
+    assert_eq!(looks_of(&a, &all), [None, None, None]);
+}
+
+/// Fifty friends named in one call are one write, and what an older build
+/// does to the file: it reads a file that has looks, and its next write
+/// (a pin) leaves them out, after which no Contact has a look and the app
+/// gives them anew.
+#[test]
+fn fifty_looks_are_one_write_and_an_older_builds_write_drops_them() {
+    let a = Peer::new("Many A");
+    let friends: Vec<String> = (1..=50u8)
+        .map(|n| {
+            let id = raven_core::identity::Identity::from_seed(&[n; 32]);
+            let address = id.address();
+            let invite = format!("raven:{address}:{}", hex::encode(id.public_key_bytes()));
+            a.ok(
+                "contacts.add",
+                json!({"text": invite, "name": format!("Friend {n}")}),
+            );
+            address
+        })
+        .collect();
+    let looks: Vec<Value> = friends
+        .iter()
+        .enumerate()
+        .map(|(i, address)| json!({"address": address, "look": 1000 + i}))
+        .collect();
+    let started = writes(&a);
+    let set = set_looks(&a, Value::Array(looks.clone()), true);
+    assert_eq!(set["looks"], Value::Array(looks), "{set}");
+    assert_eq!(writes(&a), started + 1, "fifty friends, one write");
+    let list = a.ok("contacts.list", json!({}));
+    let listed = list["contacts"].as_array().unwrap();
+    assert_eq!(listed.len(), 50);
+    for contact in listed {
+        let at = friends
+            .iter()
+            .position(|f| contact["address"] == f.as_str())
+            .unwrap();
+        assert_eq!(contact["look"], 1000 + at, "{contact}");
+    }
+
+    // The older build: its ChatPrefs has no `looks` (and ignores a part it
+    // does not know), so it reads the file and writes it back without.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Older {
+        #[serde(default)]
+        pinned: Vec<String>,
+        #[serde(default)]
+        hidden: Vec<Value>,
+    }
+    let file = a.path.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+    let mut older: Older = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    older.pinned.insert(0, "contact:00".into());
+    std::fs::write(&file, serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+    let list = a.ok("contacts.list", json!({}));
+    for contact in list["contacts"].as_array().unwrap() {
+        assert!(contact.get("look").is_none(), "{contact}");
+    }
+    // The app gives them anew (if_none finds none): kept again.
+    let again = set_looks(&a, json!([{"address": friends[0], "look": 2000}]), true);
+    assert_eq!(again["looks"][0]["look"], 2000, "{again}");
 }
 
 /// A blocked friend's message never reaches the inbox: raven-node refuses

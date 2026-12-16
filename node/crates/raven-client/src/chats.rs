@@ -15,11 +15,15 @@
 //!   message comes; **pin** puts it at the top. Both are kept in
 //!   `chat_prefs.json` ([`raven_core::chat_prefs`]), which every UI on this
 //!   device reads.
+//! - **Looks** (`contacts.set_looks`): one small number for a friend, which
+//!   an app gives so that the drawing it shows for a friend with no picture
+//!   stays the same. Raven only keeps it, in the same file; it is never
+//!   sent, and it goes with the contact.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use ash_engine::engine as bridge;
+use ash_engine::engine::{self as bridge, ContactView};
 use raven_core::chat_prefs::{self, ChatPrefs};
 use raven_core::group;
 use serde_json::{json, Value};
@@ -56,12 +60,53 @@ pub(crate) fn newest_by_peer(snap: &Snapshot) -> HashMap<String, u64> {
 }
 
 /// `pinned` and `hidden` (deleted from the chat list, no message since) of
-/// one chat, into its Contact or Group object.
+/// one chat, into its Contact or Group object; and a friend's `look`, when
+/// one is kept (only a friend's chat has one).
 pub(crate) fn add_chat_fields(obj: &mut Value, prefs: &ChatPrefs, chat: &str, newest_ms: u64) {
     if let Value::Object(map) = obj {
         map.insert("pinned".into(), prefs.is_pinned(chat).into());
         map.insert("hidden".into(), prefs.is_hidden(chat, newest_ms).into());
+        if let Some(look) = prefs.look(chat) {
+            map.insert("look".into(), look.into());
+        }
     }
+}
+
+/// The `looks` of `contacts.set_looks`: each entry's address and its look
+/// (a whole number 0..=65535, or `null` to forget it). Anything else is
+/// refused before anything is written.
+fn looks_arg(args: &Args) -> Result<Vec<(String, Option<u16>)>, ApiError> {
+    let Some(Value::Array(items)) = args.get("looks") else {
+        return Err(ApiError::bad_request(
+            "\"looks\" is required: a list of {\"address\", \"look\"}",
+        ));
+    };
+    let mut looks = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(address) = item.get("address").and_then(Value::as_str) else {
+            return Err(ApiError::bad_request(
+                "each of \"looks\" needs an \"address\" (a string)",
+            ));
+        };
+        let look = match item.get("look") {
+            None => {
+                return Err(ApiError::bad_request(
+                    "each of \"looks\" needs a \"look\" (a number, or null to forget it)",
+                ))
+            }
+            Some(Value::Null) => None,
+            Some(number) => match number.as_u64().map(u16::try_from) {
+                Some(Ok(look)) => Some(look),
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "a \"look\" must be a whole number from 0 to 65535, or null",
+                    ))
+                }
+            },
+        };
+        looks.push((address.to_owned(), look));
+    }
+    Ok(looks)
 }
 
 fn prefs_error(e: impl std::fmt::Display) -> ApiError {
@@ -247,6 +292,71 @@ impl Inner {
         let pinned =
             chat_prefs::set_pinned(self.data_dir()?, &chat, pinned).map_err(prefs_error)?;
         Ok(json!({ "pinned": pinned }))
+    }
+
+    /// `contacts.set_looks {looks: [{address, look}], if_none}`: keeps (or
+    /// with `look: null` forgets) the look of each friend named, all in one
+    /// read, change and write of the chat controls file. With `if_none:
+    /// true` a friend who already has a look keeps it. An address that is
+    /// no saved friend is skipped and named in `not_contacts`; the others
+    /// are done. `{"looks": [{address, look?}], "not_contacts": [address]}`:
+    /// each friend named once, in the order named, with the look now kept
+    /// (none: forgotten, or not kept because the file is full).
+    pub(crate) fn contacts_set_looks(&self, args: &Args) -> OpResult {
+        let if_none = args
+            .opt_bool("if_none")?
+            .ok_or_else(|| ApiError::bad_request("\"if_none\" is required (true or false)"))?;
+        let asked = looks_arg(args)?;
+        self.identity()?;
+        let dir = self.data_dir()?;
+        // No friend is removed under this (contacts.remove forgets a look
+        // under the same lock), so none is kept for a friend just removed.
+        let _guard = lock(&self.contacts_lock);
+        let contacts = self.contacts()?;
+        // As `Inner::contact` finds a friend: by the saved address, in any
+        // case and with or without the display form's dashes.
+        let by_address: HashMap<String, &ContactView> = contacts
+            .iter()
+            .map(|c| (c.address.to_ascii_lowercase(), c))
+            .collect();
+        let mut changes: Vec<(String, Option<u16>)> = Vec::new();
+        // Each friend named, once, in the order named: their address as
+        // saved, and their chat.
+        let mut friends: Vec<(&str, String)> = Vec::new();
+        let mut named: HashSet<&str> = HashSet::new();
+        let mut not_contacts: Vec<&str> = Vec::new();
+        for (address, look) in &asked {
+            let found = by_address
+                .get(&raven_core::address::from_display(address))
+                .or_else(|| by_address.get(&address.trim().to_ascii_lowercase()));
+            let Some(friend) = found else {
+                not_contacts.push(address);
+                continue;
+            };
+            let chat = chat_prefs::contact_chat(&friend.pub_hex);
+            if named.insert(friend.address.as_str()) {
+                friends.push((&friend.address, chat.clone()));
+            }
+            changes.push((chat, *look));
+        }
+        let kept = chat_prefs::set_looks(dir, &changes, if_none).map_err(prefs_error)?;
+        let kept: HashMap<&str, Option<u16>> = changes
+            .iter()
+            .map(|(chat, _)| chat.as_str())
+            .zip(kept)
+            .collect();
+        let looks: Vec<Value> = friends
+            .iter()
+            .map(|(address, chat)| {
+                let mut one = serde_json::Map::new();
+                one.insert("address".into(), (*address).into());
+                if let Some(look) = kept.get(chat.as_str()).copied().flatten() {
+                    one.insert("look".into(), look.into());
+                }
+                Value::Object(one)
+            })
+            .collect();
+        Ok(json!({ "looks": looks, "not_contacts": not_contacts }))
     }
 
     /// `chats.list {}`: every chat with a friend and every group, pinned

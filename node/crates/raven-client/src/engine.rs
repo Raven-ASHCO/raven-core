@@ -292,6 +292,7 @@ impl Inner {
             "contacts.block" => |me, args| me.contacts_block(args),
             "contacts.unblock" => |me, args| me.contacts_unblock(args),
             "contacts.unverify" => |me, args| me.contacts_unverify(args),
+            "contacts.set_looks" => |me, args| me.contacts_set_looks(args),
             // Warm the Tor path to a friend ahead of a send (warm.rs; the warm
             // gate, lab only).
             "contacts.warm" => |me, args| me.contacts_warm(args),
