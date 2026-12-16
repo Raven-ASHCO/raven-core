@@ -6,13 +6,27 @@
 //! (raven-client's `chats.*` ops). Nothing of it is ever sent: the other
 //! person is never told.
 //!
+//! It also keeps each friend's look: one small number an app gives a friend
+//! who has no picture, naming which of the app's own drawings stands for
+//! them ([`set_looks`]). The number means nothing here: it is kept so that
+//! the drawing stays the same when other friends come and go, and it leaves
+//! with the contact ([`forget`]). Like the rest it is never sent.
+//!
 //! [`CHAT_PREFS_FILE`] holds `{"pinned": [chat, ...], "hidden": [{"chat":
-//! chat, "at_ms": ms}, ...]}`, a chat being [`contact_chat`] or
-//! [`group_chat`]. It names friends' keys and groups, so it is sealed (RMS1
-//! kind 129) in a sealed profile; a plain profile keeps plain JSON, and the
-//! migration seals it with the rest. A file with nothing in it is removed.
+//! chat, "at_ms": ms}, ...], "looks": {chat: number, ...}}`, a chat being
+//! [`contact_chat`] or [`group_chat`] (`looks` has friends only, and is left
+//! out while none is kept). It names friends' keys and groups, so it is
+//! sealed (RMS1 kind 129) in a sealed profile; a plain profile keeps plain
+//! JSON, and the migration seals it with the rest. A file with nothing in it
+//! is removed.
+//!
+//! A build from before the looks reads a file that has them (it ignores the
+//! part) and writes the file without them at its next pin or delete: the
+//! looks are gone then, and the app gives them anew.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +39,14 @@ pub const CHAT_PREFS_FILE: &str = "chat_prefs.json";
 pub const CHAT_PREFS_LOCK: &str = ".at_rest.chat_prefs.lock.sqlite";
 
 /// At most this many pinned chats and as many hidden ones are kept (the
-/// oldest go first): a contact book holds far fewer friends and groups.
+/// oldest go first): a contact book holds far fewer friends and groups. At
+/// most this many looks too, and there nothing goes: a kept look never
+/// changes, so once this many are kept a further friend's is not kept
+/// ([`set_looks`] says so in its answer).
 pub const MAX_CHATS: usize = 1024;
+
+/// The chats with friends start with this ([`contact_chat`]).
+const CONTACT_PREFIX: &str = "contact:";
 
 /// One chat deleted from the list at `at_ms` (Raven's clock): hidden while
 /// no message newer than that arrived.
@@ -44,11 +64,42 @@ pub struct ChatPrefs {
     pub pinned: Vec<String>,
     #[serde(default)]
     pub hidden: Vec<HiddenChat>,
+    /// Each friend's look, by their chat ([`contact_chat`]): a number an
+    /// app chose, which Raven only keeps. Left out of the file while empty,
+    /// so a file without looks is byte for byte what it was before them.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_looks"
+    )]
+    pub looks: BTreeMap<String, u16>,
+}
+
+/// The `looks` part as it is kept: an entry that is no friend's chat, or
+/// whose number is not 0..=65535 (another build's, a hand edit), counts as
+/// none and is gone at the next write; it never makes the pins unreadable.
+fn read_looks<'de, D>(from: D) -> Result<BTreeMap<String, u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, serde_json::Value>>::deserialize(from)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(chat, number)| {
+            let look = u16::try_from(number.as_u64()?).ok()?;
+            is_contact_chat(&chat).then_some((chat, look))
+        })
+        .collect())
 }
 
 /// The chat with one friend: their key, lowercase hex.
 pub fn contact_chat(pub_hex: &str) -> String {
-    format!("contact:{}", pub_hex.trim().to_ascii_lowercase())
+    format!("{CONTACT_PREFIX}{}", pub_hex.trim().to_ascii_lowercase())
+}
+
+fn is_contact_chat(chat: &str) -> bool {
+    chat.starts_with(CONTACT_PREFIX)
 }
 
 /// A group chat: its id, lowercase hex.
@@ -89,18 +140,71 @@ impl ChatPrefs {
         self.hidden.truncate(MAX_CHATS);
     }
 
+    /// The look kept for the chat with a friend, when one is.
+    pub fn look(&self, chat: &str) -> Option<u16> {
+        self.looks.get(chat).copied()
+    }
+
+    /// Keeps `look` for the chat with a friend, or forgets it (`None`).
+    /// With `if_none` a look already kept stays. A new one is not kept once
+    /// [`MAX_CHATS`] are.
+    fn set_look(&mut self, chat: &str, look: Option<u16>, if_none: bool) {
+        let Some(look) = look else {
+            self.looks.remove(chat);
+            return;
+        };
+        let full = self.looks.len() >= MAX_CHATS;
+        match self.looks.get_mut(chat) {
+            Some(_) if if_none => {}
+            Some(kept) => *kept = look,
+            None if full => {}
+            None => {
+                self.looks.insert(chat.to_owned(), look);
+            }
+        }
+    }
+
     fn forget(&mut self, chat: &str) {
         self.pinned.retain(|p| p != chat);
         self.hidden.retain(|h| h.chat != chat);
+        self.looks.remove(chat);
     }
 
     fn is_empty(&self) -> bool {
-        self.pinned.is_empty() && self.hidden.is_empty()
+        self.pinned.is_empty() && self.hidden.is_empty() && self.looks.is_empty()
     }
 }
 
 fn prefs_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CHAT_PREFS_FILE)
+}
+
+/// How often this process changed the file of each data dir ([`writes`]).
+static WRITES: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// One name for a data dir, however it was reached (a link on the way).
+fn writes_key(data_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+}
+
+fn note_write(data_dir: &Path) {
+    let mut writes = WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = writes.entry(writes_key(data_dir)).or_default();
+    *count = count.saturating_add(1);
+}
+
+/// How many times this process wrote [`CHAT_PREFS_FILE`] of `data_dir` (a
+/// removal once nothing was left counts as one). A count, nothing of the
+/// file: the tests read it to hold that one call is one write.
+pub fn writes(data_dir: &Path) -> u64 {
+    WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&writes_key(data_dir))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The saved chat controls; nothing pinned or hidden without a file. An
@@ -136,13 +240,18 @@ fn edit(data_dir: &Path, change: impl FnOnce(&mut ChatPrefs)) -> Result<(), AtRe
     }
     if prefs.is_empty() {
         match std::fs::remove_file(&path) {
-            Ok(()) => crate::paths::sync_dir_best_effort(data_dir),
+            Ok(()) => {
+                crate::paths::sync_dir_best_effort(data_dir);
+                note_write(data_dir);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(AtRestError::Io(e.to_string())),
         }
         return Ok(());
     }
-    lock.store_json(&prefs)
+    lock.store_json(&prefs)?;
+    note_write(data_dir);
+    Ok(())
 }
 
 /// Pin `chat` to the top of the chat list, or unpin it. `pinned` as asked.
@@ -157,8 +266,40 @@ pub fn hide(data_dir: &Path, chat: &str, at_ms: u64) -> Result<(), AtRestError> 
     edit(data_dir, |p| p.hide(chat, at_ms))
 }
 
+/// Keep, change or forget friends' looks, all of them in one read, change
+/// and write of the file under its writer lock (one sealed write, however
+/// many friends). Each entry names the chat with a friend ([`contact_chat`])
+/// and the look to keep for it (0..=65535, a number the app chose and Raven
+/// does not read), or `None` to forget it. With `if_none` a friend who
+/// already has a look keeps it (two apps on one profile: the first one's
+/// stays); a `None` forgets whatever `if_none` says. An entry that names no
+/// friend's chat (a group) is left out. The same chat twice: in the order
+/// given.
+///
+/// The answer has, for each entry in the order given, the look now kept for
+/// that chat: the one asked for, the one that was there first (`if_none`),
+/// or `None` (forgotten, a group, or not kept because [`MAX_CHATS`] looks
+/// are kept already). Errors as [`set_pinned`]'s; nothing is written then.
+pub fn set_looks(
+    data_dir: &Path,
+    changes: &[(String, Option<u16>)],
+    if_none: bool,
+) -> Result<Vec<Option<u16>>, AtRestError> {
+    let mut kept = Vec::new();
+    edit(data_dir, |p| {
+        for (chat, look) in changes {
+            if is_contact_chat(chat) {
+                p.set_look(chat, *look, if_none);
+            }
+        }
+        kept = changes.iter().map(|(chat, _)| p.look(chat)).collect();
+    })?;
+    Ok(kept)
+}
+
 /// Forget everything kept for `chat` (its contact was removed, or the group
-/// left for good). Nothing is made when there is no file.
+/// left for good): its pin, its deletion and its look. Nothing is made when
+/// there is no file.
 pub fn forget(data_dir: &Path, chat: &str) -> Result<(), AtRestError> {
     if std::fs::symlink_metadata(prefs_path(data_dir))
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -251,5 +392,297 @@ mod tests {
             Err(AtRestError::KeyUnavailable(_))
         ));
         assert_eq!(std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap(), bytes);
+    }
+
+    fn friend(n: u8) -> String {
+        contact_chat(&hex::encode([n; 32]))
+    }
+
+    fn give(chats: &[(&String, u16)]) -> Vec<(String, Option<u16>)> {
+        chats
+            .iter()
+            .map(|(chat, look)| ((*chat).clone(), Some(*look)))
+            .collect()
+    }
+
+    /// Looks are kept, changed and forgotten; with `if_none` the one that
+    /// was there first stays; a group gets none; a profile without an
+    /// identity gets nothing at all.
+    #[test]
+    fn looks_are_kept_changed_and_forgotten() {
+        let bare = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            set_looks(bare.path(), &give(&[(&friend(1), 7)]), true),
+            Err(AtRestError::NoIdentity)
+        ));
+        assert_eq!(std::fs::read_dir(bare.path()).unwrap().count(), 0);
+
+        let dir = profile();
+        let dd = dir.path();
+        let (bob, carol, dave) = (friend(1), friend(2), friend(3));
+        assert_eq!(load(dd).unwrap().look(&bob), None);
+
+        // Two at once: both kept, the lowest and the highest number.
+        let kept = set_looks(dd, &give(&[(&bob, 0), (&carol, u16::MAX)]), true).unwrap();
+        assert_eq!(kept, [Some(0), Some(u16::MAX)]);
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&bob), Some(0));
+        assert_eq!(prefs.look(&carol), Some(u16::MAX));
+        assert_eq!(prefs.look(&dave), None);
+        assert!(prefs.pinned.is_empty() && prefs.hidden.is_empty());
+
+        // if_none: Bob keeps his, Dave (who had none) gets the one asked
+        // for, and the answer says what is kept now.
+        let kept = set_looks(dd, &give(&[(&bob, 99), (&dave, 300)]), true).unwrap();
+        assert_eq!(kept, [Some(0), Some(300)]);
+        assert_eq!(load(dd).unwrap().look(&bob), Some(0));
+
+        // Without it the new number replaces the old one.
+        let kept = set_looks(dd, &give(&[(&bob, 99)]), false).unwrap();
+        assert_eq!(kept, [Some(99)]);
+        assert_eq!(load(dd).unwrap().look(&bob), Some(99));
+        assert_eq!(load(dd).unwrap().look(&carol), Some(u16::MAX), "untouched");
+
+        // None forgets one, whatever if_none says; the others stay.
+        let kept = set_looks(dd, &[(bob.clone(), None), (carol.clone(), None)], true).unwrap();
+        assert_eq!(kept, [None, None]);
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&bob), None);
+        assert_eq!(prefs.look(&carol), None);
+        assert_eq!(prefs.look(&dave), Some(300));
+
+        // The same friend twice in one call: in the order given.
+        let twice = give(&[(&bob, 5), (&bob, 6)]);
+        assert_eq!(set_looks(dd, &twice, true).unwrap(), [Some(5), Some(5)]);
+        assert_eq!(set_looks(dd, &twice, false).unwrap(), [Some(6), Some(6)]);
+
+        // Friends only: a group's chat is left out.
+        let club = group_chat("BEEF");
+        let kept = set_looks(dd, &give(&[(&club, 8)]), false).unwrap();
+        assert_eq!(kept, [None]);
+        assert!(!load(dd).unwrap().looks.contains_key(&club));
+    }
+
+    /// A removed contact leaves nothing behind: `forget` takes the look
+    /// with the pin, and the file goes once nothing is left in it; a pin
+    /// and an unpin beside a look leave the look alone.
+    #[test]
+    fn forget_takes_the_look_and_a_file_with_nothing_left_is_removed() {
+        let dir = profile();
+        let dd = dir.path();
+        let (bob, carol) = (friend(1), friend(2));
+        set_looks(dd, &give(&[(&bob, 41), (&carol, 42)]), true).unwrap();
+        set_pinned(dd, &bob, true).unwrap();
+        hide(dd, &bob, T).unwrap();
+        set_pinned(dd, &bob, false).unwrap();
+        assert_eq!(load(dd).unwrap().look(&bob), Some(41), "a pin is no look");
+
+        forget(dd, &bob).unwrap();
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&bob), None);
+        assert!(!prefs.is_pinned(&bob) && !prefs.is_hidden(&bob, 0));
+        assert_eq!(prefs.look(&carol), Some(42), "only the one forgotten");
+        let text = std::fs::read_to_string(dd.join(CHAT_PREFS_FILE)).unwrap();
+        assert!(!text.contains(&bob), "the removed friend's key is gone");
+
+        // Only a look left, and it goes: the file goes with it.
+        assert!(dd.join(CHAT_PREFS_FILE).exists());
+        forget(dd, &carol).unwrap();
+        assert!(!dd.join(CHAT_PREFS_FILE).exists(), "nothing left: removed");
+        // The same through a look cleared.
+        set_looks(dd, &give(&[(&bob, 1)]), true).unwrap();
+        assert!(dd.join(CHAT_PREFS_FILE).exists());
+        set_looks(dd, &[(bob.clone(), None)], false).unwrap();
+        assert!(!dd.join(CHAT_PREFS_FILE).exists(), "nothing left: removed");
+    }
+
+    /// The bound: MAX_CHATS looks are kept and a further friend's is not
+    /// (the answer says so); nothing kept goes or changes; a kept one can
+    /// still be changed, and a place freed is free.
+    #[test]
+    fn looks_are_bounded_and_a_kept_one_never_goes() {
+        let dir = profile();
+        let dd = dir.path();
+        let chat = |i: usize| contact_chat(&format!("{i:064x}"));
+        let all: Vec<(String, Option<u16>)> = (0..MAX_CHATS + 3)
+            .map(|i| (chat(i), Some(i as u16)))
+            .collect();
+        let kept = set_looks(dd, &all, true).unwrap();
+        assert_eq!(kept.len(), MAX_CHATS + 3);
+        for (i, look) in kept.iter().enumerate() {
+            let want = (i < MAX_CHATS).then_some(i as u16);
+            assert_eq!(*look, want, "friend {i}");
+        }
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.looks.len(), MAX_CHATS);
+        assert_eq!(prefs.look(&chat(0)), Some(0), "the first one stays");
+        assert_eq!(prefs.look(&chat(MAX_CHATS)), None);
+
+        // Full: a kept one changes, a new one is still not kept.
+        let kept = set_looks(
+            dd,
+            &[(chat(0), Some(9)), (chat(MAX_CHATS + 1), Some(9))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept, [Some(9), None]);
+        assert_eq!(load(dd).unwrap().looks.len(), MAX_CHATS);
+
+        // One forgotten: its place is free for the next.
+        forget(dd, &chat(1)).unwrap();
+        let kept = set_looks(dd, &[(chat(MAX_CHATS + 1), Some(77))], true).unwrap();
+        assert_eq!(kept, [Some(77)]);
+        assert_eq!(load(dd).unwrap().looks.len(), MAX_CHATS);
+    }
+
+    /// One call is one write of the file, however many friends it names;
+    /// a call that changes nothing writes nothing; the bytes of a file
+    /// without looks are what they were before looks.
+    #[test]
+    fn many_looks_are_one_write_and_no_change_is_none() {
+        let dir = profile();
+        let dd = dir.path();
+        assert_eq!(writes(dd), 0);
+        let fifty: Vec<(String, Option<u16>)> =
+            (1..=50u8).map(|n| (friend(n), Some(n.into()))).collect();
+        set_looks(dd, &fifty, true).unwrap();
+        assert_eq!(writes(dd), 1, "fifty friends, one write");
+        assert_eq!(load(dd).unwrap().looks.len(), 50);
+
+        // The same again changes nothing: no write, the same file.
+        let file = dd.join(CHAT_PREFS_FILE);
+        let before = std::fs::read(&file).unwrap();
+        let other: Vec<(String, Option<u16>)> =
+            (1..=50u8).map(|n| (friend(n), Some(900))).collect();
+        set_looks(dd, &other, true).unwrap();
+        set_looks(dd, &fifty, false).unwrap();
+        set_looks(dd, &[], false).unwrap();
+        assert_eq!(writes(dd), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // Each change of another kind is one more.
+        set_pinned(dd, &friend(1), true).unwrap();
+        assert_eq!(writes(dd), 2);
+        set_looks(dd, &other, false).unwrap();
+        assert_eq!(writes(dd), 3);
+
+        // Without looks the file is byte for byte the one of before them.
+        let plain = profile();
+        set_pinned(plain.path(), &friend(1), true).unwrap();
+        hide(plain.path(), &friend(2), T).unwrap();
+        set_looks(plain.path(), &give(&[(&friend(3), 3)]), true).unwrap();
+        forget(plain.path(), &friend(3)).unwrap();
+        #[derive(Serialize)]
+        struct Before<'a> {
+            pinned: &'a [String],
+            hidden: &'a [HiddenChat],
+        }
+        let prefs = load(plain.path()).unwrap();
+        let want = serde_json::to_vec_pretty(&Before {
+            pinned: &prefs.pinned,
+            hidden: &prefs.hidden,
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(plain.path().join(CHAT_PREFS_FILE)).unwrap(),
+            want
+        );
+    }
+
+    /// Old and new: a file written before looks loads (no looks), and its
+    /// pins stay through the first look; an entry this build cannot read
+    /// (a number out of range, no number, a group) counts as none and never
+    /// makes the pins unreadable; a `looks` part that is no object does.
+    #[test]
+    fn a_file_from_before_looks_loads_and_an_odd_entry_counts_as_none() {
+        let dir = profile();
+        let dd = dir.path();
+        let file = dd.join(CHAT_PREFS_FILE);
+        let (bob, carol) = (friend(1), friend(2));
+        let old = serde_json::json!({
+            "pinned": [bob],
+            "hidden": [{"chat": carol, "at_ms": T}],
+        });
+        std::fs::write(&file, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let prefs = load(dd).unwrap();
+        assert!(prefs.looks.is_empty());
+        assert!(prefs.is_pinned(&bob) && prefs.is_hidden(&carol, 0));
+        set_looks(dd, &give(&[(&carol, 12)]), true).unwrap();
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&carol), Some(12));
+        assert!(prefs.is_pinned(&bob) && prefs.is_hidden(&carol, 0));
+
+        let odd = serde_json::json!({
+            "pinned": [bob],
+            "looks": {
+                bob.clone(): 65536,
+                carol.clone(): 65535,
+                friend(3): -1,
+                friend(4): "7",
+                friend(5): 1.5,
+                friend(6): null,
+                group_chat("BEEF"): 3,
+            },
+            "a_part_of_a_later_build": true,
+        });
+        std::fs::write(&file, serde_json::to_vec_pretty(&odd).unwrap()).unwrap();
+        let prefs = load(dd).unwrap();
+        assert!(prefs.is_pinned(&bob), "the pins still read");
+        assert_eq!(prefs.looks.len(), 1, "{:?}", prefs.looks);
+        assert_eq!(prefs.look(&carol), Some(65535));
+        // The next write keeps what was read and drops the rest.
+        set_looks(dd, &give(&[(&bob, 1)]), true).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("65536") && !text.contains("group:"),
+            "{text}"
+        );
+        assert_eq!(load(dd).unwrap().look(&bob), Some(1));
+
+        for (part, reads) in [("null", true), ("{}", true), ("[]", false), ("7", false)] {
+            let text = format!(r#"{{"pinned": [], "looks": {part}}}"#);
+            std::fs::write(&file, &text).unwrap();
+            assert_eq!(load(dd).is_ok(), reads, "looks: {part}");
+            // A file that cannot be read is never written over.
+            let set = set_looks(dd, &give(&[(&bob, 2)]), true);
+            assert_eq!(set.is_ok(), reads, "looks: {part}");
+            if !reads {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            }
+        }
+    }
+
+    /// Privacy: in a sealed profile the looks are inside the sealed file
+    /// (no key and no number readable in it), they survive the migration,
+    /// and without the key a call is refused and the file stays as it was.
+    #[test]
+    fn looks_are_sealed_in_a_sealed_profile() {
+        let dir = profile();
+        let dd = dir.path();
+        let key = "cd".repeat(32);
+        let bob = contact_chat(&key);
+        set_looks(dd, &give(&[(&bob, 48_879)]), true).unwrap();
+        let plain = std::fs::read_to_string(dd.join(CHAT_PREFS_FILE)).unwrap();
+        assert!(plain.contains("48879") && plain.contains(&key), "{plain}");
+        seal(dd);
+        let bytes = std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap();
+        assert!(at_rest::is_sealed_as(Kind::ChatPrefs, &bytes), "migrated");
+        assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()));
+        assert!(!bytes.windows(5).any(|w| w == b"48879"));
+        assert!(!bytes.windows(5).any(|w| w == b"looks"));
+        assert_eq!(load(dd).unwrap().look(&bob), Some(48_879));
+        set_looks(dd, &give(&[(&friend(9), 3)]), true).unwrap();
+        let bytes = std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap();
+        assert!(at_rest::is_sealed_as(Kind::ChatPrefs, &bytes));
+        assert_eq!(load(dd).unwrap().look(&friend(9)), Some(3));
+
+        at_rest::forget_cached_keys(dd);
+        let before = writes(dd);
+        assert!(matches!(
+            set_looks(dd, &give(&[(&bob, 1)]), false),
+            Err(AtRestError::KeyUnavailable(_))
+        ));
+        assert_eq!(std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap(), bytes);
+        assert_eq!(writes(dd), before, "refused: nothing written");
     }
 }

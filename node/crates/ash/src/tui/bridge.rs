@@ -1682,6 +1682,7 @@ impl ChatPrefsView {
                     at_ms: *at_ms,
                 })
                 .collect(),
+            ..ChatPrefs::default()
         })
     }
 }

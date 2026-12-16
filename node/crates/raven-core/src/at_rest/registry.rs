@@ -197,8 +197,9 @@ pub const FILES: &[FileRule] = &[
         Kind::DesktopPrivate,
         ".at_rest.desktop_private.lock.sqlite",
     ),
-    // The chat controls (0.1.1): pinned chats and the ones deleted from the
-    // chat list, shared by every UI on this device. RMS1 in a sealed profile.
+    // The chat controls (0.1.1): pinned chats, the ones deleted from the
+    // chat list and friends' looks, shared by every UI on this device. RMS1
+    // in a sealed profile.
     sealed(
         crate::chat_prefs::CHAT_PREFS_FILE,
         Kind::ChatPrefs,
