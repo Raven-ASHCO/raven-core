@@ -538,6 +538,85 @@ fn a_look_left_by_a_removal_is_dropped_and_never_shown_again() {
     assert_eq!(looks_of(&a, &[&b, &c, &d]), [Some(1), Some(20), None]);
 }
 
+/// Adding a friend is never refused for a look: when the look left for
+/// their key cannot be forgotten (another program holds the chat controls'
+/// lock all the while), `contacts.add` answers the friend with no error and
+/// does not wait the ten seconds other writers wait for that lock. The
+/// number of before is then the friend's look: the add's answer and the
+/// list show it, the next `contacts.set_looks` does not drop it (the key is
+/// a friend's again), `if_none: true` keeps it and `if_none: false`
+/// replaces it. Nothing else is lost.
+#[test]
+fn adding_a_friend_is_never_refused_for_a_look_that_cannot_be_forgotten() {
+    use std::sync::mpsc;
+    let a = Peer::new("Held A");
+    let b = Peer::new("Held B");
+    let c = Peer::new("Held C");
+    a.befriend(&b, None);
+    a.befriend(&c, None);
+    let file = a.path.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+    let c_key = key_of(&a, &c);
+    set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": 1},
+            {"address": c.address(), "look": 2},
+        ]),
+        true,
+    );
+    a.ok("chats.pin", json!({"address": b.address(), "pinned": true}));
+    // Carol leaves the friends list and her look stays in the file.
+    a.ok("contacts.remove", json!({"address": c.address()}));
+    let chat = raven_core::chat_prefs::contact_chat(&c_key);
+    raven_core::chat_prefs::set_looks(&a.path, &[(chat, Some(2))], true, || None).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let started = writes(&a);
+
+    // Another holder keeps the file's writer lock while she is added again.
+    let (held, is_held) = mpsc::channel();
+    let (let_go, asked_to_let_go) = mpsc::channel::<()>();
+    let (dir, held_file) = (a.path.as_path(), file.as_path());
+    let began = Instant::now();
+    let added = std::thread::scope(|s| {
+        s.spawn(move || {
+            let kind = raven_core::at_rest::Kind::ChatPrefs;
+            let lock = raven_core::at_rest::lock_file(dir, held_file, kind).unwrap();
+            held.send(()).unwrap();
+            // Until the other end is dropped.
+            let _ = asked_to_let_go.recv();
+            drop(lock);
+        });
+        is_held.recv().unwrap();
+        let added = common::raw(
+            &a.client,
+            "contacts.add",
+            json!({"text": c.me["invite"], "name": "Friend Held C"}),
+        );
+        drop(let_go);
+        added
+    });
+    let waited = began.elapsed();
+    assert_eq!(added["ok"], true, "{added}");
+    assert!(added.get("error").is_none(), "{added}");
+    assert_eq!(added["result"]["contact"]["address"], c.address().as_str());
+    assert_eq!(added["result"]["contact"]["look"], 2, "{added}");
+    assert!(waited < Duration::from_secs(8), "the add waited {waited:?}");
+    // Nothing is lost: the file is as it was, and was not written.
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_writes(&a, started, "a look that could not be forgotten");
+    assert_eq!(looks_of(&a, &[&b, &c]), [Some(1), Some(2)]);
+    assert_eq!(contact_of(&a, &b)["pinned"], true);
+
+    // She is a friend again, so no call drops the look; an app that gives
+    // looks with if_none keeps it, and one that replaces it can.
+    let kept = set_looks(&a, json!([{"address": c.address(), "look": 30}]), true);
+    assert_eq!(kept["looks"][0]["look"], 2, "{kept}");
+    assert_writes(&a, started, "nothing to drop, nothing to change");
+    let replaced = set_looks(&a, json!([{"address": c.address(), "look": 30}]), false);
+    assert_eq!(replaced["looks"][0]["look"], 30, "{replaced}");
+    assert_eq!(looks_of(&a, &[&b, &c]), [Some(1), Some(30)]);
+}
+
 fn contact_views_has(p: &Peer, friend: &Peer) -> bool {
     ash_engine::engine::contact_views(&p.path)
         .unwrap()

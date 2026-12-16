@@ -11,8 +11,9 @@
 //! them ([`set_looks`]). The number means nothing here: it is kept so that
 //! the drawing stays the same when other friends come and go, and it leaves
 //! with the contact ([`forget`]; what a removal could not forget goes at the
-//! next [`set_looks`], and a contact saved anew starts with none,
-//! [`forget_look`]). Like the rest it is never sent.
+//! next [`set_looks`], or when that contact is saved anew, [`forget_look`];
+//! both forgets are best effort for their callers). Like the rest it is
+//! never sent.
 //!
 //! [`CHAT_PREFS_FILE`] holds `{"pinned": [chat, ...], "hidden": [{"chat":
 //! chat, "at_ms": ms}, ...], "looks": {chat: number, ...}}`, a chat being
@@ -36,6 +37,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +58,12 @@ pub const MAX_CHATS: usize = 1024;
 
 /// The chats with friends start with this ([`contact_chat`]).
 const CONTACT_PREFIX: &str = "contact:";
+
+/// How long [`forget_look`] waits for the file's writer lock while another
+/// program holds it: long enough for that program's one write to end, and
+/// short for a person who is adding a friend. (The other writers wait the
+/// 10 s of [`at_rest::lock_file`].)
+const FORGET_LOOK_WAIT: Duration = Duration::from_secs(1);
 
 /// One chat deleted from the list at `at_ms` (Raven's clock): hidden while
 /// no message newer than that arrived.
@@ -262,13 +270,26 @@ pub fn load(data_dir: &Path) -> Result<ChatPrefs, AtRestError> {
 /// (`NoIdentity`) on a profile without an identity, where a file would make
 /// the first `raven init` refuse the profile.
 fn edit(data_dir: &Path, change: impl FnOnce(&mut ChatPrefs)) -> Result<(), AtRestError> {
+    edit_within(data_dir, None, change)
+}
+
+/// [`edit`]; `wait`: how long to wait for the writer lock while another
+/// holds it (`None`: the usual 10 s).
+fn edit_within(
+    data_dir: &Path,
+    wait: Option<Duration>,
+    change: impl FnOnce(&mut ChatPrefs),
+) -> Result<(), AtRestError> {
     if !crate::identity_store::identity_recorded(data_dir)
         .map_err(|e| AtRestError::Io(e.to_string()))?
     {
         return Err(AtRestError::NoIdentity);
     }
     let path = prefs_path(data_dir);
-    let lock = at_rest::lock_file(data_dir, &path, Kind::ChatPrefs)?;
+    let lock = match wait {
+        Some(wait) => at_rest::lock_file_within(data_dir, &path, Kind::ChatPrefs, wait)?,
+        None => at_rest::lock_file(data_dir, &path, Kind::ChatPrefs)?,
+    };
     let mut prefs = lock.load_json::<ChatPrefs>()?.unwrap_or_default();
     let before = prefs.clone();
     change(&mut prefs);
@@ -353,17 +374,21 @@ pub fn set_looks(
 
 /// Forget the look kept for `chat` and nothing else of it: `true` when one
 /// was kept. For a contact saved anew, before its row is saved: a look left
-/// from an earlier time this key was a contact is never shown for the new
-/// one. Nothing is locked or written while none is kept (no file, or no
-/// look for this chat in it), and a file that cannot be read now, which
-/// shows no look to anyone, is left as it is (`false`). An error only when
-/// a look is there and cannot be removed.
+/// from an earlier time this key was a contact is not kept for the new one.
+/// Nothing is locked or written while none is kept (no file, or no look for
+/// this chat in it), and a file that cannot be read now, which shows no
+/// look to anyone, is left as it is (`false`). An error only when a look is
+/// there and cannot be removed; the caller saves its contact all the same.
+/// It never holds an add up for long: where a look is there and another
+/// program holds the file's lock it waits [`FORGET_LOOK_WAIT`] at the most.
 pub fn forget_look(data_dir: &Path, chat: &str) -> Result<bool, AtRestError> {
     if !load(data_dir).is_ok_and(|prefs| prefs.look(chat).is_some()) {
         return Ok(false);
     }
     let mut had = false;
-    edit(data_dir, |p| had = p.looks.remove(chat).is_some())?;
+    edit_within(data_dir, Some(FORGET_LOOK_WAIT), |p| {
+        had = p.looks.remove(chat).is_some();
+    })?;
     Ok(had)
 }
 
@@ -949,6 +974,68 @@ mod tests {
         assert!(!forget_look(bare.path(), &carol).unwrap());
         let kept = std::fs::read_to_string(bare.path().join(CHAT_PREFS_FILE)).unwrap();
         assert_eq!(kept, text);
+    }
+
+    /// Adding a friend never waits long for a look. While another program
+    /// holds the file's writer lock (it is in the middle of a write),
+    /// `forget_look` waits its second, long enough for one write to end,
+    /// and not the ten of the other writers; then it says that it could not
+    /// and has changed nothing. With the lock free again the look goes.
+    #[test]
+    fn forget_look_waits_a_second_for_the_files_lock_and_not_ten() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+        let dir = profile();
+        let dd = dir.path();
+        let (bob, carol) = (friend(1), friend(2));
+        set_looks(dd, &give(&[(&bob, 41), (&carol, 42)]), true).unwrap();
+        set_pinned(dd, &bob, true).unwrap();
+        let file = dd.join(CHAT_PREFS_FILE);
+        let bytes = std::fs::read(&file).unwrap();
+        let started = writes(dd);
+
+        let (held, is_held) = mpsc::channel();
+        let (let_go, asked_to_let_go) = mpsc::channel::<()>();
+        let held_file = &file;
+        let (refused, waited, none_kept) = std::thread::scope(|s| {
+            s.spawn(move || {
+                let lock = at_rest::lock_file(dd, held_file, Kind::ChatPrefs).unwrap();
+                held.send(()).unwrap();
+                // Until the other end is dropped.
+                let _ = asked_to_let_go.recv();
+                drop(lock);
+            });
+            is_held.recv().unwrap();
+            let began = Instant::now();
+            let refused = forget_look(dd, &bob);
+            let waited = began.elapsed();
+            // No look kept for the chat: no lock is asked for, so no wait.
+            let began = Instant::now();
+            let none_kept = (forget_look(dd, &friend(3)), began.elapsed());
+            drop(let_go);
+            (refused, waited, none_kept)
+        });
+        assert!(matches!(refused, Err(AtRestError::Io(_))), "{refused:?}");
+        assert!(
+            waited >= Duration::from_millis(900),
+            "gave up after {waited:?}"
+        );
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        assert!(matches!(none_kept.0, Ok(false)), "{:?}", none_kept.0);
+        assert!(
+            none_kept.1 < Duration::from_millis(900),
+            "{:?}",
+            none_kept.1
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "nothing changed");
+        assert_eq!(writes(dd), started);
+
+        // The lock is free again: the look goes, and only the look.
+        assert!(forget_look(dd, &bob).unwrap());
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&bob), None);
+        assert_eq!(prefs.look(&carol), Some(42));
+        assert!(prefs.is_pinned(&bob));
     }
 
     /// Privacy: in a sealed profile the looks are inside the sealed file

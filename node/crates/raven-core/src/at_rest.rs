@@ -1865,6 +1865,25 @@ pub fn lock_file(data_dir: &Path, path: &Path, kind: Kind) -> Result<FileLock, A
     })
 }
 
+/// [`lock_file`] by a caller that must not wait the 10 s of
+/// [`DataDirLock::acquire`] for another writer: `wait` at the most
+/// ([`DataDirLock::acquire_within`]; a lock still held then is refused as
+/// after the usual wait).
+pub fn lock_file_within(
+    data_dir: &Path,
+    path: &Path,
+    kind: Kind,
+    wait: Duration,
+) -> Result<FileLock, AtRestError> {
+    let lock = sealed_rule(data_dir, path, kind)?;
+    Ok(FileLock {
+        data_dir: data_dir.to_path_buf(),
+        path: path.to_path_buf(),
+        kind,
+        _lock: DataDirLock::acquire_within(data_dir, lock, wait).map_err(AtRestError::Io)?,
+    })
+}
+
 /// The name [`FILES`] knows `path` by: its path below the data dir with `/`
 /// separators, or its file name.
 fn registered_name(data_dir: &Path, path: &Path) -> String {

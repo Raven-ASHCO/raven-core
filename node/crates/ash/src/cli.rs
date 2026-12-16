@@ -7369,9 +7369,10 @@ fn save_contact_from(
             }
         }),
     };
-    // A contact saved anew starts with no look ([`forget_earlier_look`]).
+    // A contact saved anew starts with no look ([`forget_earlier_look`]:
+    // tried first, and never a reason not to save).
     if prior.is_none() {
-        forget_earlier_look(data_dir, &row.pub_hex)?;
+        forget_earlier_look(data_dir, &row.pub_hex);
     }
     contacts.push(row);
     save_contacts(data_dir, &contacts)?;
@@ -8451,8 +8452,9 @@ fn confirm_contact_removal() -> bool {
 /// ([`raven_core::chat_prefs::forget`]). After the book is saved, and best
 /// effort: a removal is the user's own act and is never refused or undone
 /// because the chat controls cannot be written (a file that does not read
-/// would then keep a contact for good). A look left so is not shown again
-/// ([`forget_earlier_look`]) and goes at the next `contacts.set_looks`.
+/// would then keep a contact for good). A look left so goes at the next
+/// `contacts.set_looks`, or when that contact is saved anew
+/// ([`forget_earlier_look`]).
 fn forget_chat_controls(data_dir: &Path, pub_hex: &str) {
     if let Err(e) =
         raven_core::chat_prefs::forget(data_dir, &raven_core::chat_prefs::contact_chat(pub_hex))
@@ -8467,19 +8469,29 @@ fn forget_chat_controls(data_dir: &Path, pub_hex: &str) {
 /// A contact saved anew starts with no look: one still kept for this key
 /// from an earlier time it was a contact (its removal could not write the
 /// chat controls, or a version from before looks removed it) is forgotten
-/// before the row is saved, so no app is shown it for the new contact.
-/// Nothing is locked or written while none is kept
-/// ([`raven_core::chat_prefs::forget_look`]). An error only when one is
-/// there and cannot be removed: the caller saves nothing then.
-fn forget_earlier_look(data_dir: &Path, pub_hex: &str) -> Result<(), String> {
+/// before the row is saved. Best effort, as the forget at a removal
+/// ([`forget_chat_controls`]): adding a friend is never refused, skipped or
+/// left unsaved for a look. One that cannot be forgotten stays the
+/// contact's look, and this is the note about it (no address, no key).
+/// Nothing is locked or written while none is kept, and where one is the
+/// file's lock is waited for a second at the most
+/// ([`raven_core::chat_prefs::forget_look`]).
+fn earlier_look_note(data_dir: &Path, pub_hex: &str) -> Option<String> {
     raven_core::chat_prefs::forget_look(data_dir, &raven_core::chat_prefs::contact_chat(pub_hex))
-        .map(|_| ())
-        .map_err(|e| {
+        .err()
+        .map(|e| {
             format!(
-                "could not forget the look kept for this key from before, nothing saved: {}",
+                "note: could not forget the look kept for this contact from before ({})",
                 sanitize_terminal_line(&e.to_string())
             )
         })
+}
+
+/// [`earlier_look_note`], said on stderr.
+fn forget_earlier_look(data_dir: &Path, pub_hex: &str) {
+    if let Some(note) = earlier_look_note(data_dir, pub_hex) {
+        eprintln!("{C_DIM}{note}{C_RESET}");
+    }
 }
 
 /// `ash contact remove`: the deliberate, local-only way to drop a contact or a
@@ -20999,14 +21011,16 @@ pub_hex     d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
         assert_eq!(run_blind_check(Some("K7Q4M"), &[ALICE_WORDS]), Ok(None));
     }
 
-    /// A contact saved anew starts with no look: when one left for its key
-    /// from before cannot be removed, nothing is saved (so no app is ever
-    /// shown it for the new contact). This folder has no identity on record,
-    /// where the chat controls take no write. A look kept for another key,
-    /// and a file that does not read, stop nothing and are not touched.
-    /// (The look that can be removed: tests/cli_chat_controls.rs.)
+    /// Adding a friend is never refused, skipped or left unsaved for a look.
+    /// A look left for the key from before that cannot be forgotten (this
+    /// folder has no identity on record, where the chat controls take no
+    /// write) stays, the contact is saved all the same, and the note about
+    /// it names no address and no key. Nothing else is lost: the file is as
+    /// it was. A look kept for another key, and a file that does not read,
+    /// give no note. (The look that can be forgotten, and the note as the
+    /// CLI prints it: tests/cli_chat_controls.rs.)
     #[test]
-    fn a_look_left_for_a_key_that_cannot_be_forgotten_stops_the_save() {
+    fn a_look_that_cannot_be_forgotten_never_stops_the_save() {
         use raven_core::chat_prefs::{contact_chat, CHAT_PREFS_FILE};
         let dir = tempfile::tempdir().unwrap();
         let dd = dir.path();
@@ -21018,19 +21032,28 @@ pub_hex     d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
 
         let left = format!(r#"{{"looks": {{"{}": 7}}}}"#, contact_chat(&pub_hex));
         std::fs::write(&file, &left).unwrap();
-        let err = add().unwrap_err();
+        let note = earlier_look_note(dd, &pub_hex).expect("a note");
         assert!(
-            err.starts_with(
-                "could not forget the look kept for this key from before, nothing saved"
-            ),
-            "{err}"
+            note.starts_with("note: could not forget the look kept for this contact from before ("),
+            "{note}"
         );
-        assert!(!err.contains(&pub_hex) && !err.contains(&address), "{err}");
-        assert!(load_contacts(dd).unwrap().is_empty());
+        assert!(
+            !note.contains(&pub_hex) && !note.contains(&address),
+            "{note}"
+        );
+        add().expect("saved all the same");
+        let saved = load_contacts(dd).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (saved[0].petname.as_str(), &saved[0].address),
+            ("Alice", &address)
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), left);
+        cmd_contact_remove(dd, None, Some("Alice"), None, true).unwrap();
 
         for other in [r#"{"looks": {"contact:00": 7}}"#, "{ not JSON"] {
             std::fs::write(&file, other).unwrap();
+            assert_eq!(earlier_look_note(dd, &pub_hex), None);
             add().unwrap();
             assert_eq!(load_contacts(dd).unwrap().len(), 1);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), other);

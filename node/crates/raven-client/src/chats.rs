@@ -19,8 +19,10 @@
 //!   an app gives so that the drawing it shows for a friend with no picture
 //!   stays the same. Raven only keeps it, in the same file; it is never
 //!   sent, and it goes with the contact: removing the friend forgets it,
-//!   each `contacts.set_looks` drops what a removal left behind, and a
-//!   friend added again starts with none.
+//!   each `contacts.set_looks` drops what a removal left behind, and
+//!   adding a friend again first forgets what was left for them (both
+//!   forgets are best effort: a friend is removed and added whatever comes
+//!   of them).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

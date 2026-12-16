@@ -4,7 +4,7 @@
 //!
 //! And a friend's look, which an app keeps beside the pins (the CLI has no
 //! command for it): it goes with the contact, a contact saved anew starts
-//! with none.
+//! with none, and a look that cannot be forgotten never stops an add.
 
 use std::io::Write;
 use std::path::Path;
@@ -410,4 +410,154 @@ fn nothing_the_cli_prints_or_exports_names_a_look() {
     let opened = serde_json::to_string(&plain).unwrap();
     assert!(opened.contains(&key) && opened.contains(&carol_key));
     assert!(!names_looks(&opened), "{opened}");
+}
+
+/// Runs `f` while another holder keeps the chat controls file's writer
+/// lock, as a program in the middle of a write of it does.
+fn while_the_chat_controls_are_held<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    use std::sync::mpsc;
+    let (held, is_held) = mpsc::channel();
+    let (let_go, asked_to_let_go) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let file = dir.join(CHAT_PREFS_FILE);
+            let kind = raven_core::at_rest::Kind::ChatPrefs;
+            let lock = raven_core::at_rest::lock_file(dir, &file, kind).unwrap();
+            held.send(()).unwrap();
+            // Until the other end is dropped.
+            let _ = asked_to_let_go.recv();
+            drop(lock);
+        });
+        is_held.recv().unwrap();
+        let out = f();
+        drop(let_go);
+        out
+    })
+}
+
+/// Adding a friend is never refused, skipped or left unsaved because a look
+/// left for their key cannot be forgotten. Here another program holds the
+/// chat controls' lock all the while: `raven contact add` saves the contact
+/// and says the note on stderr (no address, no key), and `raven device
+/// sync-import` brings the contact in and says the same note. Neither waits
+/// the ten seconds other writers wait for that lock. Nothing else is lost:
+/// the look stays the contact's, and a later call that drops the looks of
+/// chats that are no saved friend's leaves it, the key being a friend's
+/// again.
+#[test]
+fn an_add_is_never_stopped_by_a_look_that_cannot_be_forgotten() {
+    const NOTE: &str = "note: could not forget the look kept for this contact from before (";
+    let limit = std::time::Duration::from_secs(8);
+    let (bob, key) = friend(0x42);
+    let (carol, carol_key) = friend(0x43);
+    let bob_chat = chat_prefs::contact_chat(&key);
+    let carol_chat = chat_prefs::contact_chat(&carol_key);
+
+    // `raven contact add`.
+    let dir = planted();
+    let dd = dir.path();
+    add(dd, &carol, "Carol");
+    give_look(dd, &carol_key, 7);
+    ok(dd, &["chats", "pin", "Carol"]);
+    give_look(dd, &key, 42);
+    let before = std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap();
+    let began = std::time::Instant::now();
+    let o = while_the_chat_controls_are_held(dd, || {
+        run(
+            dd,
+            &[
+                "contact",
+                "add",
+                "--address",
+                &bob.address(),
+                "--pub-hex",
+                &key,
+                "--petname",
+                "Bob",
+            ],
+            "",
+        )
+    });
+    let waited = began.elapsed();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(said.contains(NOTE), "{said}");
+    assert!(
+        !said.contains(&key) && !said.contains(&bob.address()),
+        "{said}"
+    );
+    assert!(text(&o).contains("contact saved"), "{}", text(&o));
+    assert!(std::fs::read_to_string(dd.join("contacts.json"))
+        .unwrap()
+        .contains(&key));
+    assert!(waited < limit, "the add waited {waited:?}");
+    // Nothing is lost: the file is as it was, so the look of before is
+    // Bob's look now, and Carol's look and pin are there.
+    assert_eq!(std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap(), before);
+    assert_eq!(look_of(dd, &key), Some(42));
+    // A call that drops the looks of chats that are no saved friend's
+    // leaves it: Bob is a friend again.
+    let friends: std::collections::HashSet<String> =
+        [bob_chat.clone(), carol_chat.clone()].into_iter().collect();
+    chat_prefs::set_looks(dd, &[], true, || Some(friends)).unwrap();
+    assert_eq!(look_of(dd, &key), Some(42));
+    assert_eq!(look_of(dd, &carol_key), Some(7));
+    assert!(chat_prefs::load(dd).unwrap().is_pinned(&carol_chat));
+    // With the lock free an add says no note.
+    let (dave, _) = friend(0x44);
+    let o = run(
+        dd,
+        &[
+            "contact",
+            "add",
+            "--address",
+            &dave.address(),
+            "--pub-hex",
+            &hex::encode(dave.public_key_bytes()),
+            "--petname",
+            "Dave",
+        ],
+        "",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(!text(&o).contains("could not forget"), "{}", text(&o));
+
+    // `raven device sync-import`, on another device of the same person
+    // where a look was left for Bob's key.
+    let blob = dd.join("sync.hex");
+    ok(
+        dd,
+        &["device", "sync-export", "--out", blob.to_str().unwrap()],
+    );
+    let other = planted();
+    let od = other.path();
+    add(od, &carol, "Carol");
+    give_look(od, &key, 44);
+    let began = std::time::Instant::now();
+    let o = while_the_chat_controls_are_held(od, || {
+        run(
+            od,
+            &["device", "sync-import", "--file", blob.to_str().unwrap()],
+            "",
+        )
+    });
+    let waited = began.elapsed();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(
+        text(&o).contains("imported 2 new contact(s)"),
+        "{}",
+        text(&o)
+    );
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(said.contains(NOTE), "{said}");
+    assert!(!said.contains("skip"), "{said}");
+    assert!(
+        !said.contains(&key) && !said.contains(&bob.address()),
+        "{said}"
+    );
+    assert!(std::fs::read_to_string(od.join("contacts.json"))
+        .unwrap()
+        .contains(&key));
+    assert!(waited < limit, "the import waited {waited:?}");
+    assert_eq!(look_of(od, &key), Some(44));
 }
