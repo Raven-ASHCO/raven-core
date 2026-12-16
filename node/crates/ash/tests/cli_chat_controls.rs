@@ -327,3 +327,87 @@ fn a_look_goes_with_the_contact_and_a_contact_saved_anew_has_none() {
     assert_eq!(look_of(od, &key), None);
     assert_eq!(look_of(od, &carol_key), Some(8));
 }
+
+/// `text` has `word` with no letter or digit right before or after it.
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Privacy: nothing the CLI prints, and nothing it exports for another
+/// device, names a friend's look. A profile with two friends who have
+/// looks: who you are and your card, the friends list and one friend, the
+/// status and the doctor, the privacy and security views; and the device
+/// sync export, opened with the identity's key, whose rows are the friends
+/// list's (name, tag, address, key, verified). No raven-node runs.
+#[test]
+fn nothing_the_cli_prints_or_exports_names_a_look() {
+    // One number alone could be a port the system picked: a text is held to
+    // name the looks when it has both, or a member named for them.
+    const LOOKS: [u16; 2] = [48_879, 51_966];
+    let names_looks = |text: &str| {
+        ["\"look", "look:", "looks:", "look=", "looks="]
+            .iter()
+            .any(|name| text.contains(name))
+            || LOOKS.iter().all(|n| has_word(text, &n.to_string()))
+    };
+    let (dir, key) = profile_with_bob();
+    let dd = dir.path();
+    let (carol, carol_key) = friend(0x43);
+    add(dd, &carol, "Carol");
+    give_look(dd, &key, LOOKS[0]);
+    give_look(dd, &carol_key, LOOKS[1]);
+    // The check finds the looks where they are.
+    assert!(names_looks(
+        &std::fs::read_to_string(dd.join(CHAT_PREFS_FILE)).unwrap()
+    ));
+    assert!(names_looks("Bob 48879, Carol 51966") && !names_looks("port 48879"));
+
+    for args in [
+        &["whoami"][..],
+        &["whoami", "--card"],
+        &["whoami", "--json"],
+        &["contact", "list"],
+        &["contact", "show", "Bob"],
+        &["status"],
+        &["status", "--verbose"],
+        &["doctor"],
+        &["privacy", "status"],
+        &["privacy", "status", "--json"],
+        &["security"],
+        &["security", "--json"],
+    ] {
+        let o = run(dd, args, "");
+        let said = text(&o);
+        assert!(
+            matches!(o.status.code(), Some(0 | 1)),
+            "{args:?} did not run to its end: {said}"
+        );
+        assert!(!said.trim().is_empty(), "{args:?} said nothing");
+        assert!(!names_looks(&said), "{args:?} names a look: {said}");
+    }
+    // The friends list as the CLI prints it does name both friends.
+    let listed = ok(dd, &["contact", "list"]);
+    assert!(
+        listed.contains("Bob") && listed.contains("Carol"),
+        "{listed}"
+    );
+
+    // The export for another device of yours: opened, it has both friends
+    // and no look.
+    let blob = dd.join("sync.hex");
+    ok(
+        dd,
+        &["device", "sync-export", "--out", blob.to_str().unwrap()],
+    );
+    let wire = hex::decode(std::fs::read_to_string(&blob).unwrap().trim()).unwrap();
+    let plain = raven_core::unseal_contact_sync(&Identity::from_seed(&OWNER), &wire).unwrap();
+    assert_eq!(plain.contacts.len(), 2);
+    let opened = serde_json::to_string(&plain).unwrap();
+    assert!(opened.contains(&key) && opened.contains(&carol_key));
+    assert!(!names_looks(&opened), "{opened}");
+}

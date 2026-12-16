@@ -499,6 +499,125 @@ fn contact_views_has(p: &Peer, friend: &Peer) -> bool {
         .any(|v| v.address == friend.address())
 }
 
+/// Every regular file below `dir`.
+fn files_below(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_below(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+/// `bytes` has `word` with no letter or digit right before or after it.
+fn has_word(bytes: &[u8], word: &str) -> bool {
+    let word = word.as_bytes();
+    (0..bytes.len().saturating_sub(word.len() - 1)).any(|at| {
+        bytes[at..].starts_with(word)
+            && !(at > 0 && bytes[at - 1].is_ascii_alphanumeric())
+            && !bytes
+                .get(at + word.len())
+                .is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
+/// Privacy on a plain profile, where every file reads (in a sealed one
+/// most are sealed, tests/privacy.rs): after looks were given and the
+/// friends changed in every way that writes a file here (renamed, blocked
+/// and unblocked, unverified and verified, a saved address, routes, a pin,
+/// a deleted chat, a card made, a friend removed and one added, a setting),
+/// the looks are in the chat controls file and in no other file of the
+/// profile: not the friends list, not the settings, no route and no
+/// history file. No raven-node runs and nothing is sent.
+#[test]
+fn no_other_file_of_a_plain_profile_names_a_look() {
+    // Two numbers no file holds by chance. One alone could be a port the
+    // system picked, so a file is held to name the looks when it has both.
+    const LOOKS: [u16; 2] = [48_879, 51_966];
+    let a = Peer::new("Scan A");
+    let b = Peer::new("Scan B");
+    let c = Peer::new("Scan C");
+    let d = Peer::new("Scan D");
+    for friend in [&b, &c, &d] {
+        a.befriend(friend, None);
+    }
+    set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": LOOKS[0]},
+            {"address": c.address(), "look": LOOKS[1]},
+            {"address": d.address(), "look": 7},
+        ]),
+        true,
+    );
+    let bob = json!({"address": b.address()});
+    a.ok(
+        "contacts.rename",
+        json!({"address": b.address(), "name": "Bee"}),
+    );
+    a.ok("contacts.block", bob.clone());
+    a.ok("contacts.unblock", bob.clone());
+    a.ok("contacts.unverify", bob.clone());
+    a.ok(
+        "verify.check_words",
+        json!({"address": b.address(), "words": b.me["words"]}),
+    );
+    a.ok(
+        "contacts.set_address",
+        json!({"address": b.address(), "lan": "192.0.2.7:7431"}),
+    );
+    let routed = a.ok(
+        "contacts.set_routes",
+        json!({"address": c.address(), "hide_ip": true}),
+    );
+    assert_eq!(routed["routes"]["hide_ip"], true, "{routed}");
+    a.ok("chats.pin", json!({"address": c.address(), "pinned": true}));
+    a.ok("chats.delete", bob.clone());
+    a.ok("card.make", json!({"include_address": false}));
+    a.ok("contacts.remove", json!({"address": d.address()}));
+    a.befriend(&d, None);
+    a.ok("settings.set", json!({"receive": false}));
+    assert_eq!(
+        looks_of(&a, &[&b, &c, &d]),
+        [Some(LOOKS[0].into()), Some(LOOKS[1].into()), None]
+    );
+
+    let names_looks = |bytes: &[u8]| {
+        ["\"look\"", "\"looks\""]
+            .iter()
+            .any(|name| bytes.windows(name.len()).any(|w| w == name.as_bytes()))
+            || LOOKS.iter().all(|n| has_word(bytes, &n.to_string()))
+    };
+    let mut files = Vec::new();
+    files_below(&a.path, &mut files);
+    let mut read = 0;
+    for path in &files {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        read += 1;
+        let is_the_file = path
+            .file_name()
+            .is_some_and(|n| n == raven_core::chat_prefs::CHAT_PREFS_FILE);
+        assert_eq!(
+            names_looks(&bytes),
+            is_the_file,
+            "{}",
+            path.strip_prefix(&a.path).unwrap().display()
+        );
+    }
+    // The friends list and the settings were among them, in the clear.
+    assert!(read >= 4, "{read} files read");
+    let book = std::fs::read_to_string(a.path.join("contacts.json")).unwrap();
+    assert!(
+        book.contains(&b.address()) && book.contains("Bee"),
+        "a plain friends list"
+    );
+    assert!(has_word(b"a 48879 b", "48879") && !has_word(b"a148879", "48879"));
+}
+
 /// Fifty friends named in one call are one write, and what an older build
 /// does to the file: it reads a file that has looks, and its next write
 /// (a pin) leaves them out, after which no Contact has a look and the app

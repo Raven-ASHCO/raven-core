@@ -330,14 +330,27 @@ fn look_leaks(v: &Value, looks: &[u64], at: &str, found: &mut Vec<String>) {
     }
 }
 
-/// Privacy of a friend's look (the number an app gives a friend with no
-/// picture): it is kept in the sealed chat controls file and shown on the
-/// friend's Contact, and nowhere else. No other answer of the engine has
-/// it (your own card and invite, a parsed card, the chat list, the routes,
-/// the node's and the network's state, the security view, the events), the
-/// profile's other files do not, and a closed profile takes none.
+/// What this holds of a friend's look (the number an app gives a friend
+/// with no picture), on a sealed profile that runs no raven-node and sends
+/// nothing:
+/// - the chat controls file is sealed and shows nothing of it;
+/// - no file of the profile that reads without the key names a look (a
+///   sealed file cannot be looked into from here: the same scan on a plain
+///   profile, where every file reads, is in tests/chat_controls.rs);
+/// - the Contact has it, also once the key left this process and in a new
+///   engine;
+/// - no other answer of the engine has a member named like a look, or one
+///   of the numbers: your own card and invite (the two things made here
+///   that are meant to leave the device), a parsed card, the chat list, the
+///   history, the routes, the doctor's check, the node's, the network's
+///   and the security state, the events;
+/// - a closed profile takes none.
+///
+/// It does not watch anything being sent or logged: nothing is sent here.
+/// That the code which sends, logs and exports cannot reach the file is
+/// the next test's matter.
 #[test]
-fn a_look_is_in_the_sealed_file_and_on_the_contact_and_nowhere_else() {
+fn a_look_is_sealed_in_its_file_and_no_other_answer_names_it() {
     // Two numbers no other answer holds by chance.
     const LOOKS: [u64; 2] = [48_879, 51_966];
     let a = profile("Desk K");
@@ -374,8 +387,10 @@ fn a_look_is_in_the_sealed_file_and_on_the_contact_and_nowhere_else() {
             "the sealed file shows {needle:?}"
         );
     }
-    // No other file of the profile names a look in the clear (the friends
-    // list, the settings, the privacy record: none of them is told).
+    // No file of the profile names a look in the clear. This sees the
+    // files that stay plain in a sealed profile (the settings, the privacy
+    // record, the locks); what is inside the other sealed files (the
+    // friends list) it cannot see.
     for entry in std::fs::read_dir(&a.path).unwrap() {
         let path = entry.unwrap().path();
         let Ok(text) = std::fs::read(&path) else {
@@ -420,6 +435,7 @@ fn a_look_is_in_the_sealed_file_and_on_the_contact_and_nowhere_else() {
         ("settings.get", json!({})),
         ("node.status", json!({})),
         ("network.status", json!({})),
+        ("network.check", json!({})),
         ("security.status", json!({})),
         ("lock.state", json!({})),
         ("updates.status", json!({})),
@@ -438,6 +454,20 @@ fn a_look_is_in_the_sealed_file_and_on_the_contact_and_nowhere_else() {
     let list = ok(&a.client, "contacts.list", json!({}));
     look_leaks(&list, &LOOKS, "contacts.list", &mut found);
     assert_eq!(found.len(), 4, "{found:?}");
+    // No event is about a look (another app sees one at its next
+    // contacts.list): what was queued on this profile is the node's state
+    // and the unread count, no kind names a friend, a chat or a look, and
+    // the scan above found no look in any of it.
+    let poll = ok(&a.client, "events.poll", json!({"after_seq": 0}));
+    for event in poll["events"].as_array().unwrap() {
+        let kind = event["kind"].as_str().unwrap();
+        assert!(
+            !["look", "contact", "friend", "chat"]
+                .iter()
+                .any(|word| kind.contains(word)),
+            "an event of the kind {kind}"
+        );
+    }
 
     // A profile that is closed (an erase that did not finish) takes no
     // look, as it takes no pin: refused alike, the file as it was.
@@ -454,34 +484,167 @@ fn a_look_is_in_the_sealed_file_and_on_the_contact_and_nowhere_else() {
     std::fs::remove_file(a.path.join("erase_in_progress")).unwrap();
 }
 
-/// Nothing of the chat controls file can be sent: raven-node, which does
-/// all the sending, and the swarm it speaks through never name the file or
-/// its type, so no look, pin or deleted chat is in their reach.
+/// Every source file (below `node/crates`, `/` between the parts) that may
+/// name the chat controls file, its type or `set_looks`, and what it does
+/// with them. A file that is not here and names one of them fails
+/// [`only_the_chat_controls_code_names_the_file_the_looks_are_in`].
+const MAY_NAME_THE_CHAT_CONTROLS: [&str; 15] = [
+    // The file's own code; its module line; its kind and its rule in the
+    // registry (erase, the lock); its entry in the list the migration seals.
+    "raven-core/src/chat_prefs.rs",
+    "raven-core/src/lib.rs",
+    "raven-core/src/at_rest.rs",
+    "raven-core/src/at_rest/registry.rs",
+    "raven-core/src/privacy.rs",
+    // The engine: the ops and the one place that loads the file (chats.rs),
+    // the op table (engine.rs), `pinned` and `hidden` on a Contact and on a
+    // Group (contacts.rs, groups.rs).
+    "raven-client/src/chats.rs",
+    "raven-client/src/engine.rs",
+    "raven-client/src/contacts.rs",
+    "raven-client/src/groups.rs",
+    // The CLI: pin, delete, and the forgets of a removed and of a new
+    // contact (it never loads the file). The terminal app: its chat list's
+    // pins and deleted chats, loaded in bridge.rs.
+    "ash/src/cli.rs",
+    "ash/src/tui/app.rs",
+    "ash/src/tui/bridge.rs",
+    "ash/src/tui/controller.rs",
+    "ash/src/tui/testkit.rs",
+    "ash/src/tui/workers.rs",
+];
+
+/// `text` has `word` with no letter, digit or `_` right after it.
+fn has_word_start(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        !text[at + word.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Who can reach the file the looks are in, by the sources of every crate
+/// of the workspace and of the fuzz targets: raven-node and raven-swarm
+/// (all the sending), raven-core, the CLI and the terminal app (which
+/// export and print), the engine, the two FFI crates. A scan of source
+/// text: it holds names, not behaviour.
+///
+/// - The file, its type and `set_looks` are named in the files of
+///   [`MAY_NAME_THE_CHAT_CONTROLS`] and in no other. So not in raven-node,
+///   raven-swarm, an FFI crate or a fuzz target, and not in a module that
+///   sends, exports or reports: the engine's hand-off, messages,
+///   attachments, pictures, events, explain, identity and network
+///   (routes, the doctor's check); the CLI's `ext.rs` (device sync,
+///   mailbox, outbox) and its p2p, custody, group, nearby and trace
+///   modules; in raven-core nothing but the file's own code, its registry
+///   entry and the migration list.
+/// - The file is loaded in three places: raven-core's own code, the
+///   engine's chats.rs and the terminal app's bridge.rs. A look is read
+///   out of what was loaded (`.looks`, `.look(`) in the first two only:
+///   the terminal app reads pins and deleted marks, and the CLI never
+///   loads the file.
 #[test]
-fn the_node_never_reads_the_file_the_looks_are_in() {
-    fn scan(dir: &Path, hits: &mut Vec<String>, files: &mut usize) {
+fn only_the_chat_controls_code_names_the_file_the_looks_are_in() {
+    const NAMES: [&str; 4] = ["chat_prefs", "ChatPrefs", "CHAT_PREFS", "set_looks"];
+    const CRATES: [&str; 7] = [
+        "ash",
+        "raven-client",
+        "raven-core",
+        "raven-fb-ffi",
+        "raven-mlkem768-incremental-ffi",
+        "raven-node",
+        "raven-swarm",
+    ];
+    fn scan(dir: &Path, sources: &mut Vec<(PathBuf, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                scan(&path, hits, files);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                *files += 1;
-                let text = std::fs::read_to_string(&path).unwrap();
-                for word in ["chat_prefs", "ChatPrefs", "set_looks", "CHAT_PREFS"] {
-                    if text.contains(word) {
-                        hits.push(format!("{}: {word}", path.display()));
-                    }
+                if path.file_name().is_some_and(|name| name != "target") {
+                    scan(&path, sources);
                 }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                sources.push((path, text));
             }
         }
     }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let (mut hits, mut files) = (Vec::new(), 0);
-    for sender in ["raven-node/src", "raven-swarm/src"] {
-        scan(&crates.join(sender), &mut hits, &mut files);
+    // No crate was added that this list does not know.
+    let mut found: Vec<String> = std::fs::read_dir(crates)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().join("Cargo.toml").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    assert_eq!(found, CRATES, "a crate this scan does not know");
+
+    let mut sources = Vec::new();
+    for name in CRATES {
+        let before = sources.len();
+        scan(&crates.join(name).join("src"), &mut sources);
+        assert!(sources.len() > before, "{name}: no source file read");
     }
-    assert!(files > 50, "the scan read {files} files: wrong folder?");
-    assert!(hits.is_empty(), "{hits:?}");
+    let fuzz = crates.parent().unwrap().join("fuzz");
+    if fuzz.is_dir() {
+        scan(&fuzz, &mut sources);
+    }
+    assert!(sources.len() > 200, "the scan read {} files", sources.len());
+    let name_of = |path: &Path| {
+        path.strip_prefix(crates)
+            .unwrap_or(path)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let text_of = |name: &str| {
+        sources
+            .iter()
+            .find(|(path, _)| name_of(path) == name)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{name} was not read"))
+    };
+
+    // Who names it at all: the list, no more and no less.
+    let mut namers: Vec<String> = sources
+        .iter()
+        .filter(|(_, text)| NAMES.iter().any(|word| text.contains(word)))
+        .map(|(path, _)| name_of(path))
+        .collect();
+    namers.sort();
+    let mut allowed = MAY_NAME_THE_CHAT_CONTROLS.map(str::to_owned).to_vec();
+    allowed.sort();
+    assert_eq!(namers, allowed, "who names the chat controls file changed");
+
+    // Who loads it, and who reads a look out of it.
+    let loaders: Vec<&str> = MAY_NAME_THE_CHAT_CONTROLS
+        .into_iter()
+        .filter(|name| *name != "raven-core/src/chat_prefs.rs")
+        .filter(|name| text_of(name).contains("chat_prefs::load"))
+        .collect();
+    assert_eq!(
+        loaders,
+        ["raven-client/src/chats.rs", "ash/src/tui/bridge.rs"],
+        "who loads the chat controls file changed"
+    );
+    for name in MAY_NAME_THE_CHAT_CONTROLS {
+        let text = text_of(name);
+        let reads_all = has_word_start(text, ".looks");
+        let reads_one = text.contains(".look(");
+        match name {
+            "raven-core/src/chat_prefs.rs" => assert!(reads_all && reads_one),
+            "raven-client/src/chats.rs" => assert!(reads_one && !reads_all, "{name}"),
+            // Their `.look(` is the terminal app's own (its theme, its
+            // file watcher); neither loads the file.
+            "ash/src/tui/app.rs" | "ash/src/tui/workers.rs" => assert!(!reads_all, "{name}"),
+            _ => assert!(!reads_all && !reads_one, "{name} reads a look"),
+        }
+    }
+    // The word test tells a member from a longer name.
+    assert!(has_word_start("prefs.looks.len()", ".looks"));
+    assert!(!has_word_start("text.looks_like_words()", ".looks"));
 }
 
 /// The delivery flow of tests/delivery.rs on sealed profiles (the engine
