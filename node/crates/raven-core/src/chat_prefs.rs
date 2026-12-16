@@ -21,8 +21,13 @@
 //! is removed.
 //!
 //! A build from before the looks reads a file that has them (it ignores the
-//! part) and writes the file without them at its next pin or delete: the
-//! looks are gone then, and the app gives them anew.
+//! part) and writes the file without them at its next write of it (a pin, an
+//! unpin, a deleted chat, a removed contact whose chat was pinned or
+//! deleted): the looks are gone then, and the app gives them anew. The other
+//! way round, a `looks` part this build cannot read (a later build's, in
+//! another shape) counts as no looks and never as a file that cannot be
+//! read: the pins and the deleted chats load and can be changed, and this
+//! build's next write of the file leaves that part out.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,9 +45,9 @@ pub const CHAT_PREFS_LOCK: &str = ".at_rest.chat_prefs.lock.sqlite";
 
 /// At most this many pinned chats and as many hidden ones are kept (the
 /// oldest go first): a contact book holds far fewer friends and groups. At
-/// most this many looks too, and there nothing goes: a kept look never
-/// changes, so once this many are kept a further friend's is not kept
-/// ([`set_looks`] says so in its answer).
+/// most this many looks too, and there none is dropped to make room: once
+/// this many are kept a further friend's is not kept ([`set_looks`] says so
+/// in its answer).
 pub const MAX_CHATS: usize = 1024;
 
 /// The chats with friends start with this ([`contact_chat`]).
@@ -75,16 +80,19 @@ pub struct ChatPrefs {
     pub looks: BTreeMap<String, u16>,
 }
 
-/// The `looks` part as it is kept: an entry that is no friend's chat, or
-/// whose number is not 0..=65535 (another build's, a hand edit), counts as
-/// none and is gone at the next write; it never makes the pins unreadable.
+/// The `looks` part as it is kept. A part that is no object (a later
+/// build's, in another shape) counts as no looks; an entry that is no
+/// friend's chat, or whose number is not a whole number 0..=65535 (another
+/// build's, a hand edit), counts as none. Either is gone at this build's
+/// next write of the file, and neither ever makes the pins unreadable.
 fn read_looks<'de, D>(from: D) -> Result<BTreeMap<String, u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = Option::<BTreeMap<String, serde_json::Value>>::deserialize(from)?;
-    Ok(raw
-        .unwrap_or_default()
+    let serde_json::Value::Object(entries) = serde_json::Value::deserialize(from)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(entries
         .into_iter()
         .filter_map(|(chat, number)| {
             let look = u16::try_from(number.as_u64()?).ok()?;
@@ -297,9 +305,10 @@ pub fn set_looks(
     Ok(kept)
 }
 
-/// Forget everything kept for `chat` (its contact was removed, or the group
-/// left for good): its pin, its deletion and its look. Nothing is made when
-/// there is no file.
+/// Forget everything kept for `chat`: its pin, its deletion and its look.
+/// Called when a contact is removed (nothing calls it for a group: a group's
+/// pin and deleted mark stay after it is left). Nothing is made when there
+/// is no file.
 pub fn forget(data_dir: &Path, chat: &str) -> Result<(), AtRestError> {
     if std::fs::symlink_metadata(prefs_path(data_dir))
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -497,8 +506,8 @@ mod tests {
     }
 
     /// The bound: MAX_CHATS looks are kept and a further friend's is not
-    /// (the answer says so); nothing kept goes or changes; a kept one can
-    /// still be changed, and a place freed is free.
+    /// (the answer says so); nothing kept is dropped to make room; a kept
+    /// one can still be changed, and a place freed is free.
     #[test]
     fn looks_are_bounded_and_a_kept_one_never_goes() {
         let dir = profile();
@@ -591,8 +600,8 @@ mod tests {
 
     /// Old and new: a file written before looks loads (no looks), and its
     /// pins stay through the first look; an entry this build cannot read
-    /// (a number out of range, no number, a group) counts as none and never
-    /// makes the pins unreadable; a `looks` part that is no object does.
+    /// (a number out of range, no number, a key that is no friend's chat)
+    /// counts as none and never makes the pins unreadable.
     #[test]
     fn a_file_from_before_looks_loads_and_an_odd_entry_counts_as_none() {
         let dir = profile();
@@ -621,7 +630,12 @@ mod tests {
                 friend(4): "7",
                 friend(5): 1.5,
                 friend(6): null,
+                friend(7): {"look": 7},
+                friend(8): [7],
                 group_chat("BEEF"): 3,
+                "": 4,
+                "contact": 5,
+                "CONTACT:AB": 6,
             },
             "a_part_of_a_later_build": true,
         });
@@ -634,20 +648,78 @@ mod tests {
         set_looks(dd, &give(&[(&bob, 1)]), true).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
-            !text.contains("65536") && !text.contains("group:"),
+            !text.contains("65536") && !text.contains("group:") && !text.contains("CONTACT"),
             "{text}"
         );
-        assert_eq!(load(dd).unwrap().look(&bob), Some(1));
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.looks.len(), 2, "{:?}", prefs.looks);
+        assert_eq!(prefs.look(&bob), Some(1));
+        assert_eq!(prefs.look(&carol), Some(65535));
+        assert!(prefs.is_pinned(&bob));
+    }
 
-        for (part, reads) in [("null", true), ("{}", true), ("[]", false), ("7", false)] {
-            let text = format!(r#"{{"pinned": [], "looks": {part}}}"#);
-            std::fs::write(&file, &text).unwrap();
-            assert_eq!(load(dd).is_ok(), reads, "looks: {part}");
-            // A file that cannot be read is never written over.
-            let set = set_looks(dd, &give(&[(&bob, 2)]), true);
-            assert_eq!(set.is_ok(), reads, "looks: {part}");
-            if !reads {
-                assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    /// A `looks` part in another shape (a later build's: a list, a number,
+    /// a text) is no looks, and never a file that cannot be read: the pins
+    /// and the deleted chats load, and a pin, a deleted chat, a look and a
+    /// forget each still write. The first such write leaves the part out.
+    #[test]
+    fn a_looks_part_in_another_shape_never_makes_the_file_unreadable() {
+        let (bob, carol, dave) = (friend(1), friend(2), friend(3));
+        let parts = [
+            r#"[{"chat": "contact:aa", "look": 7}]"#,
+            "[]",
+            "7",
+            "-1",
+            "1.5",
+            r#""seven""#,
+            "true",
+            "null",
+            "{}",
+        ];
+        type Writer = fn(&Path, &str);
+        let writers: [(&str, Writer); 4] = [
+            ("a pin", |dd, chat| {
+                set_pinned(dd, chat, true).unwrap();
+            }),
+            ("a deleted chat", |dd, chat| hide(dd, chat, T + 1).unwrap()),
+            ("a look", |dd, chat| {
+                let kept = set_looks(dd, &[(chat.to_owned(), Some(2))], true).unwrap();
+                assert_eq!(kept, [Some(2)]);
+            }),
+            ("a forget", |dd, _| forget(dd, &friend(1)).unwrap()),
+        ];
+        let dir = profile();
+        let dd = dir.path();
+        let file = dd.join(CHAT_PREFS_FILE);
+        for part in parts {
+            let text = format!(
+                r#"{{"pinned": ["{bob}"], "hidden": [{{"chat": "{carol}", "at_ms": {T}}}], "looks": {part}}}"#
+            );
+            for (what, write) in writers {
+                std::fs::write(&file, &text).unwrap();
+                let prefs = load(dd).unwrap_or_else(|e| panic!("looks: {part}: {e}"));
+                assert!(prefs.is_pinned(&bob), "looks: {part}");
+                assert!(prefs.is_hidden(&carol, 0), "looks: {part}");
+                assert!(prefs.looks.is_empty(), "looks: {part}");
+
+                write(dd, &dave);
+                let prefs = load(dd).unwrap();
+                assert!(prefs.is_hidden(&carol, 0), "{what} over looks: {part}");
+                assert_eq!(
+                    prefs.is_pinned(&bob),
+                    what != "a forget",
+                    "{what} over looks: {part}"
+                );
+                // What was written: the three parts as this build keeps
+                // them, the part it could not read left out.
+                let written: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                let looks = written.get("looks");
+                if what == "a look" {
+                    assert_eq!(looks, Some(&serde_json::json!({ dave.clone(): 2 })));
+                } else {
+                    assert_eq!(looks, None, "{what} over looks: {part}");
+                }
             }
         }
     }
