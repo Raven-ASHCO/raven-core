@@ -18,7 +18,9 @@
 //! - **Looks** (`contacts.set_looks`): one small number for a friend, which
 //!   an app gives so that the drawing it shows for a friend with no picture
 //!   stays the same. Raven only keeps it, in the same file; it is never
-//!   sent, and it goes with the contact.
+//!   sent, and it goes with the contact: removing the friend forgets it,
+//!   each `contacts.set_looks` drops what a removal left behind, and a
+//!   friend added again starts with none.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -301,7 +303,9 @@ impl Inner {
     /// no saved friend is skipped and named in `not_contacts`; the others
     /// are done. `{"looks": [{address, look?}], "not_contacts": [address]}`:
     /// each friend named once, in the order named, with the look now kept
-    /// (none: forgotten, or not kept because the file is full).
+    /// (none: forgotten, or not kept because the file is full). The same
+    /// write drops every look kept for a chat that is no saved friend's
+    /// (what a removal could not forget, or a build from before looks left).
     pub(crate) fn contacts_set_looks(&self, args: &Args) -> OpResult {
         let if_none = args
             .opt_bool("if_none")?
@@ -309,8 +313,8 @@ impl Inner {
         let asked = looks_arg(args)?;
         self.identity()?;
         let dir = self.data_dir()?;
-        // No friend is removed under this (contacts.remove forgets a look
-        // under the same lock), so none is kept for a friend just removed.
+        // Held across the write: this engine saves or removes no friend
+        // between the lookup below and the write.
         let _guard = lock(&self.contacts_lock);
         let contacts = self.contacts()?;
         // As `Inner::contact` finds a friend: by the saved address, in any
@@ -339,7 +343,20 @@ impl Inner {
             }
             changes.push((chat, *look));
         }
-        let kept = chat_prefs::set_looks(dir, &changes, if_none).map_err(prefs_error)?;
+        let kept = chat_prefs::set_looks(dir, &changes, if_none, || {
+            // The friends as they are now, read under the file's lock:
+            // another program (the terminal app, another app) may have
+            // saved or removed one since the lookup. A look kept for
+            // anyone else goes in the same write. Not readable now:
+            // nothing is dropped.
+            let now = self.contacts().ok()?;
+            Some(
+                now.iter()
+                    .map(|c| chat_prefs::contact_chat(&c.pub_hex))
+                    .collect(),
+            )
+        })
+        .map_err(prefs_error)?;
         let kept: HashMap<&str, Option<u16>> = changes
             .iter()
             .map(|(chat, _)| chat.as_str())

@@ -1,6 +1,10 @@
 //! The chat controls in the CLI (0.1.1): `raven contact block|unblock|unverify
 //! NAME`, `raven chats clear|delete|pin|unpin NAME`. Everything stays on this
 //! computer; nothing is sent. No raven-node runs.
+//!
+//! And a friend's look, which an app keeps beside the pins (the CLI has no
+//! command for it): it goes with the contact, a contact saved anew starts
+//! with none.
 
 use std::io::Write;
 use std::path::Path;
@@ -65,17 +69,26 @@ fn fails(dir: &Path, args: &[&str]) -> String {
     text(&o)
 }
 
-/// A profile with a planted locked-file identity and Bob, verified.
-fn profile_with_bob() -> (tempfile::TempDir, String) {
+/// The seed of the identity every profile here has.
+const OWNER: [u8; 32] = [0x5a; 32];
+
+/// A folder with the planted locked-file identity and nobody saved.
+fn planted() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let seed = dir.path().join("identity.seed");
-    std::fs::write(&seed, [0x5au8; 32]).unwrap();
+    std::fs::write(&seed, OWNER).unwrap();
     // The seed file is owner-only where modes exist (Windows has none).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    dir
+}
+
+/// A profile with a planted locked-file identity and Bob, verified.
+fn profile_with_bob() -> (tempfile::TempDir, String) {
+    let dir = planted();
     let bob = Identity::from_seed(&[0x42; 32]);
     let key = hex::encode(bob.public_key_bytes());
     let fp = device_fingerprint_v1(&bob.public_key_bytes());
@@ -178,4 +191,139 @@ fn pin_delete_and_remove_keep_the_chat_list_on_this_computer() {
     ok(dd, &["chats", "pin", "Bob"]);
     ok(dd, &["contact", "remove", "--petname", "Bob", "--yes"]);
     assert!(!dd.join(CHAT_PREFS_FILE).exists());
+}
+
+/// The friend made from `seed`, and their key as the chat controls name it.
+fn friend(seed: u8) -> (Identity, String) {
+    let id = Identity::from_seed(&[seed; 32]);
+    let key = hex::encode(id.public_key_bytes());
+    (id, key)
+}
+
+/// `raven contact add` of `who` under `name`, not verified.
+fn add(dir: &Path, who: &Identity, name: &str) -> String {
+    let key = hex::encode(who.public_key_bytes());
+    ok(
+        dir,
+        &[
+            "contact",
+            "add",
+            "--address",
+            &who.address(),
+            "--pub-hex",
+            &key,
+            "--petname",
+            name,
+        ],
+    )
+}
+
+/// Keeps `look` for the chat with `key`, as an app's engine does (and as a
+/// removal that could not forget it leaves it: nobody is asked whether
+/// `key` is a saved friend).
+fn give_look(dir: &Path, key: &str, look: u16) {
+    let chat = chat_prefs::contact_chat(key);
+    let kept = chat_prefs::set_looks(dir, &[(chat, Some(look))], false, || None).unwrap();
+    assert_eq!(kept, [Some(look)]);
+}
+
+fn look_of(dir: &Path, key: &str) -> Option<u16> {
+    chat_prefs::load(dir)
+        .unwrap()
+        .look(&chat_prefs::contact_chat(key))
+}
+
+/// A look goes with its contact, whichever way the contact leaves, and a
+/// contact saved anew has none, whichever way it comes: removed by `raven
+/// contact remove`; a look left behind for the key and the contact added
+/// again, or brought in by a device sync import; a row of a hand-edited
+/// friends list that claims a new contact's address under another key.
+/// Saving a contact again (a new name) keeps its look.
+#[test]
+fn a_look_goes_with_the_contact_and_a_contact_saved_anew_has_none() {
+    let (dir, key) = profile_with_bob();
+    let dd = dir.path();
+    let file = dd.join(CHAT_PREFS_FILE);
+    let (bob, _) = friend(0x42);
+    let (carol, carol_key) = friend(0x43);
+
+    // Removed: the look goes with the pin, and nothing is left.
+    give_look(dd, &key, 41);
+    ok(dd, &["chats", "pin", "Bob"]);
+    ok(dd, &["contact", "remove", "--petname", "Bob", "--yes"]);
+    assert!(!file.exists(), "nothing left: no file");
+
+    // A look left behind for Bob's key (his removal could not write the
+    // file, or a version from before looks removed him): added again he
+    // has none, and what the file keeps for Carol stays.
+    add(dd, &carol, "Carol");
+    give_look(dd, &carol_key, 7);
+    ok(dd, &["chats", "pin", "Carol"]);
+    give_look(dd, &key, 42);
+    add(dd, &bob, "Bob");
+    assert_eq!(look_of(dd, &key), None);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&key));
+    assert_eq!(look_of(dd, &carol_key), Some(7));
+    assert!(chat_prefs::load(dd)
+        .unwrap()
+        .is_pinned(&chat_prefs::contact_chat(&carol_key)));
+
+    // Saved again under a new name: the same contact, the look stays.
+    give_look(dd, &key, 43);
+    add(dd, &bob, "Bobby");
+    assert_eq!(look_of(dd, &key), Some(43));
+
+    // A hand-edited friends list: a row claims Dave's address under
+    // another key. Adding Dave drops that row, and what the chat controls
+    // kept for it (a look, a pin) goes with it.
+    let (dave, dave_key) = friend(0x44);
+    let (_, ghost_key) = friend(0x45);
+    let book = dd.join("contacts.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&book).unwrap()).unwrap();
+    let mut ghost = rows[0].clone();
+    for (member, value) in [
+        ("petname", "Ghost".into()),
+        ("public_tag", "".into()),
+        ("alias", "".into()),
+        ("address", dave.address().into()),
+        ("pub_hex", ghost_key.clone().into()),
+        ("pinned", false.into()),
+    ] {
+        ghost[member] = value;
+    }
+    rows.as_array_mut().unwrap().push(ghost);
+    std::fs::write(&book, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+    give_look(dd, &ghost_key, 9);
+    chat_prefs::set_pinned(dd, &chat_prefs::contact_chat(&ghost_key), true).unwrap();
+    add(dd, &dave, "Dave");
+    let saved = std::fs::read_to_string(&book).unwrap();
+    assert!(saved.contains(&dave_key) && !saved.contains(&ghost_key));
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(!kept.contains(&ghost_key), "{kept}");
+    assert_eq!(look_of(dd, &key), Some(43), "the others stay");
+    assert_eq!(look_of(dd, &carol_key), Some(7), "the others stay");
+
+    // A device sync import on another device of the same person, where a
+    // look was left for Bob's key: Bob comes in with none.
+    let blob = dd.join("sync.hex");
+    ok(
+        dd,
+        &["device", "sync-export", "--out", blob.to_str().unwrap()],
+    );
+    let other = planted();
+    let od = other.path();
+    add(od, &carol, "Carol");
+    give_look(od, &carol_key, 8);
+    give_look(od, &key, 44);
+    let said = ok(
+        od,
+        &["device", "sync-import", "--file", blob.to_str().unwrap()],
+    );
+    assert!(said.contains("imported 2 new contact(s)"), "{said}");
+    assert!(std::fs::read_to_string(od.join("contacts.json"))
+        .unwrap()
+        .contains(&key));
+    assert_eq!(look_of(od, &key), None);
+    assert_eq!(look_of(od, &carol_key), Some(8));
 }

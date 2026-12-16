@@ -1406,6 +1406,14 @@ fn device_sync_import_apply(data_dir: &Path, id: &Identity, wire: &[u8]) -> Resu
             );
             continue;
         }
+        // A contact saved anew starts with no look, as one added by hand.
+        if let Err(e) = super::forget_earlier_look(data_dir, &pub_hex) {
+            eprintln!(
+                "{C_PURPLE}skip{C_RESET} a synced contact ({})",
+                sanitize_terminal_line(&e)
+            );
+            continue;
+        }
         local.push(LocalContactRow {
             petname: sanitize_terminal_line(sc.petname.trim()),
             public_tag: sanitize_terminal_line(&tag),

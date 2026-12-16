@@ -344,13 +344,7 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
 
     // A removed friend leaves nothing behind: the file names their key no
     // more, and added again they have no look.
-    let key = ash_engine::engine::contact_views(&a.path)
-        .unwrap()
-        .into_iter()
-        .find(|v| v.address == d.address())
-        .unwrap()
-        .pub_hex
-        .to_ascii_lowercase();
+    let key = key_of(&a, &d);
     assert!(std::fs::read_to_string(&file).unwrap().contains(&key));
     a.ok("contacts.remove", json!({"address": d.address()}));
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&key));
@@ -386,6 +380,123 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
     );
     assert!(!file.exists());
     assert_eq!(looks_of(&a, &all), [None, None, None]);
+}
+
+/// A friend's key as the chat controls name it (lowercase hex).
+fn key_of(p: &Peer, friend: &Peer) -> String {
+    ash_engine::engine::contact_views(&p.path)
+        .unwrap()
+        .into_iter()
+        .find(|v| v.address == friend.address())
+        .unwrap()
+        .pub_hex
+        .to_ascii_lowercase()
+}
+
+/// What a removal could not forget does not stay. A version of Raven from
+/// before looks removes a friend and leaves their look in the file (it does
+/// not know the part), and so does a removal whose write of the file
+/// failed. The next `contacts.set_looks` drops every such look in its one
+/// write, whoever it names; and a friend added again before any such call
+/// never shows the look of before: adding them forgets it first.
+#[test]
+fn a_look_left_by_a_removal_is_dropped_and_never_shown_again() {
+    let a = Peer::new("Left A");
+    let b = Peer::new("Left B");
+    let c = Peer::new("Left C");
+    let d = Peer::new("Left D");
+    for friend in [&b, &c, &d] {
+        a.befriend(friend, None);
+    }
+    let file = a.path.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+    let (c_key, d_key) = (key_of(&a, &c), key_of(&a, &d));
+    set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": 1},
+            {"address": c.address(), "look": 2},
+            {"address": d.address(), "look": 3},
+        ]),
+        true,
+    );
+    a.ok("chats.pin", json!({"address": b.address(), "pinned": true}));
+
+    // The friend leaves the friends list and their look stays in the file,
+    // as after a removal by a version from before looks.
+    let leave_behind = |friend: &Peer, key: &str, look: u16| {
+        if contact_views_has(&a, friend) {
+            a.ok("contacts.remove", json!({"address": friend.address()}));
+        }
+        let chat = raven_core::chat_prefs::contact_chat(key);
+        raven_core::chat_prefs::set_looks(&a.path, &[(chat, Some(look))], true, || None).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains(key));
+    };
+    leave_behind(&c, &c_key, 2);
+    leave_behind(&d, &d_key, 3);
+    // No Contact shows either: they are no friends.
+    let list = a.ok("contacts.list", json!({}));
+    assert_eq!(list["contacts"].as_array().unwrap().len(), 1, "{list}");
+
+    // The next call names only Bob and changes nothing for him: both looks
+    // left behind go, in one write. Bob's look and his pin stay.
+    let started = writes(&a);
+    let kept = set_looks(&a, json!([{"address": b.address(), "look": 9}]), true);
+    assert_eq!(
+        kept,
+        json!({"looks": [{"address": b.address(), "look": 1}], "not_contacts": []})
+    );
+    assert_eq!(writes(&a), started + 1, "both dropped in one write");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains(&c_key) && !text.contains(&d_key), "{text}");
+    let bob = contact_of(&a, &b);
+    assert_eq!(bob["look"], 1, "{bob}");
+    assert_eq!(bob["pinned"], true, "{bob}");
+    // Nothing left to drop and nothing to change: no write, also for a
+    // call that names nobody.
+    set_looks(&a, json!([{"address": b.address(), "look": 9}]), true);
+    set_looks(&a, json!([]), false);
+    assert_eq!(writes(&a), started + 1);
+    // A call that names nobody drops what is left behind too.
+    leave_behind(&d, &d_key, 3);
+    let started = writes(&a);
+    let none = set_looks(&a, json!([]), true);
+    assert_eq!(none, json!({"looks": [], "not_contacts": []}));
+    assert_eq!(writes(&a), started + 1);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&d_key));
+
+    // Left behind again, and the friend is added again before any such
+    // call: the answer of the add and the list show no look, the file
+    // names their key no more, and it took one write.
+    leave_behind(&c, &c_key, 2);
+    let started = writes(&a);
+    let added = a.ok(
+        "contacts.add",
+        json!({"text": c.me["invite"], "name": "Friend Left C"}),
+    );
+    assert!(added["contact"].get("look").is_none(), "{added}");
+    assert_eq!(looks_of(&a, &[&b, &c]), [Some(1), None]);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&c_key));
+    assert_eq!(writes(&a), started + 1);
+    // The app gives them a look anew, and saving them again (a new name)
+    // keeps it.
+    set_looks(&a, json!([{"address": c.address(), "look": 20}]), true);
+    let renamed = a.ok(
+        "contacts.rename",
+        json!({"address": c.address(), "name": "Cee"}),
+    );
+    assert_eq!(renamed["contact"]["look"], 20, "{renamed}");
+    // A friend added with nothing left behind: the file is not written.
+    let started = writes(&a);
+    a.befriend(&d, None);
+    assert_eq!(writes(&a), started, "nothing to forget, nothing written");
+    assert_eq!(looks_of(&a, &[&b, &c, &d]), [Some(1), Some(20), None]);
+}
+
+fn contact_views_has(p: &Peer, friend: &Peer) -> bool {
+    ash_engine::engine::contact_views(&p.path)
+        .unwrap()
+        .iter()
+        .any(|v| v.address == friend.address())
 }
 
 /// Fifty friends named in one call are one write, and what an older build

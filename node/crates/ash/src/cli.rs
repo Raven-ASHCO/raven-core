@@ -7281,6 +7281,13 @@ fn save_contact_from(
     });
     // Also drop unpinned rows claiming this address under another key: the
     // address is derived from the key, so such a row is an invalid binding.
+    // What the chat controls keep for such a row goes with it, once the
+    // book is saved.
+    let displaced: Vec<String> = contacts
+        .iter()
+        .filter(|c| !c.pub_hex.eq_ignore_ascii_case(&ed_hex) && c.address == address)
+        .map(|c| c.pub_hex.clone())
+        .collect();
     contacts.retain(|c| !c.pub_hex.eq_ignore_ascii_case(&ed_hex) && c.address != address);
     let row = Contact {
         petname: pet,
@@ -7362,8 +7369,15 @@ fn save_contact_from(
             }
         }),
     };
+    // A contact saved anew starts with no look ([`forget_earlier_look`]).
+    if prior.is_none() {
+        forget_earlier_look(data_dir, &row.pub_hex)?;
+    }
     contacts.push(row);
     save_contacts(data_dir, &contacts)?;
+    for gone in &displaced {
+        forget_chat_controls(data_dir, gone);
+    }
     if let Some(keep) = forget {
         forget_contact_routes(data_dir, &hex::encode(ed), keep);
     }
@@ -8432,6 +8446,42 @@ fn confirm_contact_removal() -> bool {
     matches!(read_decision_line(), Some(t) if t.eq_ignore_ascii_case("remove"))
 }
 
+/// Forget what the chat controls keep for a contact that left the book: the
+/// pin of its chat, its deleted mark and its look
+/// ([`raven_core::chat_prefs::forget`]). After the book is saved, and best
+/// effort: a removal is the user's own act and is never refused or undone
+/// because the chat controls cannot be written (a file that does not read
+/// would then keep a contact for good). A look left so is not shown again
+/// ([`forget_earlier_look`]) and goes at the next `contacts.set_looks`.
+fn forget_chat_controls(data_dir: &Path, pub_hex: &str) {
+    if let Err(e) =
+        raven_core::chat_prefs::forget(data_dir, &raven_core::chat_prefs::contact_chat(pub_hex))
+    {
+        eprintln!(
+            "{C_DIM}note: could not forget this chat's pin and look ({}){C_RESET}",
+            sanitize_terminal_line(&e.to_string())
+        );
+    }
+}
+
+/// A contact saved anew starts with no look: one still kept for this key
+/// from an earlier time it was a contact (its removal could not write the
+/// chat controls, or a version from before looks removed it) is forgotten
+/// before the row is saved, so no app is shown it for the new contact.
+/// Nothing is locked or written while none is kept
+/// ([`raven_core::chat_prefs::forget_look`]). An error only when one is
+/// there and cannot be removed: the caller saves nothing then.
+fn forget_earlier_look(data_dir: &Path, pub_hex: &str) -> Result<(), String> {
+    raven_core::chat_prefs::forget_look(data_dir, &raven_core::chat_prefs::contact_chat(pub_hex))
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "could not forget the look kept for this key from before, nothing saved: {}",
+                sanitize_terminal_line(&e.to_string())
+            )
+        })
+}
+
 /// `ash contact remove`: the deliberate, local-only way to drop a contact or a
 /// pin (e.g. before re-pinning a peer's new key). Never reachable from the
 /// network, discovery or invite paths.
@@ -8463,15 +8513,7 @@ fn cmd_contact_remove(
     for note in forget_mail_friend(data_dir, &target.pub_hex) {
         eprintln!("{}", sanitize_terminal_line(&note));
     }
-    if let Err(e) = raven_core::chat_prefs::forget(
-        data_dir,
-        &raven_core::chat_prefs::contact_chat(&target.pub_hex),
-    ) {
-        eprintln!(
-            "{C_DIM}note: could not forget this chat's pin ({}){C_RESET}",
-            sanitize_terminal_line(&e.to_string())
-        );
-    }
+    forget_chat_controls(data_dir, &target.pub_hex);
     println!("{C_GREEN}removed{C_RESET} {}", target.primary_label());
     // Removing a contact is the explicit re-pin: also forget the prekey pinned
     // for it, so a contact that reinstalled (and is refused as PEER_PREKEY_RESET
@@ -20955,6 +20997,46 @@ pub_hex     d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
             Ok(None)
         );
         assert_eq!(run_blind_check(Some("K7Q4M"), &[ALICE_WORDS]), Ok(None));
+    }
+
+    /// A contact saved anew starts with no look: when one left for its key
+    /// from before cannot be removed, nothing is saved (so no app is ever
+    /// shown it for the new contact). This folder has no identity on record,
+    /// where the chat controls take no write. A look kept for another key,
+    /// and a file that does not read, stop nothing and are not touched.
+    /// (The look that can be removed: tests/cli_chat_controls.rs.)
+    #[test]
+    fn a_look_left_for_a_key_that_cannot_be_forgotten_stops_the_save() {
+        use raven_core::chat_prefs::{contact_chat, CHAT_PREFS_FILE};
+        let dir = tempfile::tempdir().unwrap();
+        let dd = dir.path();
+        let ed = alice_key();
+        let (address, pub_hex) = (encode_address(&ed), hex::encode(ed));
+        let file = dd.join(CHAT_PREFS_FILE);
+        let add =
+            || add_contact_with_routes(dd, &address, &pub_hex, "Alice", "", None, "", "", None);
+
+        let left = format!(r#"{{"looks": {{"{}": 7}}}}"#, contact_chat(&pub_hex));
+        std::fs::write(&file, &left).unwrap();
+        let err = add().unwrap_err();
+        assert!(
+            err.starts_with(
+                "could not forget the look kept for this key from before, nothing saved"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains(&pub_hex) && !err.contains(&address), "{err}");
+        assert!(load_contacts(dd).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), left);
+
+        for other in [r#"{"looks": {"contact:00": 7}}"#, "{ not JSON"] {
+            std::fs::write(&file, other).unwrap();
+            add().unwrap();
+            assert_eq!(load_contacts(dd).unwrap().len(), 1);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+            cmd_contact_remove(dd, None, Some("Alice"), None, true).unwrap();
+            assert!(load_contacts(dd).unwrap().is_empty());
+        }
     }
 
     /// A card's `lan=` is saved as a card's (it keeps the local-network rule

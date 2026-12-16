@@ -491,15 +491,18 @@ and nothing else that the other person or a mail friend gets, and Raven writes i
   changed then. `PROFILE_LOCKED`, `PROFILE_UNREADABLE` and the rest as `chats.pin` gives them; a
   file that cannot be read is never written over.
 - Friends only: a group has no look. Blocking a friend or removing their verification keeps the
-  look. Removing the contact forgets it, and a friend added again has none.
+  look. Removing the contact forgets it, and a friend added again has none. Each
+  `contacts.set_looks` also drops, in its one write, every look still kept for someone who is no
+  saved friend (a version of Raven from before looks does not forget the look of a friend it
+  removes), so none is left behind and none counts toward the 1,024.
 - At most 1,024 looks are kept. Once that many are kept, a further friend's is not kept (the answer
   has no `look` for them); no look that is kept is dropped to make room.
 - No event tells the other apps on the device (as with `chats.pin`): they see a change at their
   next `contacts.list`.
 
 Looks are kept beside the pins in `chat_prefs.json`. A version of Raven from before looks reads that
-file and leaves the looks out when it next writes it (at a pin or a deleted chat); the app then
-gives looks anew.
+file and leaves the looks out when it next writes it (a pin, an unpin, a deleted chat, or removing a
+friend whose chat was pinned or deleted); the app then gives looks anew.
 
 ### Node
 

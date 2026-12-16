@@ -10,7 +10,9 @@
 //! who has no picture, naming which of the app's own drawings stands for
 //! them ([`set_looks`]). The number means nothing here: it is kept so that
 //! the drawing stays the same when other friends come and go, and it leaves
-//! with the contact ([`forget`]). Like the rest it is never sent.
+//! with the contact ([`forget`]; what a removal could not forget goes at the
+//! next [`set_looks`], and a contact saved anew starts with none,
+//! [`forget_look`]). Like the rest it is never sent.
 //!
 //! [`CHAT_PREFS_FILE`] holds `{"pinned": [chat, ...], "hidden": [{"chat":
 //! chat, "at_ms": ms}, ...], "looks": {chat: number, ...}}`, a chat being
@@ -23,13 +25,16 @@
 //! A build from before the looks reads a file that has them (it ignores the
 //! part) and writes the file without them at its next write of it (a pin, an
 //! unpin, a deleted chat, a removed contact whose chat was pinned or
-//! deleted): the looks are gone then, and the app gives them anew. The other
+//! deleted): the looks are gone then, and the app gives them anew. A friend
+//! such a build removes while it has nothing else to write keeps their look
+//! in the file, which is why [`set_looks`] drops the looks of chats that are
+//! no saved friend's. The other
 //! way round, a `looks` part this build cannot read (a later build's, in
 //! another shape) counts as no looks and never as a file that cannot be
 //! read: the pins and the deleted chats load and can be changed, and this
 //! build's next write of the file leaves that part out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -286,23 +291,56 @@ pub fn hide(data_dir: &Path, chat: &str, at_ms: u64) -> Result<(), AtRestError> 
 ///
 /// The answer has, for each entry in the order given, the look now kept for
 /// that chat: the one asked for, the one that was there first (`if_none`),
-/// or `None` (forgotten, a group, or not kept because [`MAX_CHATS`] looks
-/// are kept already). Errors as [`set_pinned`]'s; nothing is written then.
+/// or `None` (forgotten, a group, no saved friend's, or not kept because
+/// [`MAX_CHATS`] looks are kept already). Errors as [`set_pinned`]'s;
+/// nothing is written then.
+///
+/// `friends` is asked once, under the file's lock, for the chats of every
+/// saved friend as the friends list is at that moment (`None`: the caller
+/// cannot say). With a list, every look kept for a chat that is not in it
+/// is dropped in the same write, before the entries are looked at, and an
+/// entry that names such a chat is left out. So what the removal of a
+/// friend could not forget (the file could not be written then, or a build
+/// from before looks removed them) does not stay in the file and does not
+/// count toward [`MAX_CHATS`]. Without a list nothing is dropped. Pins and
+/// deleted chats are not touched either way.
 pub fn set_looks(
     data_dir: &Path,
     changes: &[(String, Option<u16>)],
     if_none: bool,
+    friends: impl FnOnce() -> Option<HashSet<String>>,
 ) -> Result<Vec<Option<u16>>, AtRestError> {
     let mut kept = Vec::new();
     edit(data_dir, |p| {
+        let friends = friends();
+        if let Some(friends) = &friends {
+            p.looks.retain(|chat, _| friends.contains(chat));
+        }
+        let saved = |chat: &str| friends.as_ref().is_none_or(|f| f.contains(chat));
         for (chat, look) in changes {
-            if is_contact_chat(chat) {
+            if is_contact_chat(chat) && saved(chat) {
                 p.set_look(chat, *look, if_none);
             }
         }
         kept = changes.iter().map(|(chat, _)| p.look(chat)).collect();
     })?;
     Ok(kept)
+}
+
+/// Forget the look kept for `chat` and nothing else of it: `true` when one
+/// was kept. For a contact saved anew, before its row is saved: a look left
+/// from an earlier time this key was a contact is never shown for the new
+/// one. Nothing is locked or written while none is kept (no file, or no
+/// look for this chat in it), and a file that cannot be read now, which
+/// shows no look to anyone, is left as it is (`false`). An error only when
+/// a look is there and cannot be removed.
+pub fn forget_look(data_dir: &Path, chat: &str) -> Result<bool, AtRestError> {
+    if !load(data_dir).is_ok_and(|prefs| prefs.look(chat).is_some()) {
+        return Ok(false);
+    }
+    let mut had = false;
+    edit(data_dir, |p| had = p.looks.remove(chat).is_some())?;
+    Ok(had)
 }
 
 /// Forget everything kept for `chat`: its pin, its deletion and its look.
@@ -325,6 +363,27 @@ mod tests {
 
     const T: u64 = 1_800_000_000_000;
     const BOB: &str = "AA11";
+
+    /// [`super::set_looks`] by a caller that cannot say who the friends
+    /// are: nothing is dropped.
+    fn set_looks(
+        data_dir: &Path,
+        changes: &[(String, Option<u16>)],
+        if_none: bool,
+    ) -> Result<Vec<Option<u16>>, AtRestError> {
+        super::set_looks(data_dir, changes, if_none, || None)
+    }
+
+    /// [`super::set_looks`] by a caller whose saved friends are `friends`.
+    fn set_looks_among(
+        data_dir: &Path,
+        changes: &[(String, Option<u16>)],
+        if_none: bool,
+        friends: &[&String],
+    ) -> Result<Vec<Option<u16>>, AtRestError> {
+        let friends: HashSet<String> = friends.iter().map(|chat| (*chat).clone()).collect();
+        super::set_looks(data_dir, changes, if_none, || Some(friends))
+    }
 
     /// Pinned and hidden chats round-trip; a chat is hidden only until a
     /// message newer than its deletion; a newer pin goes first; a file with
@@ -722,6 +781,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What a removal could not forget does not stay: a call that knows
+    /// the saved friends drops, in its one write, every look kept for a
+    /// chat that is none of theirs, before it looks at its entries (so the
+    /// places are free in the same call), and leaves out an entry that
+    /// names such a chat. A call with nothing to drop and nothing to change
+    /// writes nothing; pins and deleted chats are never dropped; a caller
+    /// that cannot say who the friends are drops nothing.
+    #[test]
+    fn looks_of_chats_that_are_no_saved_friends_are_dropped_in_the_same_write() {
+        let dir = profile();
+        let dd = dir.path();
+        let (bob, carol, dave, erin) = (friend(1), friend(2), friend(3), friend(4));
+        set_looks(dd, &give(&[(&bob, 1), (&carol, 2), (&dave, 3)]), true).unwrap();
+        set_pinned(dd, &dave, true).unwrap();
+        hide(dd, &dave, T).unwrap();
+        let started = writes(dd);
+
+        // Dave is no saved friend any more (his removal did not forget
+        // him): a call that names nobody drops his look, in one write.
+        let kept = set_looks_among(dd, &[], true, &[&bob, &carol, &erin]).unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(writes(dd), started + 1);
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&dave), None);
+        assert_eq!(prefs.look(&bob), Some(1));
+        assert_eq!(prefs.look(&carol), Some(2));
+        assert!(prefs.is_pinned(&dave) && prefs.is_hidden(&dave, 0));
+        // Nothing to drop, nothing to change: no write.
+        set_looks_among(dd, &[], false, &[&bob, &carol, &erin]).unwrap();
+        set_looks_among(dd, &give(&[(&bob, 9)]), true, &[&bob, &carol]).unwrap();
+        assert_eq!(writes(dd), started + 1);
+
+        // Dropping and keeping are one write; an entry for a chat that is
+        // no saved friend's is left out, and the answer says so.
+        let kept = set_looks_among(
+            dd,
+            &give(&[(&erin, 5), (&dave, 6), (&carol, 7)]),
+            false,
+            &[&carol, &erin],
+        )
+        .unwrap();
+        assert_eq!(kept, [Some(5), None, Some(7)]);
+        assert_eq!(writes(dd), started + 2);
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.looks.len(), 2, "{:?}", prefs.looks);
+        assert_eq!(prefs.look(&bob), None, "no saved friend any more");
+
+        // A caller that cannot say who the friends are drops nothing.
+        set_looks(dd, &give(&[(&dave, 6)]), true).unwrap();
+        assert_eq!(load(dd).unwrap().looks.len(), 3);
+        // The friends are not asked on a profile without an identity.
+        let bare = tempfile::tempdir().unwrap();
+        let refused = super::set_looks(bare.path(), &[], true, || panic!("asked"));
+        assert!(matches!(refused, Err(AtRestError::NoIdentity)));
+
+        // Full of what removals left behind: the looks of today's friends
+        // are kept all the same, because the others go first.
+        let full = profile();
+        let chat = |i: usize| contact_chat(&format!("{i:064x}"));
+        let left: Vec<(String, Option<u16>)> =
+            (0..MAX_CHATS).map(|i| (chat(i), Some(i as u16))).collect();
+        set_looks(full.path(), &left, true).unwrap();
+        let new = chat(MAX_CHATS + 7);
+        assert_eq!(
+            set_looks(full.path(), &give(&[(&new, 70)]), true).unwrap(),
+            [None],
+            "full"
+        );
+        let first = chat(0);
+        let kept = set_looks_among(full.path(), &give(&[(&new, 70)]), true, &[&first, &new]);
+        assert_eq!(kept.unwrap(), [Some(70)]);
+        let prefs = load(full.path()).unwrap();
+        assert_eq!(prefs.looks.len(), 2);
+        assert_eq!(prefs.look(&first), Some(0));
+    }
+
+    /// A contact saved anew starts with no look: `forget_look` takes the
+    /// one left from before and nothing else, says whether there was one,
+    /// and neither locks nor writes while there is none. A file that cannot
+    /// be read is left as it is; a look that is there and cannot be removed
+    /// is an error.
+    #[test]
+    fn forget_look_takes_only_the_look_and_writes_only_when_there_is_one() {
+        // No file: nothing is made, not even the lock.
+        let dir = profile();
+        let dd = dir.path();
+        let (bob, carol) = (friend(1), friend(2));
+        let listing = |dd: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dd)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing(dd);
+        assert!(!forget_look(dd, &bob).unwrap());
+        assert_eq!(listing(dd), before);
+        assert_eq!(writes(dd), 0);
+
+        // A look, a pin and a deleted mark: only the look goes, in one
+        // write; a second call finds none and writes nothing.
+        set_looks(dd, &give(&[(&bob, 41), (&carol, 42)]), true).unwrap();
+        set_pinned(dd, &bob, true).unwrap();
+        hide(dd, &bob, T).unwrap();
+        let started = writes(dd);
+        assert!(forget_look(dd, &bob).unwrap());
+        assert_eq!(writes(dd), started + 1);
+        let prefs = load(dd).unwrap();
+        assert_eq!(prefs.look(&bob), None);
+        assert_eq!(prefs.look(&carol), Some(42));
+        assert!(prefs.is_pinned(&bob) && prefs.is_hidden(&bob, 0));
+        let bytes = std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap();
+        assert!(!forget_look(dd, &bob).unwrap());
+        assert!(!forget_look(dd, &group_chat("BEEF")).unwrap());
+        assert_eq!(writes(dd), started + 1);
+        assert_eq!(std::fs::read(dd.join(CHAT_PREFS_FILE)).unwrap(), bytes);
+
+        // The last thing in the file: the file goes.
+        let only = profile();
+        set_looks(only.path(), &give(&[(&bob, 1)]), true).unwrap();
+        assert!(forget_look(only.path(), &bob).unwrap());
+        assert!(!only.path().join(CHAT_PREFS_FILE).exists());
+
+        // A file that cannot be read shows no look: left as it is.
+        let file = dd.join(CHAT_PREFS_FILE);
+        std::fs::write(&file, b"{ not JSON").unwrap();
+        assert!(!forget_look(dd, &carol).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{ not JSON");
+
+        // A look that is there and cannot be removed (here: a profile with
+        // no identity on record, which takes no write) is an error.
+        let bare = tempfile::tempdir().unwrap();
+        let text = format!(r#"{{"looks": {{"{bob}": 7}}}}"#);
+        std::fs::write(bare.path().join(CHAT_PREFS_FILE), &text).unwrap();
+        assert!(matches!(
+            forget_look(bare.path(), &bob),
+            Err(AtRestError::NoIdentity)
+        ));
+        assert!(!forget_look(bare.path(), &carol).unwrap());
+        let kept = std::fs::read_to_string(bare.path().join(CHAT_PREFS_FILE)).unwrap();
+        assert_eq!(kept, text);
     }
 
     /// Privacy: in a sealed profile the looks are inside the sealed file
