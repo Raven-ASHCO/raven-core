@@ -36,7 +36,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -192,32 +191,57 @@ fn prefs_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CHAT_PREFS_FILE)
 }
 
-/// How often this process changed the file of each data dir ([`writes`]).
-static WRITES: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+/// The writes of the file by this process, counted for the tests (they
+/// hold that one call is one write). In the tests and in a debug build
+/// only: a release build has no counter, and [`note_write`] is empty there.
+#[cfg(any(test, debug_assertions))]
+mod write_count {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
-/// One name for a data dir, however it was reached (a link on the way).
-fn writes_key(data_dir: &Path) -> PathBuf {
-    std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    /// How often this process changed the file of each data dir.
+    static WRITES: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+    /// One name for a data dir, however it was reached (a link on the way).
+    fn key(data_dir: &Path) -> PathBuf {
+        std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    }
+
+    pub(super) fn note(data_dir: &Path) {
+        let mut writes = WRITES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = writes.entry(key(data_dir)).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    pub(super) fn of(data_dir: &Path) -> u64 {
+        WRITES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key(data_dir))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
+/// The file of `data_dir` was written, or removed, just now.
+#[cfg(any(test, debug_assertions))]
 fn note_write(data_dir: &Path) {
-    let mut writes = WRITES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let count = writes.entry(writes_key(data_dir)).or_default();
-    *count = count.saturating_add(1);
+    write_count::note(data_dir);
 }
+
+#[cfg(not(any(test, debug_assertions)))]
+fn note_write(_data_dir: &Path) {}
 
 /// How many times this process wrote [`CHAT_PREFS_FILE`] of `data_dir` (a
 /// removal once nothing was left counts as one). A count, nothing of the
-/// file: the tests read it to hold that one call is one write.
+/// file: the tests read it to hold that one call is one write. In the
+/// tests and in a debug build only; a release build does not have it.
+#[cfg(any(test, debug_assertions))]
 pub fn writes(data_dir: &Path) -> u64 {
-    WRITES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&writes_key(data_dir))
-        .copied()
-        .unwrap_or(0)
+    write_count::of(data_dir)
 }
 
 /// The saved chat controls; nothing pinned or hidden without a file. An

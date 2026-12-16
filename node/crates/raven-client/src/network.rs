@@ -1888,14 +1888,11 @@ impl Inner {
         }
         drop(_guard);
         self.invalidate_contacts();
-        let c = self.contact(&contact.address)?;
-        let unread = self
-            .refresh(std::time::Duration::from_millis(1500))
-            .ok()
-            .and_then(|s| s.unread.get(&c.pub_hex.to_ascii_lowercase()).copied());
-        let refreshed = self.contact_json(&c, None, unread);
-        let routes = self.routes_of(&contact.address)?;
-        Ok(json!({"contact": refreshed, "routes": routes}))
+        // The Contact as every other change of a friend answers it, with
+        // its presence and its chat's `pinned`, `hidden` and `look`.
+        let mut answer = self.contact_result(&contact.address)?;
+        answer["routes"] = self.routes_of(&contact.address)?;
+        Ok(answer)
     }
 }
 

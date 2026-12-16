@@ -87,14 +87,20 @@ fn app_info_and_a_new_profile() {
         let v = c_call(Some(format!(r#"{{"v":1,"op":"{op}"}}"#).as_bytes()));
         assert_eq!(code(&v), "NOT_INITIALIZED", "{op}");
     }
+    // Nor is a friend's look kept (a request that reads; one that does not
+    // is told so first).
+    let looks = br#"{"v":1,"op":"contacts.set_looks","args":{"looks":[],"if_none":true}}"#;
+    assert_eq!(code(&c_call(Some(looks))), "NOT_INITIALIZED");
+    let no_if_none = br#"{"v":1,"op":"contacts.set_looks","args":{"looks":[]}}"#;
+    assert_eq!(code(&c_call(Some(no_if_none))), "BAD_REQUEST");
     // The profile folder holds nothing the first identity would trip on.
     let leftovers: Vec<_> = std::fs::read_dir(profile())
         .map(|d| d.filter_map(Result::ok).map(|e| e.file_name()).collect())
         .unwrap_or_default();
     assert!(
-        !leftovers
-            .iter()
-            .any(|n| n == "desktop_settings.json" || n == "contacts.json"),
+        !leftovers.iter().any(|n| n == "desktop_settings.json"
+            || n == "contacts.json"
+            || n == "chat_prefs.json"),
         "{leftovers:?}"
     );
 }

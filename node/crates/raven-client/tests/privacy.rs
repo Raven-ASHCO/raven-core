@@ -485,8 +485,8 @@ fn a_look_is_sealed_in_its_file_and_no_other_answer_names_it() {
 }
 
 /// Every source file (below `node/crates`, `/` between the parts) that may
-/// name the chat controls file, its type or `set_looks`, and what it does
-/// with them. A file that is not here and names one of them fails
+/// name the chat controls file or its type, or call `set_looks`, and what
+/// it does with them. A file that is not here and does one of them fails
 /// [`only_the_chat_controls_code_names_the_file_the_looks_are_in`].
 const MAY_NAME_THE_CHAT_CONTROLS: [&str; 15] = [
     // The file's own code; its module line; its kind and its rule in the
@@ -530,10 +530,10 @@ fn has_word_start(text: &str, word: &str) -> bool {
 /// export and print), the engine, the two FFI crates. A scan of source
 /// text: it holds names, not behaviour.
 ///
-/// - The file, its type and `set_looks` are named in the files of
-///   [`MAY_NAME_THE_CHAT_CONTROLS`] and in no other. So not in raven-node,
-///   raven-swarm, an FFI crate or a fuzz target, and not in a module that
-///   sends, exports or reports: the engine's hand-off, messages,
+/// - The file and its type are named, and `set_looks` is called, in the
+///   files of [`MAY_NAME_THE_CHAT_CONTROLS`] and in no other. So not in
+///   raven-node, raven-swarm, an FFI crate or a fuzz target, and not in a
+///   module that sends, exports or reports: the engine's hand-off, messages,
 ///   attachments, pictures, events, explain, identity and network
 ///   (routes, the doctor's check); the CLI's `ext.rs` (device sync,
 ///   mailbox, outbox) and its p2p, custody, group, nearby and trace
@@ -546,7 +546,9 @@ fn has_word_start(text: &str, word: &str) -> bool {
 ///   loads the file.
 #[test]
 fn only_the_chat_controls_code_names_the_file_the_looks_are_in() {
-    const NAMES: [&str; 4] = ["chat_prefs", "ChatPrefs", "CHAT_PREFS", "set_looks"];
+    // `set_looks(`: the function, called or defined. The op's name in a
+    // list of ops that are refused (watch_move.rs's test) is no use of it.
+    const NAMES: [&str; 4] = ["chat_prefs", "ChatPrefs", "CHAT_PREFS", "set_looks("];
     const CRATES: [&str; 7] = [
         "ash",
         "raven-client",

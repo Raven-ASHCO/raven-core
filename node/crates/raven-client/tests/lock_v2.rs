@@ -147,6 +147,11 @@ fn a_lock_lets_go_of_the_identity_and_the_events_until_the_unlock() {
             "contacts.set_looks",
             json!({"looks": [{"address": a.address(), "look": 7}], "if_none": true}),
         ),
+        // The lock is asked first, before the request is read: a request
+        // that does not read is told of the lock, not of itself. (Let
+        // through while locked, the op would answer BAD_REQUEST here; with
+        // a request that reads, its own look at the identity refuses too.)
+        ("contacts.set_looks", json!({})),
     ] {
         assert_eq!(b.err(op, args), "PROFILE_LOCKED", "{op}");
     }
@@ -154,6 +159,8 @@ fn a_lock_lets_go_of_the_identity_and_the_events_until_the_unlock() {
         .path
         .join(raven_core::chat_prefs::CHAT_PREFS_FILE)
         .exists());
+    // (The count is raven-core's, in a debug build only.)
+    #[cfg(debug_assertions)]
     assert_eq!(raven_core::chat_prefs::writes(&b.path), 0);
     let state = b.ok("profile.state", json!({}));
     assert_eq!(state["state"], "locked", "{state}");

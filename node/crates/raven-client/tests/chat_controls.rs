@@ -129,9 +129,25 @@ fn block_unverify_pin_and_delete_change_only_this_device() {
     assert_eq!(why, "NOT_A_CONTACT");
 }
 
-/// The file's writes by this process so far (raven-core counts them).
+/// The file's writes by this process so far. raven-core counts them in a
+/// debug build only (a release build has no counter): a release build of
+/// these tests counts none, and [`assert_writes`] holds nothing there.
+#[cfg(debug_assertions)]
 fn writes(p: &Peer) -> u64 {
     raven_core::chat_prefs::writes(&p.path)
+}
+
+#[cfg(not(debug_assertions))]
+fn writes(_: &Peer) -> u64 {
+    0
+}
+
+/// This process wrote the file `n` times so far.
+#[track_caller]
+fn assert_writes(p: &Peer, n: u64, what: &str) {
+    if cfg!(debug_assertions) {
+        assert_eq!(writes(p), n, "{what}");
+    }
 }
 
 fn set_looks(p: &Peer, looks: Value, if_none: bool) -> Value {
@@ -199,7 +215,7 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
             "not_contacts": [],
         })
     );
-    assert_eq!(writes(&a), started + 1, "three friends, one write");
+    assert_writes(&a, started + 1, "three friends, one write");
     assert_eq!(looks_of(&a, &all), [Some(0), Some(65535), Some(513)]);
     // The pin and the deleted mark of a Contact are as before.
     let bob = contact_of(&a, &b);
@@ -222,7 +238,7 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
     );
     assert_eq!(kept["looks"][0]["look"], 0, "{kept}");
     assert_eq!(kept["looks"][1]["look"], 65535, "{kept}");
-    assert_eq!(writes(&a), started + 1, "nothing changed, nothing written");
+    assert_writes(&a, started + 1, "nothing changed, nothing written");
     assert_eq!(looks_of(&a, &all), [Some(0), Some(65535), Some(513)]);
 
     // Without if_none the number is replaced; null forgets one; a friend
@@ -251,7 +267,7 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
             "not_contacts": [],
         })
     );
-    assert_eq!(writes(&a), started + 2);
+    assert_writes(&a, started + 2, "writes of the chat controls file");
     assert_eq!(looks_of(&a, &all), [Some(7), None, Some(9)]);
 
     // An address that is no saved friend (a stranger, this profile's own,
@@ -274,7 +290,7 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
             "not_contacts": [stranger.address(), a.address(), "not an address"],
         })
     );
-    assert_eq!(writes(&a), started + 3);
+    assert_writes(&a, started + 3, "writes of the chat controls file");
     assert_eq!(looks_of(&a, &all), [Some(7), Some(300), Some(9)]);
     // Only strangers: nothing kept, nothing written.
     let none = set_looks(
@@ -286,7 +302,7 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
         none,
         json!({"looks": [], "not_contacts": [stranger.address()]})
     );
-    assert_eq!(writes(&a), started + 3);
+    assert_writes(&a, started + 3, "writes of the chat controls file");
 
     // The answer to any change of a friend carries the look too.
     let renamed = a.ok(
@@ -294,6 +310,17 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
         json!({"address": b.address(), "name": "Bee"}),
     );
     assert_eq!(renamed["contact"]["look"], 7, "{renamed}");
+    // contacts.set_routes too: its Contact is the one the list has, with
+    // the look, the pin and the deleted mark.
+    let routed = a.ok(
+        "contacts.set_routes",
+        json!({"address": c.address(), "hide_ip": true}),
+    );
+    assert_eq!(routed["contact"], contact_of(&a, &c), "{routed}");
+    assert_eq!(routed["contact"]["look"], 300, "{routed}");
+    assert_eq!(routed["contact"]["pinned"], false, "{routed}");
+    assert_eq!(routed["contact"]["hidden"], false, "{routed}");
+    assert_eq!(routed["routes"]["hide_ip"], true, "{routed}");
 
     // A block and a removed verification keep the look.
     a.ok("contacts.block", json!({"address": b.address()}));
@@ -339,7 +366,26 @@ fn looks_are_kept_per_friend_in_one_write_and_go_with_the_contact() {
         assert_eq!(a.err("contacts.set_looks", args), "BAD_REQUEST", "{bad}");
     }
     assert_eq!(std::fs::read(&file).unwrap(), before);
-    assert_eq!(writes(&a), started + 3);
+    assert_writes(&a, started + 3, "writes of the chat controls file");
+    assert_eq!(looks_of(&a, &all), [Some(7), Some(300), Some(9)]);
+
+    // A chat controls file that does not read: the op says so, as
+    // chats.pin does, and the file is not written over. While it is so no
+    // Contact shows a look, a pin or a deleted mark (so "no look" on a
+    // Contact does not say that none is kept).
+    let kept = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{ not JSON").unwrap();
+    let look = json!({"looks": [{"address": b.address(), "look": 1}], "if_none": false});
+    assert_eq!(a.err("contacts.set_looks", look), "PROFILE_UNREADABLE");
+    let pin = json!({"address": b.address(), "pinned": true});
+    assert_eq!(a.err("chats.pin", pin), "PROFILE_UNREADABLE");
+    assert_eq!(std::fs::read(&file).unwrap(), b"{ not JSON");
+    assert_eq!(looks_of(&a, &all), [None, None, None]);
+    let bob = contact_of(&a, &b);
+    assert_eq!(bob["pinned"], false, "{bob}");
+    assert_eq!(bob["hidden"], false, "{bob}");
+    std::fs::write(&file, kept).unwrap();
+    assert_writes(&a, started + 3, "a file that does not read is not written");
     assert_eq!(looks_of(&a, &all), [Some(7), Some(300), Some(9)]);
 
     // A removed friend leaves nothing behind: the file names their key no
@@ -445,7 +491,7 @@ fn a_look_left_by_a_removal_is_dropped_and_never_shown_again() {
         kept,
         json!({"looks": [{"address": b.address(), "look": 1}], "not_contacts": []})
     );
-    assert_eq!(writes(&a), started + 1, "both dropped in one write");
+    assert_writes(&a, started + 1, "both dropped in one write");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains(&c_key) && !text.contains(&d_key), "{text}");
     let bob = contact_of(&a, &b);
@@ -455,13 +501,13 @@ fn a_look_left_by_a_removal_is_dropped_and_never_shown_again() {
     // call that names nobody.
     set_looks(&a, json!([{"address": b.address(), "look": 9}]), true);
     set_looks(&a, json!([]), false);
-    assert_eq!(writes(&a), started + 1);
+    assert_writes(&a, started + 1, "writes of the chat controls file");
     // A call that names nobody drops what is left behind too.
     leave_behind(&d, &d_key, 3);
     let started = writes(&a);
     let none = set_looks(&a, json!([]), true);
     assert_eq!(none, json!({"looks": [], "not_contacts": []}));
-    assert_eq!(writes(&a), started + 1);
+    assert_writes(&a, started + 1, "writes of the chat controls file");
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&d_key));
 
     // Left behind again, and the friend is added again before any such
@@ -476,7 +522,7 @@ fn a_look_left_by_a_removal_is_dropped_and_never_shown_again() {
     assert!(added["contact"].get("look").is_none(), "{added}");
     assert_eq!(looks_of(&a, &[&b, &c]), [Some(1), None]);
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&c_key));
-    assert_eq!(writes(&a), started + 1);
+    assert_writes(&a, started + 1, "writes of the chat controls file");
     // The app gives them a look anew, and saving them again (a new name)
     // keeps it.
     set_looks(&a, json!([{"address": c.address(), "look": 20}]), true);
@@ -488,7 +534,7 @@ fn a_look_left_by_a_removal_is_dropped_and_never_shown_again() {
     // A friend added with nothing left behind: the file is not written.
     let started = writes(&a);
     a.befriend(&d, None);
-    assert_eq!(writes(&a), started, "nothing to forget, nothing written");
+    assert_writes(&a, started, "nothing to forget, nothing written");
     assert_eq!(looks_of(&a, &[&b, &c, &d]), [Some(1), Some(20), None]);
 }
 
@@ -645,7 +691,7 @@ fn fifty_looks_are_one_write_and_an_older_builds_write_drops_them() {
     let started = writes(&a);
     let set = set_looks(&a, Value::Array(looks.clone()), true);
     assert_eq!(set["looks"], Value::Array(looks), "{set}");
-    assert_eq!(writes(&a), started + 1, "fifty friends, one write");
+    assert_writes(&a, started + 1, "fifty friends, one write");
     let list = a.ok("contacts.list", json!({}));
     let listed = list["contacts"].as_array().unwrap();
     assert_eq!(listed.len(), 50);

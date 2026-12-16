@@ -151,6 +151,8 @@ independent review.
 - The engine keeps one small number for each friend, which an app sets (`contacts.set_looks`) so
   that the drawing it shows for a friend who has no picture stays the same when other friends come
   and go. The number stays on this device, beside the pins, and is never sent (API.md, "Looks").
+  The friend that `contacts.set_routes` answers now has what every other answer of a friend has:
+  their presence, the pin and the deleted mark of the chat, and the look.
 
 ### Tor and mail friends
 

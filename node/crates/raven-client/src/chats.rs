@@ -313,8 +313,7 @@ impl Inner {
         let asked = looks_arg(args)?;
         self.identity()?;
         let dir = self.data_dir()?;
-        // Held across the write: this engine saves or removes no friend
-        // between the lookup below and the write.
+        // Held across the write: this engine changes no friend between the lookup and the write.
         let _guard = lock(&self.contacts_lock);
         let contacts = self.contacts()?;
         // As `Inner::contact` finds a friend: by the saved address, in any

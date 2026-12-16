@@ -485,7 +485,9 @@ and nothing else that the other person or a mail friend gets, and Raven writes i
 - The answer: `looks` has each friend named, once, in the order named, with `look` when one is kept
   now (so with `if_none: true` it says which look each friend really has); `not_contacts` has the
   addresses given that are no saved friend. Those are skipped and the others are done: the call is
-  not refused for them.
+  not refused for them. In `looks` an `address` is the friend's address as `contacts.list` gives it,
+  in whichever form the request named them; `not_contacts` has each address as the request gave
+  it, twice when it was given twice.
 - Errors: `BAD_REQUEST` when the request does not read (no `if_none`, an entry without `address` or
   `look`, a `look` that is neither a whole number from 0 to 65535 nor `null`), and nothing is
   changed then. `PROFILE_LOCKED`, `PROFILE_UNREADABLE` and the rest as `chats.pin` gives them; a
@@ -856,7 +858,9 @@ Contact   { address, name, short_address, verified: bool, blocked: bool, pinned:
             pinned: the chat is pinned (chat controls); hidden: the chat was deleted from the
             chat list and no message came since. A Group has both too.
             look: the number an app keeps for this friend (see "Looks"); left out while none is
-            kept. An engine from before this field never sends it.
+            kept, and while the chat controls cannot be read (pinned and hidden are false then).
+            An engine from before this field never sends it. So a Contact without a look does
+            not say that none is kept: give looks with if_none: true.
 Chat      { kind: "contact" | "group", address? (kind contact), group? (kind group), name,
             pinned: bool, last_ms (0 without a message), unread }
 Message   { id, address, direction: "in" | "out", text, at_ms,

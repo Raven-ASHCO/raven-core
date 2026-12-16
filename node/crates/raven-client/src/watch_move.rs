@@ -980,7 +980,13 @@ mod tests {
             .map(|e| e.path())
             .collect();
         let inner = Inner::new(Ok(place.clone()));
-        for op in ["contacts.list", "identity.me", "node.start"] {
+        for op in [
+            "contacts.list",
+            "identity.me",
+            "node.start",
+            "chats.pin",
+            "contacts.set_looks",
+        ] {
             let (code, detail) = ask(&inner, op);
             assert_eq!(code, code::PROFILE_UNREADABLE, "{op}");
             assert!(
