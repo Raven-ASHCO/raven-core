@@ -600,7 +600,12 @@ fn adding_a_friend_is_never_refused_for_a_look_that_cannot_be_forgotten() {
     assert!(added.get("error").is_none(), "{added}");
     assert_eq!(added["result"]["contact"]["address"], c.address().as_str());
     assert_eq!(added["result"]["contact"]["look"], 2, "{added}");
-    assert!(waited < Duration::from_secs(8), "the add waited {waited:?}");
+    // Not the ten seconds of the other writers (no load makes those
+    // shorter, so any time under ten tells the two apart).
+    assert!(
+        waited < Duration::from_millis(9_500),
+        "the add waited {waited:?}"
+    );
     // Nothing is lost: the file is as it was, and was not written.
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert_writes(&a, started, "a look that could not be forgotten");
@@ -615,6 +620,152 @@ fn adding_a_friend_is_never_refused_for_a_look_that_cannot_be_forgotten() {
     let replaced = set_looks(&a, json!([{"address": c.address(), "look": 30}]), false);
     assert_eq!(replaced["looks"][0]["look"], 30, "{replaced}");
     assert_eq!(looks_of(&a, &[&b, &c]), [Some(1), Some(30)]);
+}
+
+/// Runs `contacts.set_looks` on `p` with something happening between the
+/// op's lookup of the friends and its write, as another program would do
+/// it. Another holder has the chat controls' writer lock when the op
+/// starts: the op looks its friends up (milliseconds) and then waits for
+/// that lock (ten seconds at the most). A second and a half later the
+/// holder runs `meanwhile` with the lock, through which it may write the
+/// file as that other program would, lets the lock go, and the op goes on.
+/// The op's whole answer. (Should the machine hold this thread back for
+/// that second and a half, `meanwhile` comes before the lookup. The tests
+/// that use this pass then too; they only tell less.)
+fn set_looks_with_a_change_in_between(
+    p: &Peer,
+    looks: Value,
+    if_none: bool,
+    meanwhile: impl FnOnce(&raven_core::at_rest::FileLock) + Send,
+) -> Value {
+    use std::sync::mpsc;
+    let (held, is_held) = mpsc::channel();
+    let dir = p.path.as_path();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let file = dir.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+            let kind = raven_core::at_rest::Kind::ChatPrefs;
+            let lock = raven_core::at_rest::lock_file(dir, &file, kind).unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            meanwhile(&lock);
+            drop(lock);
+        });
+        is_held.recv().unwrap();
+        common::raw(
+            &p.client,
+            "contacts.set_looks",
+            json!({"looks": looks, "if_none": if_none}),
+        )
+    })
+}
+
+/// `contacts.set_looks` drops by the friends list as it is under the
+/// file's lock, not as its own lookup found it a moment before. Between
+/// the two another app saves a new friend and gives her a look: the op
+/// must not drop that look as one of nobody's.
+#[test]
+fn set_looks_takes_the_friends_as_they_are_under_the_files_lock() {
+    let a = Peer::new("Under A");
+    let b = Peer::new("Under B");
+    let c = Peer::new("Under C");
+    a.befriend(&b, None);
+    set_looks(&a, json!([{"address": b.address(), "look": 1}]), true);
+    let (path, invite, c_address) = (a.path.clone(), c.me["invite"].clone(), c.address());
+    let answer = set_looks_with_a_change_in_between(
+        &a,
+        json!([{"address": b.address(), "look": 9}]),
+        true,
+        move |lock| {
+            // Another app's engine on this profile saves Carol (on a thread
+            // of its own, which holds no lock) ...
+            std::thread::scope(|s| {
+                let saved = s.spawn(|| {
+                    let other = raven_client::Client::with_data_dir(&path);
+                    common::ok(
+                        &other,
+                        "contacts.add",
+                        json!({"text": invite, "name": "Friend Under C"}),
+                    );
+                });
+                saved.join().unwrap();
+            });
+            // ... and gives her a look: its write of the file, under the
+            // lock, as its own `contacts.set_looks` makes it.
+            let key = ash_engine::engine::contact_views(&path)
+                .unwrap()
+                .into_iter()
+                .find(|v| v.address == c_address)
+                .unwrap()
+                .pub_hex
+                .to_ascii_lowercase();
+            let mut prefs: raven_core::chat_prefs::ChatPrefs = lock.load_json().unwrap().unwrap();
+            prefs
+                .looks
+                .insert(raven_core::chat_prefs::contact_chat(&key), 77);
+            lock.store_json(&prefs).unwrap();
+        },
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["result"]["looks"][0]["look"], 1, "{answer}");
+    assert_eq!(looks_of(&a, &[&b, &c]), [Some(1), Some(77)]);
+}
+
+/// A friends list that cannot be read is never an empty one. When it stops
+/// reading between the op's lookup and its write, `contacts.set_looks`
+/// drops no look at all (it cannot tell whose are left behind) and keeps
+/// the looks it was asked for. Once the list reads again, the next call
+/// drops what was left behind.
+#[test]
+fn set_looks_drops_nothing_while_the_friends_list_cannot_be_read() {
+    let a = Peer::new("Unread A");
+    let b = Peer::new("Unread B");
+    let d = Peer::new("Unread D");
+    a.befriend(&b, None);
+    a.befriend(&d, None);
+    let file = a.path.join(raven_core::chat_prefs::CHAT_PREFS_FILE);
+    let d_key = key_of(&a, &d);
+    set_looks(
+        &a,
+        json!([
+            {"address": b.address(), "look": 1},
+            {"address": d.address(), "look": 2},
+        ]),
+        true,
+    );
+    // Dave leaves the friends list and his look stays in the file.
+    a.ok("contacts.remove", json!({"address": d.address()}));
+    let chat = raven_core::chat_prefs::contact_chat(&d_key);
+    raven_core::chat_prefs::set_looks(&a.path, &[(chat, Some(2))], true, || None).unwrap();
+
+    let book = a.path.join("contacts.json");
+    let good = std::fs::read(&book).unwrap();
+    let damaged = book.clone();
+    let answer = set_looks_with_a_change_in_between(
+        &a,
+        json!([{"address": b.address(), "look": 9}]),
+        false,
+        move |_| std::fs::write(&damaged, b"{ not JSON").unwrap(),
+    );
+    std::fs::write(&book, &good).unwrap();
+    // Nothing was dropped: the look left behind is in the file as it was.
+    let kept = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(kept.contains(&d_key), "{kept}");
+    if answer["ok"] == true {
+        // The op had looked its friends up; under the lock the list did
+        // not read. What it was asked for is kept.
+        assert_eq!(answer["result"]["looks"][0]["look"], 9, "{answer}");
+        assert_eq!(looks_of(&a, &[&b]), [Some(9)]);
+    } else {
+        // The damage came before the lookup (a machine held back for over
+        // a second): the op says that the friends list cannot be read.
+        assert_eq!(answer["error"]["code"], "PROFILE_UNREADABLE", "{answer}");
+        assert_eq!(looks_of(&a, &[&b]), [Some(1)]);
+    }
+    // The list reads again: the next call drops what was left behind.
+    set_looks(&a, json!([]), true);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(!kept.contains(&d_key), "{kept}");
 }
 
 fn contact_views_has(p: &Peer, friend: &Peer) -> bool {

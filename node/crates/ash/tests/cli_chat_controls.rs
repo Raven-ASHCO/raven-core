@@ -447,7 +447,9 @@ fn while_the_chat_controls_are_held<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
 #[test]
 fn an_add_is_never_stopped_by_a_look_that_cannot_be_forgotten() {
     const NOTE: &str = "note: could not forget the look kept for this contact from before (";
-    let limit = std::time::Duration::from_secs(8);
+    // Not the ten seconds other writers wait for the lock: no load makes
+    // those shorter, so any time under ten tells the two apart.
+    let limit = std::time::Duration::from_millis(9_500);
     let (bob, key) = friend(0x42);
     let (carol, carol_key) = friend(0x43);
     let bob_chat = chat_prefs::contact_chat(&key);
@@ -560,4 +562,143 @@ fn an_add_is_never_stopped_by_a_look_that_cannot_be_forgotten() {
         .contains(&key));
     assert!(waited < limit, "the import waited {waited:?}");
     assert_eq!(look_of(od, &key), Some(44));
+}
+
+/// Runs `args` with a stderr that cannot be written: a pipe whose reading
+/// end is closed at once. (The commands this is used for say their first
+/// word on stderr a second later, after the lock they wait for was not
+/// given.) A write to it fails, and std's `eprintln!` panics on that.
+fn run_with_stderr_gone(dir: &Path, args: &[&str]) -> Output {
+    let mut c = ash(dir);
+    c.args(args);
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ash");
+    drop(child.stderr.take());
+    child.wait_with_output().expect("wait ash")
+}
+
+/// The note about a look that cannot be forgotten never costs the add. It
+/// is said after the contact is saved, and a stderr that cannot be written
+/// only loses the note. Here another program holds the chat controls' lock
+/// and nobody reads the command's stderr: `raven contact add` saves the
+/// contact and ends well; `raven device sync-import` brings its contact in
+/// and ends well, so the file is not lost to the replay mark it has set by
+/// then.
+#[test]
+fn a_note_that_cannot_be_said_costs_the_add_nothing() {
+    let (bob, key) = friend(0x42);
+    let (carol, _) = friend(0x43);
+    let dir = planted();
+    let dd = dir.path();
+    add(dd, &carol, "Carol");
+    give_look(dd, &key, 42);
+    let o = while_the_chat_controls_are_held(dd, || {
+        run_with_stderr_gone(
+            dd,
+            &[
+                "contact",
+                "add",
+                "--address",
+                &bob.address(),
+                "--pub-hex",
+                &key,
+                "--petname",
+                "Bob",
+            ],
+        )
+    });
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{said}");
+    assert!(said.contains("contact saved"), "{said}");
+    assert!(std::fs::read_to_string(dd.join("contacts.json"))
+        .unwrap()
+        .contains(&key));
+    assert_eq!(look_of(dd, &key), Some(42));
+
+    let blob = dd.join("sync.hex");
+    ok(
+        dd,
+        &["device", "sync-export", "--out", blob.to_str().unwrap()],
+    );
+    let other = planted();
+    let od = other.path();
+    add(od, &carol, "Carol");
+    give_look(od, &key, 44);
+    let import = ["device", "sync-import", "--file", blob.to_str().unwrap()];
+    let o = while_the_chat_controls_are_held(od, || run_with_stderr_gone(od, &import));
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{said}");
+    assert!(said.contains("imported 1 new contact(s)"), "{said}");
+    assert!(std::fs::read_to_string(od.join("contacts.json"))
+        .unwrap()
+        .contains(&key));
+    // The file was taken that once: again it is the replay it is.
+    let again = fails(od, &import);
+    assert!(again.contains("SYNC_REPLAY_OR_STALE"), "{again}");
+}
+
+/// The function `name` of `source`, from its `fn` line to the closing brace
+/// at a line's start.
+fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+    let from = source
+        .find(&format!("\nfn {name}("))
+        .unwrap_or_else(|| panic!("no fn {name}"));
+    let to = source[from..].find("\n}\n").expect("its end") + from;
+    &source[from..to]
+}
+
+/// By the source, for what a test cannot do (take the engine's own stderr
+/// away, or wait out a removal's ten seconds): what is said about a look or
+/// a pin that could not be forgotten is written with the one writer that
+/// cannot panic, and only after the friends list is saved. At an add no
+/// `eprintln!` stands between the forget and the save; a sync import, which
+/// has set its replay mark before its loop, has none at all.
+#[test]
+fn what_could_not_be_forgotten_is_said_after_the_save_and_cannot_panic() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let cli = std::fs::read_to_string(src.join("cli.rs")).unwrap();
+    let ext = std::fs::read_to_string(src.join("ext.rs")).unwrap();
+    let at = |body: &str, what: &str| {
+        body.find(what)
+            .unwrap_or_else(|| panic!("{what} is not there"))
+    };
+
+    // The writer drops its error, and neither it nor the two functions
+    // that make such a note print with `eprintln!`. The one that makes the
+    // add's note says nothing itself: its caller does, after its save.
+    assert!(body_of(&cli, "say_note").contains("let _ = writeln!(io::stderr(),"));
+    for name in ["say_note", "forget_chat_controls", "earlier_look_note"] {
+        assert!(!body_of(&cli, name).contains("eprintln!"), "{name}");
+    }
+    assert!(!body_of(&cli, "earlier_look_note").contains("say_note("));
+    assert!(body_of(&cli, "forget_chat_controls").contains("say_note("));
+
+    // An add: the forget, the save, then the note and the forgets of
+    // dropped rows.
+    let add = body_of(&cli, "save_contact_from");
+    let tried = at(add, "earlier_look_note(");
+    let saved = at(add, "save_contacts(data_dir, &contacts)?;");
+    assert!(tried < saved);
+    assert!(saved < at(add, "say_note("));
+    assert!(saved < at(add, "forget_chat_controls(data_dir, gone)"));
+    assert!(!add[tried..saved].contains("eprintln!"));
+
+    // A removal: the save, then the forget and its note.
+    let remove = body_of(&cli, "cmd_contact_remove");
+    assert!(
+        at(remove, "save_contacts(data_dir, &contacts)?;") < at(remove, "forget_chat_controls(")
+    );
+
+    // A sync import: the replay mark, the forgets in its loop, the rows
+    // written, then the notes.
+    let import = body_of(&ext, "device_sync_import_apply");
+    assert!(!import.contains("eprintln!"));
+    let tried = at(import, "earlier_look_note(");
+    let saved = at(import, "book.write_rows(&local)");
+    assert!(at(import, "import_contact_sync_checked(") < tried);
+    assert!(tried < saved && saved < at(import, "say_note("));
 }

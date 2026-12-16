@@ -1368,13 +1368,19 @@ fn device_sync_import_apply(data_dir: &Path, id: &Identity, wire: &[u8]) -> Resu
     let imported = import_contact_sync_checked(data_dir, id, wire, now_ms())
         .map_err(|e| format!("import failed: {e}"))?;
     let mut added = 0usize;
+    // What is said about a contact from here on is written so that a stderr
+    // which is gone costs nothing (std's own macro for it panics then): the
+    // sender's replay mark is recorded by now, so a panic here would lose
+    // the import for good.
+    let mut look_notes: Vec<String> = Vec::new();
     for sc in imported {
         // Same validation as `contact add`: strict key, canonical address that
         // the key actually encodes to. Rows here become trusted peers.
         let (pub_hex, address) = match validate_sync_row(&sc.address, &sc.pub_hex) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "{C_PURPLE}skip{C_RESET} invalid synced contact ({})",
                     sanitize_terminal_line(&e)
                 );
@@ -1400,15 +1406,17 @@ fn device_sync_import_apply(data_dir: &Path, id: &Identity, wire: &[u8]) -> Resu
                     && !c.pub_hex.eq_ignore_ascii_case(&pub_hex)
             })
         {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "{C_PURPLE}skip{C_RESET} @{} — pinned local key differs",
                 sanitize_terminal_line(&tag)
             );
             continue;
         }
         // A contact saved anew starts with no look, as one added by hand
-        // (best effort: the contact comes in whatever comes of it).
-        super::forget_earlier_look(data_dir, &pub_hex);
+        // (best effort: the contact comes in whatever comes of it, and what
+        // could not be forgotten is said once the rows are saved).
+        look_notes.extend(super::earlier_look_note(data_dir, &pub_hex));
         local.push(LocalContactRow {
             petname: sanitize_terminal_line(sc.petname.trim()),
             public_tag: sanitize_terminal_line(&tag),
@@ -1428,6 +1436,9 @@ fn device_sync_import_apply(data_dir: &Path, id: &Identity, wire: &[u8]) -> Resu
     }
     book.write_rows(&local)
         .map_err(|e| format!("save contacts: {}", super::book_error_text(data_dir, e)))?;
+    for note in &look_notes {
+        super::say_note(note);
+    }
     Ok(added)
 }
 

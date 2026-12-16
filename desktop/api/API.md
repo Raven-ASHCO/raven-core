@@ -496,10 +496,11 @@ and nothing else that the other person or a mail friend gets, and Raven writes i
   look. Removing the contact forgets it, and a friend added again has none. Each
   `contacts.set_looks` also drops, in its one write, every look still kept for someone who is no
   saved friend (a version of Raven from before looks does not forget the look of a friend it
-  removes), so none is left behind and none counts toward the 1,024. One case is left: when a
-  look stayed in the file after a removal and cannot be forgotten at the moment that friend is
-  added again (the file cannot be written just then), the friend is added all the same and has
-  the number of before as their look, until an app replaces it with `if_none: false`.
+  removes), so none is left behind and none counts toward the 1,024. Two cases are left, each
+  for a look that stayed in the file after a removal: when that friend is added again at a moment
+  the file cannot be read or written, or by an older version of Raven (it forgets nothing at
+  an add), the friend is added all the same and has the number of before as their look, until
+  an app replaces it with `if_none: false` or forgets it with `look: null`.
 - At most 1,024 looks are kept. Once that many are kept, a further friend's is not kept (the answer
   has no `look` for them); no look that is kept is dropped to make room.
 - No event tells the other apps on the device (as with `chats.pin`): they see a change at their

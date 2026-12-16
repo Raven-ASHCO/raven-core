@@ -31,7 +31,7 @@
 //! in the file, which is why [`set_looks`] drops the looks of chats that are
 //! no saved friend's. The other
 //! way round, a `looks` part this build cannot read (a later build's, in
-//! another shape) counts as no looks and never as a file that cannot be
+//! another shape) counts as no looks and not as a file that cannot be
 //! read: the pins and the deleted chats load and can be changed, and this
 //! build's next write of the file leaves that part out.
 
@@ -96,7 +96,9 @@ pub struct ChatPrefs {
 /// build's, in another shape) counts as no looks; an entry that is no
 /// friend's chat, or whose number is not a whole number 0..=65535 (another
 /// build's, a hand edit), counts as none. Either is gone at this build's
-/// next write of the file, and neither ever makes the pins unreadable.
+/// next write of the file, and neither makes the pins unreadable. (What
+/// fails the whole file is what fails any part of it: a `looks` given twice,
+/// or nested deeper than serde_json reads. No build writes either.)
 fn read_looks<'de, D>(from: D) -> Result<BTreeMap<String, u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1009,24 +1011,22 @@ mod tests {
             let began = Instant::now();
             let refused = forget_look(dd, &bob);
             let waited = began.elapsed();
-            // No look kept for the chat: no lock is asked for, so no wait.
-            let began = Instant::now();
-            let none_kept = (forget_look(dd, &friend(3)), began.elapsed());
+            // No look kept for the chat: no lock is asked for. (Asked for,
+            // this lock would have refused it: it is held.)
+            let none_kept = forget_look(dd, &friend(3));
             drop(let_go);
             (refused, waited, none_kept)
         });
         assert!(matches!(refused, Err(AtRestError::Io(_))), "{refused:?}");
+        // It waited its second: a wait is never shorter on a loaded
+        // machine. And not the ten seconds of the other writers, which no
+        // load makes shorter either: any time under ten tells the two apart.
         assert!(
             waited >= Duration::from_millis(900),
             "gave up after {waited:?}"
         );
-        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
-        assert!(matches!(none_kept.0, Ok(false)), "{:?}", none_kept.0);
-        assert!(
-            none_kept.1 < Duration::from_millis(900),
-            "{:?}",
-            none_kept.1
-        );
+        assert!(waited < Duration::from_millis(9_500), "waited {waited:?}");
+        assert!(matches!(none_kept, Ok(false)), "{none_kept:?}");
         assert_eq!(std::fs::read(&file).unwrap(), bytes, "nothing changed");
         assert_eq!(writes(dd), started);
 

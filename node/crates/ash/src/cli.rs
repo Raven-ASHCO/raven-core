@@ -7369,13 +7369,18 @@ fn save_contact_from(
             }
         }),
     };
-    // A contact saved anew starts with no look ([`forget_earlier_look`]:
-    // tried first, and never a reason not to save).
-    if prior.is_none() {
-        forget_earlier_look(data_dir, &row.pub_hex);
-    }
+    // A contact saved anew starts with no look ([`earlier_look_note`]):
+    // tried first, never a reason not to save, and what it could not forget
+    // is said only once the row is saved.
+    let look_note = prior
+        .is_none()
+        .then(|| earlier_look_note(data_dir, &row.pub_hex))
+        .flatten();
     contacts.push(row);
     save_contacts(data_dir, &contacts)?;
+    if let Some(note) = &look_note {
+        say_note(note);
+    }
     for gone in &displaced {
         forget_chat_controls(data_dir, gone);
     }
@@ -8454,16 +8459,24 @@ fn confirm_contact_removal() -> bool {
 /// because the chat controls cannot be written (a file that does not read
 /// would then keep a contact for good). A look left so goes at the next
 /// `contacts.set_looks`, or when that contact is saved anew
-/// ([`forget_earlier_look`]).
+/// ([`earlier_look_note`]).
 fn forget_chat_controls(data_dir: &Path, pub_hex: &str) {
     if let Err(e) =
         raven_core::chat_prefs::forget(data_dir, &raven_core::chat_prefs::contact_chat(pub_hex))
     {
-        eprintln!(
-            "{C_DIM}note: could not forget this chat's pin and look ({}){C_RESET}",
+        say_note(&format!(
+            "note: could not forget this chat's pin and look ({})",
             sanitize_terminal_line(&e.to_string())
-        );
+        ));
     }
+}
+
+/// A note on stderr that costs the command nothing: a stderr that cannot be
+/// written (a pipe whose reader is gone) loses the note, where std's
+/// `eprintln!` panics. For what is said after a contact was saved or
+/// removed, about something that could not be forgotten with it.
+fn say_note(note: &str) {
+    let _ = writeln!(io::stderr(), "{C_DIM}{note}{C_RESET}");
 }
 
 /// A contact saved anew starts with no look: one still kept for this key
@@ -8472,9 +8485,10 @@ fn forget_chat_controls(data_dir: &Path, pub_hex: &str) {
 /// before the row is saved. Best effort, as the forget at a removal
 /// ([`forget_chat_controls`]): adding a friend is never refused, skipped or
 /// left unsaved for a look. One that cannot be forgotten stays the
-/// contact's look, and this is the note about it (no address, no key).
-/// Nothing is locked or written while none is kept, and where one is the
-/// file's lock is waited for a second at the most
+/// contact's look, and this is the note about it (no address, no key),
+/// which the caller says once its rows are saved ([`say_note`]): nothing
+/// is printed here. Nothing is locked or written while none is kept, and
+/// where one is the file's lock is waited for a second at the most
 /// ([`raven_core::chat_prefs::forget_look`]).
 fn earlier_look_note(data_dir: &Path, pub_hex: &str) -> Option<String> {
     raven_core::chat_prefs::forget_look(data_dir, &raven_core::chat_prefs::contact_chat(pub_hex))
@@ -8485,13 +8499,6 @@ fn earlier_look_note(data_dir: &Path, pub_hex: &str) -> Option<String> {
                 sanitize_terminal_line(&e.to_string())
             )
         })
-}
-
-/// [`earlier_look_note`], said on stderr.
-fn forget_earlier_look(data_dir: &Path, pub_hex: &str) {
-    if let Some(note) = earlier_look_note(data_dir, pub_hex) {
-        eprintln!("{C_DIM}{note}{C_RESET}");
-    }
 }
 
 /// `ash contact remove`: the deliberate, local-only way to drop a contact or a
