@@ -26,6 +26,9 @@ const _: () = assert!(
     "debug assertions in a release build open the lab gates"
 );
 
+/// The name of a keychain access group (iOS), checked.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) mod access_group;
 pub mod ack;
 pub mod address;
 pub mod advisory;

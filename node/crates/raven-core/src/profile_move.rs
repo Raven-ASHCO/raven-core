@@ -1040,7 +1040,7 @@ pub fn in_use(data_dir: &Path) -> Result<Option<InUse>, MoveError> {
 /// `group` as the name of the keychain access group an app shares with
 /// its extensions, exactly: an app group's name (it begins with `group.`).
 fn shared_group(group: &str) -> Result<&str, MoveError> {
-    match crate::apple_keychain::access_group_from(Some(group)) {
+    match crate::access_group::access_group_from(Some(group)) {
         Some(clean) if clean == group && is_app_group(group) => Ok(group),
         _ => Err(refused("the shared group's name is not an app group's")),
     }

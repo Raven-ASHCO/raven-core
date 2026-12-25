@@ -62,6 +62,11 @@ fn spawn_child(dir: &Path) -> Child {
             "--test-threads=1",
         ])
         .env(DIR_ENV, dir)
+        // The test store asked for: the look at the marker that comes before
+        // the lock (a passphrase vault's key is made ready there) is left
+        // out, so that the lock is what the child meets first, also where
+        // the run itself has no such variable.
+        .env("RAVEN_IDENTITY_BACKEND", "locked-file")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

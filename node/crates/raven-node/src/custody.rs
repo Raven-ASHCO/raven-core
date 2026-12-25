@@ -4966,7 +4966,9 @@ mod tests {
     }
 
     /// With the custody gate closed an encounter is a no-op: nothing is
-    /// tracked or woken.
+    /// tracked or woken. (Debug builds only: a release build takes no gates
+    /// from a test.)
+    #[cfg(debug_assertions)]
     #[test]
     fn an_encounter_with_the_custody_gate_off_is_a_no_op() {
         use raven_core::custody_gate::set_custody_gates_for_this_thread;

@@ -56,20 +56,8 @@ pub(crate) use ios::{accounts_in_any_group, add_in, add_own, delete_in, get_in, 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub const ACCESS_GROUP_ENV: &str = "RAVEN_KEYCHAIN_ACCESS_GROUP";
 
-/// [`ACCESS_GROUP_ENV`]'s group, if it names one: trimmed, and only of the
-/// characters an access group is written with (letters, digits, `.`, `-`,
-/// `_`), at most 128 of them. Anything else is no group, so that a mistyped
-/// value never reaches the keychain as a part of a query.
 #[cfg(any(test, target_os = "ios"))]
-pub(crate) fn access_group_from(value: Option<&str>) -> Option<String> {
-    let value = value?.trim();
-    let fits = !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    fits.then(|| value.to_owned())
-}
+use crate::access_group::access_group_from;
 
 /// [`ACCESS_GROUP_ENV`]'s group, if it names one (iOS): where every item is
 /// added and looked for.

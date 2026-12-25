@@ -3760,23 +3760,35 @@ mod tests {
             w.pause_until = Some(until);
             until
         };
-        // Its lock waits end before the budget does.
+        // Its lock waits end before the budget does. A shared machine can hold
+        // this thread back for longer than the margin (CI's runners did), which
+        // says nothing about the wait: one of three tries has to end in time.
+        // None may end before the wait was over.
         let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
             .unwrap();
-        let until = pause_for(Duration::from_millis(1500));
-        assert!(crate::node::paused_here(&inner));
-        assert_eq!(crate::node::pause_deadline(&inner), Some(until));
-        let last = until - PAUSE_WRITE_MARGIN;
-        let wrote =
-            inner.within_pause(|| bridge::record_not_sent(dir.path(), &peer, "hi", 2).is_ok());
-        let ended = Instant::now();
+        let mut over = Vec::new();
+        for _ in 0..3 {
+            let until = pause_for(Duration::from_millis(1500));
+            assert!(crate::node::paused_here(&inner));
+            assert_eq!(crate::node::pause_deadline(&inner), Some(until));
+            let last = until - PAUSE_WRITE_MARGIN;
+            let wrote =
+                inner.within_pause(|| bridge::record_not_sent(dir.path(), &peer, "hi", 2).is_ok());
+            let ended = Instant::now();
+            assert_eq!(wrote, Some(false));
+            assert!(
+                ended + Duration::from_millis(150) >= last,
+                "gave up {:?} before its last moment",
+                last.saturating_duration_since(ended)
+            );
+            if ended < until {
+                over.clear();
+                break;
+            }
+            over.push(ended.saturating_duration_since(until));
+        }
         drop(held);
-        assert_eq!(wrote, Some(false));
-        assert!(
-            ended + Duration::from_millis(150) >= last && ended < until,
-            "ended {:?} before the budget's end",
-            until.saturating_duration_since(ended)
-        );
+        assert!(over.is_empty(), "past the budget's end each time: {over:?}");
         // No lock after that moment, a free one neither, also after a wait
         // inside the engine.
         let until = pause_for(Duration::from_millis(1500));

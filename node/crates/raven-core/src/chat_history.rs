@@ -5955,7 +5955,8 @@ mod tests {
         assert!(reads > 0, "the readers never read the file");
         assert_eq!(
             std::fs::read(&destination).unwrap(),
-            vec![(199 % 251) as u8; 64 * 1024]
+            vec![199u8; 64 * 1024],
+            "the last save, round 199"
         );
     }
 }
