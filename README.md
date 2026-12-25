@@ -189,6 +189,6 @@ python3 -m pytest -q`.
 - Security issues: please do not open a public issue; write to security@raven-messager.com
   ([SECURITY.md](SECURITY.md)).
 - Copyright (C) 2026 ASHCO. License: GNU Affero General Public License v3.0
-  ([LICENSE](LICENSE); notice and pending additional terms in [NOTICE](NOTICE)). The Raven name,
+  ([LICENSE](LICENSE); notice in [NOTICE](NOTICE)). The Raven name,
   logo and app icons are covered separately by [TRADEMARK.md](TRADEMARK.md) and
   [ASSET_LICENSE.md](ASSET_LICENSE.md).

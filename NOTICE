@@ -12,18 +12,5 @@ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
 FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
 details: the full text is in the file LICENSE.
 
-The Raven name and visual assets are also described in TRADEMARK.md and
-ASSET_LICENSE.md.
-
-Additional terms: PENDING DECISION
-----------------------------------
-
-The two terms below were part of the former license notice. They are not part
-of LICENSE (the standard GNU AGPL-3.0 text). They are kept here, word for word,
-until the copyright holder decides whether to keep, change or drop them.
-
- - The name "RAVEN" and associated branding may not be used to endorse or
-   promote products derived from this software without specific prior
-   written permission.
- - The visual design, UI assets, and app icons are not covered by this
-   license and remain proprietary.
+This license covers the source code. The Raven name is covered by TRADEMARK.md,
+and the logos, app icons and other brand images by ASSET_LICENSE.md.
