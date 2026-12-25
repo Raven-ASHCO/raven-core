@@ -4,9 +4,9 @@
 [![Raven Serverless Node](https://github.com/Raven-ASHCO/raven-core/actions/workflows/raven-serverless.yml/badge.svg)](https://github.com/Raven-ASHCO/raven-core/actions/workflows/raven-serverless.yml)
 
 Raven is a private messenger with no central server. Each person's identity is a key on their
-own computer; friends add each other by exchanging a card and checking each other's **security
+own device; friends add each other by exchanging a card and checking each other's **security
 words** in person or on a call; messages are end-to-end encrypted and travel directly between
-the two computers, or through friends, never through a company's server.
+the two devices, over Tor, or through friends, never through a company's server.
 
 This repository holds everything the Raven apps share:
 
@@ -28,8 +28,13 @@ Related repositories, each using this one as a git submodule at `core/`:
 
 Website: https://raven-messager.com
 
-## Status: early, not independently reviewed, nothing to download yet
+## Status: early, not independently reviewed
 
+- **iPhone and iPad:** [Raven 3.1](https://apps.apple.com/app/id6758585289) is on the App Store,
+  free, for iOS and iPadOS 18 or later. It runs on a newer version of the engine here, which is in
+  the branch [`release/3.1`](https://github.com/Raven-ASHCO/raven-core/tree/release/3.1). The source
+  of the app itself is not published yet.
+- **Computers:** nothing to download yet. You build Raven from this source (see "Build").
 - **Pre-release (version 0.1.0).** No independent security review has happened yet. An internal
   review in October 2026 found problems that this version fixes; it is no substitute for an
   independent one. Read the [security errata](protocol/SECURITY_ERRATA_RVN1_2026-08-13.md) and
@@ -88,7 +93,7 @@ Website: https://raven-messager.com
   Older documents (the `docs/WAIVER_*` drafts, design documents, protocol status tables) still
   describe the switched-on features as held: they record the state before October 2026.
 - **The desktop apps are in development.** Nothing is packaged, signed or notarised, and there
-  are no downloads yet.
+  are no desktop downloads yet.
 - Some documents and code comments refer to internal planning documents that are not part of
   this repository.
 
