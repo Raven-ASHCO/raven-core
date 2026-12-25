@@ -1,7 +1,7 @@
 # Raven on iPhone and iPad
 
-> **Status (version 0.1.1): the engine is ready for an iOS app; the app is in
-> development and will come through TestFlight first.** The node, its IPC and
+> **Status (version 0.1.1): this is the engine of Raven 3.1 for iPhone and
+> iPad, which is on the App Store.** The node, its IPC and
 > Tor run inside one process, behind the same C function the desktop apps
 > call. Tested on macOS and in the iOS Simulator (three engines, each running
 > its node in its own process, with no `raven-node` program; the iOS

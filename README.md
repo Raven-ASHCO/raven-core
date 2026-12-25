@@ -100,10 +100,11 @@ Website: https://raven-messager.com
   Linux package of the command line (`scripts/release/make-linux.sh`, with an installer for one
   user) are being prepared for their first download. Nothing is signed or notarised yet. Until
   then, build from source (below).
-- **iPhone and iPad: the app is in development**, and will come through TestFlight first. The
-  engine it uses is here: Raven's node and Tor run inside the app, the keys stay in the iOS
-  Keychain on that device, and there is no push server ([docs/IOS.md](docs/IOS.md)). It has run in
-  the iOS Simulator, not yet on a phone. Bluetooth nearby is not on iPhone (macOS only).
+- **iPhone and iPad:** [Raven 3.1](https://apps.apple.com/app/id6758585289) is on the App Store,
+  free, for iOS and iPadOS 18 or later. Its engine is here: Raven's node and Tor run inside the app,
+  the keys stay in the iOS Keychain on that device, and there is no push server
+  ([docs/IOS.md](docs/IOS.md)). The source of the app itself is not published yet. Bluetooth nearby is
+  not on iPhone (macOS only).
 - Some documents and code comments refer to internal planning documents that are not part of
   this repository.
 
