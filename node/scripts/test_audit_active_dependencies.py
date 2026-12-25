@@ -468,17 +468,37 @@ class RepositoryLockTests(unittest.TestCase):
 
     RSA_TIMING = ("RUSTSEC-2023-0071", "rsa", "0.9.10")
     SQLITE_WAL = ("RUSTSEC-2026-0459", "libsqlite3-sys", "0.38.2")
+    DALEK_AVX512 = ("RUSTSEC-2026-0620", "curve25519-dalek", "4.1.3")
 
     def lock_users(self, packages: list[dict], name: str) -> set[str]:
         """The packages of the lock that name `name` as a dependency."""
         return {p["name"] for p in packages if any(d.split(" ")[0] == name for d in p["dependencies"])}
 
-    def test_the_policy_accepts_only_the_rsa_timing_and_sqlite_wal_advisories(self) -> None:
+    def test_the_policy_accepts_only_the_rsa_timing_sqlite_wal_and_dalek_avx512_advisories(self) -> None:
         policy = audit.load_policy(audit.DEFAULT_POLICY)
-        self.assertEqual(set(policy.active), {self.RSA_TIMING, self.SQLITE_WAL})
+        self.assertEqual(set(policy.active), {self.RSA_TIMING, self.SQLITE_WAL, self.DALEK_AVX512})
         # rsa 0.9.10 reaches the build only through Arti, which only verifies
         # RSA signatures; RUSTSEC-2023-0071 needs private key operations.
         self.assertIn("verif", policy.active[self.RSA_TIMING]["reachability"])
+
+    def test_the_dalek_acceptance_holds_only_for_a_stable_compiler(self) -> None:
+        # RUSTSEC-2026-0620: curve25519-dalek 4.1.3 contains the faulty
+        # AVX-512 backend only when a nightly compiler builds it. The
+        # acceptance holds while Raven's release build pins a stable toolchain
+        # and while only the 2.x signature and key crates, snow 0.9 and Arti's
+        # tor-llcrypto keep 4.1.3 in the build; libp2p's copy has the fix.
+        policy = audit.load_policy(audit.DEFAULT_POLICY)
+        self.assertIn("nightly compiler", policy.active[self.DALEK_AVX512]["reachability"])
+        packages = lock_packages((self.NODE / "Cargo.lock").read_text(encoding="utf-8"))
+        versions = sorted(p["version"] for p in packages if p["name"] == "curve25519-dalek")
+        self.assertEqual(versions[0], "4.1.3")
+        self.assertTrue(all(tuple(map(int, v.split("."))) >= (5, 1, 0) for v in versions[1:]), versions)
+        users = {(p["name"], p["version"]) for p in packages if "curve25519-dalek 4.1.3" in p["dependencies"]}
+        self.assertEqual(users, {("ed25519-dalek", "2.2.0"), ("snow", "0.9.7"), ("tor-llcrypto", "0.47.0"),
+                                 ("x25519-dalek", "2.0.1")})
+        build = (self.NODE.parent / "scripts" / "release" / "build_reproducible.sh").read_text(encoding="utf-8")
+        pinned = re.search(r'(?m)^[A-Z_]*TOOLCHAIN[A-Z_]*="?(?:\$\{[^}]*:-)?([0-9]+\.[0-9]+(?:\.[0-9]+)?)', build)
+        self.assertIsNotNone(pinned, "the release build pins a stable toolchain by its number")
 
     def test_the_sqlite_wal_acceptance_holds_only_for_ravens_own_stores(self) -> None:
         # RUSTSEC-2026-0459 needs a database file and a -wal file that a less
