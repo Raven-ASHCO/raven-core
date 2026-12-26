@@ -573,6 +573,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Built above, unless a step before that build failed.
+          if [[ ! -x target/debug/raven && ! -x target/debug/raven.exe ]]; then
+            cargo build --locked -p ash -p raven-node
+          fi
           bash ../scripts/check_offline_guide.sh target/debug/raven --self-test
           bash ../scripts/check_offline_guide.sh target/debug/raven
       # The relay kit's Linux installer for real (docs/RELAY_KIT.md), on the
@@ -1060,6 +1064,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # The onion step lints the Arti helper.
+          components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: node
@@ -1259,6 +1265,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Built above, unless a step before that build failed.
+          if [[ ! -x target/debug/raven && ! -x target/debug/raven.exe ]]; then
+            cargo build --locked -p ash -p raven-node
+          fi
           bash ../scripts/check_offline_guide.sh target/debug/raven --self-test
           bash ../scripts/check_offline_guide.sh target/debug/raven
       # The relay kit's macOS installer (docs/RELAY_KIT.md) on the debug build
@@ -1525,6 +1535,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Built above, unless a step before that build failed.
+          if [[ ! -x target/debug/raven && ! -x target/debug/raven.exe ]]; then
+            cargo build --locked -p ash -p raven-node
+          fi
           bash ../scripts/check_offline_guide.sh target/debug/raven --self-test
           bash ../scripts/check_offline_guide.sh target/debug/raven
       - name: ash doctor→send smoke (Windows terminal path)
