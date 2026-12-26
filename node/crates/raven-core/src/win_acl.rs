@@ -418,8 +418,14 @@ enum Failed {
 
 impl Failed {
     fn text(self) -> String {
+        self.coded().1
+    }
+
+    /// The Windows code (0: none) and the words.
+    fn coded(self) -> (u32, String) {
         match self {
-            Failed::Os(_, text) | Failed::Other(text) => text,
+            Failed::Os(code, text) => (code, text),
+            Failed::Other(text) => (0, text),
         }
     }
 }
@@ -437,10 +443,11 @@ pub(crate) fn restrict_path(path: &Path, kind: Kind) -> Result<(), String> {
 /// r9, win-c: "cannot restrict ...sqlite-journal to owner-only: The system
 /// cannot find the file specified (os error 2)" failed an outbox start; a
 /// journal SQLite makes again later inherits the data dir's owner-only ACL).
-pub(crate) fn restrict_path_if_present(path: &Path, kind: Kind) -> Result<(), String> {
+/// Any other failure is its Windows code (0: none) and its words.
+pub(crate) fn restrict_path_if_present(path: &Path, kind: Kind) -> Result<(), (u32, String)> {
     match restrict_path_coded(path, kind) {
         Err(Failed::Os(code, _)) if crate::paths::acl_error_means_gone(code) => Ok(()),
-        other => other.map_err(Failed::text),
+        other => other.map_err(Failed::coded),
     }
 }
 

@@ -618,6 +618,37 @@ pub(crate) fn acl_error_means_gone(code: u32) -> bool {
     matches!(code, 2 | 3)
 }
 
+/// The Windows code for a denied access, and for a file being deleted: from
+/// its delete until the last handle to it closes, a file still has its name,
+/// and every open by that name is refused with it (`ERROR_ACCESS_DENIED`).
+const ACCESS_DENIED: u32 = 5;
+
+/// How often [`while_denied`] looks, and how long it pauses in between:
+/// SQLite's own numbers for the same answer on Windows (`winRetryIoerr`).
+#[cfg_attr(not(windows), allow(dead_code))]
+const DENIED_LOOKS: u32 = 10;
+#[cfg_attr(not(windows), allow(dead_code))]
+const DENIED_PAUSE: Duration = Duration::from_millis(25);
+
+/// `look` at a file beside a SQLite database, again (after `pause`) while
+/// Windows denies access to it: another connection may be deleting it
+/// ([`ACCESS_DENIED`]), and then it is gone a moment later. A file that is
+/// still denied after [`DENIED_LOOKS`] looks is refused, as every other
+/// failure is at once. An error is its Windows code (0: none) and its words.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn while_denied<T>(
+    mut look: impl FnMut() -> Result<T, (u32, String)>,
+    pause: &mut dyn FnMut(),
+) -> Result<T, String> {
+    for _ in 1..DENIED_LOOKS {
+        match look() {
+            Err((ACCESS_DENIED, _)) => pause(),
+            other => return other.map_err(|(_, text)| text),
+        }
+    }
+    look().map_err(|(_, text)| text)
+}
+
 /// The words when a file or folder cannot be made owner-only on Windows:
 /// the FAT32 / exFAT hint only when its volume keeps no ACLs
 /// (`volume_acls == Some(false)`); an NTFS volume, or one Windows says
@@ -676,6 +707,8 @@ pub fn prepare_private_data_dir_sqlite_file(path: &Path) -> Result<(), String> {
 }
 
 fn restrict_private_sqlite_files(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    restrict_private_sqlite_files_pausing(path, &mut || std::thread::sleep(DENIED_PAUSE))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -712,43 +745,65 @@ fn restrict_private_sqlite_files(path: &Path) -> Result<(), String> {
             }
         }
     }
-    #[cfg(windows)]
-    {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Owner-only before SQLite opens it; a concurrent creator
-                // wins the race, and its file is restricted below.
-                if let Err(e) = open_new_private(path) {
-                    if std::fs::symlink_metadata(path).is_err() {
-                        return Err(e);
-                    }
-                }
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let candidate = sqlite_sidecar(path, suffix);
-            let metadata = match std::fs::symlink_metadata(&candidate) {
-                Ok(metadata) => metadata,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.to_string()),
-            };
-            if !metadata.file_type().is_file() {
-                return Err(format!(
-                    "{} is not a regular file; refusing to open private database",
-                    candidate.display()
-                ));
-            }
-            // A sidecar SQLite removed concurrently needs no ACL, even when
-            // it is there again a moment later (another connection's next
-            // transaction): that one inherits the folder's (E2 r9).
-            crate::win_acl::restrict_path_if_present(&candidate, crate::win_acl::Kind::File)?;
-        }
-    }
     #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
+}
+
+/// [`restrict_private_sqlite_files`] on Windows, with the pause between two
+/// looks at a file that may be on its way out ([`while_denied`]).
+#[cfg(windows)]
+fn restrict_private_sqlite_files_pausing(
+    path: &Path,
+    pause: &mut dyn FnMut(),
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Owner-only before SQLite opens it; a concurrent creator
+            // wins the race, and its file is restricted below.
+            if let Err(e) = open_new_private(path) {
+                if std::fs::symlink_metadata(path).is_err() {
+                    return Err(e);
+                }
+            }
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = sqlite_sidecar(path, suffix);
+        // A sidecar that another connection is deleting at this moment
+        // denies access until it is gone.
+        while_denied(|| restrict_private_sqlite_file(&candidate), pause)?;
+    }
+    Ok(())
+}
+
+/// One file of [`restrict_private_sqlite_files_pausing`]: owner-only now, or
+/// not there. An error is its Windows code (0: none) and its words.
+#[cfg(windows)]
+fn restrict_private_sqlite_file(file: &Path) -> Result<(), (u32, String)> {
+    let metadata = match std::fs::symlink_metadata(file) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            let code = e.raw_os_error().and_then(|code| u32::try_from(code).ok());
+            return Err((code.unwrap_or(0), e.to_string()));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Err((
+            0,
+            format!(
+                "{} is not a regular file; refusing to open private database",
+                file.display()
+            ),
+        ));
+    }
+    // A sidecar SQLite removed concurrently needs no ACL, even when it is
+    // there again a moment later (another connection's next transaction):
+    // that one inherits the folder's (E2 r9).
+    crate::win_acl::restrict_path_if_present(file, crate::win_acl::Kind::File)
 }
 
 fn open_prepared_sqlite(
@@ -1831,6 +1886,101 @@ mod tests {
             std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    /// A SQLite sidecar another connection is deleting denies access on
+    /// Windows until it is gone: the look is made again, a bounded number of
+    /// times, and only for that answer. A file that stays denied is refused
+    /// with its own words, and so is every other failure, at once.
+    #[test]
+    fn a_denied_look_is_made_again_until_the_file_is_gone_and_no_longer() {
+        let tries = |answers: &dyn Fn(u32) -> Result<(), (u32, String)>| {
+            let (mut looks, mut pauses) = (0, 0);
+            let got = while_denied(
+                || {
+                    looks += 1;
+                    answers(looks)
+                },
+                &mut || pauses += 1,
+            );
+            (got, looks, pauses)
+        };
+        let denied = || Err((ACCESS_DENIED, "Access is denied. (os error 5)".to_owned()));
+        assert_eq!(tries(&|_| Ok(())), (Ok(()), 1, 0));
+        assert_eq!(
+            tries(&|look| if look < 4 { denied() } else { Ok(()) }),
+            (Ok(()), 4, 3)
+        );
+        assert_eq!(
+            tries(&|_| denied()),
+            (
+                Err("Access is denied. (os error 5)".to_owned()),
+                DENIED_LOOKS,
+                DENIED_LOOKS - 1
+            )
+        );
+        for code in [0, 2, 32] {
+            assert_eq!(
+                tries(&|_| Err((code, "other".to_owned()))),
+                (Err("other".to_owned()), 1, 0),
+                "code {code}"
+            );
+        }
+    }
+
+    /// The same with Windows itself: a journal whose delete waits for the
+    /// last handle to close. An opener of its database that comes in that
+    /// moment was refused (`Access is denied. (os error 5)`; CI's
+    /// `concurrent_openers_set_a_corrupt_file_aside_once`). Now it looks
+    /// again, and one whose handle never closes is still refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_on_its_way_out_does_not_refuse_the_database() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.sqlite");
+        prepare_private_data_dir_sqlite_file(&path).unwrap();
+        let journal = sqlite_sidecar(&path, "-journal");
+        let on_its_way_out = || {
+            std::fs::write(&journal, b"").unwrap();
+            let file = std::fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .open(&journal)
+                .unwrap();
+            let gone = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            // SAFETY: `file` is open with DELETE for the call; `gone` is the
+            // struct this class takes, with its size.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&gone).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            file
+        };
+        let held = on_its_way_out();
+        let mut pauses = 0;
+        let refused = restrict_private_sqlite_files_pausing(&path, &mut || pauses += 1);
+        assert!(refused.unwrap_err().contains("os error 5"));
+        assert_eq!(pauses, DENIED_LOOKS - 1);
+        drop(held);
+        // Its handle closes in the first pause; a virus scanner's own handle
+        // may keep it a moment longer.
+        let mut held = Some(on_its_way_out());
+        restrict_private_sqlite_files_pausing(&path, &mut || {
+            drop(held.take());
+            std::thread::sleep(DENIED_PAUSE);
+        })
+        .unwrap();
+        assert!(held.is_none(), "the journal was looked at while it went");
+        assert!(!journal.exists());
     }
 
     /// E2 r9 (win-c): a SQLite journal that vanished while its ACL was set
