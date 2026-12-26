@@ -2552,7 +2552,17 @@ mod tests {
         assert_eq!(told[0]["bytes"], 200_000);
         assert_eq!(told[0]["bytes_done"], SEGMENT_LEN as u64);
         // Four a second at most: a change that comes sooner shows in the
-        // row at once and is told at the next look after its time.
+        // row at once and is told at the next look after its time. The
+        // event's moment, which the look kept, is put past this look, so
+        // that the change comes sooner however slow the machine is.
+        let put_moment = |book: &mut MessageBook, at: Instant| {
+            assert_eq!(book.att.told.len(), 1);
+            let told = book.att.told.values_mut().next().unwrap();
+            told.at.replace(at).expect("the event's moment is kept")
+        };
+        let hour = Duration::from_secs(3_600);
+        let went = put_moment(&mut book, Instant::now() + hour);
+        assert!(went <= Instant::now());
         land(1);
         let rows = look(&inner, &mut book, b);
         assert_eq!(
@@ -2560,6 +2570,7 @@ mod tests {
             2 * SEGMENT_LEN as u64
         );
         assert!(events(&inner, &mut after).is_empty());
+        put_moment(&mut book, Instant::now());
         later();
         look(&inner, &mut book, b);
         let told = events(&inner, &mut after);

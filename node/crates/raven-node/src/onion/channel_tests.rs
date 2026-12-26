@@ -320,29 +320,39 @@ async fn another_program_gets_no_copy_of_the_channel() {
     use std::os::fd::AsRawFd;
     let (_node_end, helper_end) = channel::pair::new_channel().unwrap();
     let fd = helper_end.as_raw_fd();
-    // A shell that copies `fd` (a copy fails when it is not open there).
+    // A shell that says whether `fd` is open in it.
     let probe = |fd: i32| {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-c")
-            .arg(copies(fd))
+            .arg(is_open(fd))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         cmd
     };
-    // The probe itself fails for a number that is not open, whatever it
-    // is: 9 and 8 included, the numbers it copies into.
-    for closed in [9, 8] {
-        let mut cmd = probe(closed);
-        // SAFETY: close alone, in the child between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::close(closed);
-                Ok(())
-            });
+    // The probe itself tells an open number from a closed one, of one digit
+    // and of more: the ends get whatever number is free in this process.
+    for number in [8, 9, 57, 123] {
+        for open in [false, true] {
+            let mut cmd = probe(number);
+            // SAFETY: close and dup2 alone (async-signal-safe), in the child
+            // between fork and exec; `fd` is open there, and dup2 leaves
+            // its copy open across the exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if open && fd == number {
+                        libc::fcntl(fd, libc::F_SETFD, 0);
+                    } else if open {
+                        libc::dup2(fd, number);
+                    } else {
+                        libc::close(number);
+                    }
+                    Ok(())
+                });
+            }
+            let found = cmd.status().await.unwrap().success();
+            assert_eq!(found, open, "the probe on {number}, open: {open}");
         }
-        let status = cmd.status().await.unwrap();
-        assert!(!status.success(), "the probe found {closed} open");
     }
     let other = probe(fd).status().await.unwrap();
     assert!(!other.success(), "another program got the channel");
@@ -352,13 +362,12 @@ async fn another_program_gets_no_copy_of_the_channel() {
     assert!(helper.success(), "the helper did not get its end");
 }
 
-/// A shell line that copies `fd` into another number, so it fails when
-/// `fd` is not open (a copy of a number onto itself, `exec 9<&9`, passes
-/// with 9 closed).
+/// A shell line that fails when `fd` is not open in the shell. Not a copy of
+/// it (`exec 9<&12`): dash, Debian's and Ubuntu's /bin/sh, reads one digit
+/// there and refuses every number above 9, open or not.
 #[cfg(unix)]
-fn copies(fd: i32) -> String {
-    let into = if fd == 9 { 8 } else { 9 };
-    format!("exec {into}<&{fd}")
+fn is_open(fd: i32) -> String {
+    format!("[ -e /dev/fd/{fd} ]")
 }
 
 /// What makes [`child_loopback_helper`] the loopback helper of a test: its
