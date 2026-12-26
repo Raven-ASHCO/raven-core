@@ -988,6 +988,10 @@ thread_local! {
     /// lock ([`with_no_lock_after`]).
     static NO_LOCK_AFTER: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
+    /// The moment this thread's wait for the lock it asks for now ends, under
+    /// a deadline ([`begin_exclusive`]).
+    static WAIT_ENDS: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with every Raven cross-process lock this thread waits for
@@ -1060,6 +1064,97 @@ pub(crate) fn lock_wait(wait: Duration) -> Duration {
     match LOCK_DEADLINE.try_with(std::cell::Cell::get).ok().flatten() {
         Some(until) => wait.min(until.saturating_duration_since(std::time::Instant::now())),
         None => wait,
+    }
+}
+
+/// The naps of a lock's wait, in milliseconds (the last one again and again):
+/// SQLite's own (`sqliteDefaultBusyCallback`).
+const LOCK_NAPS_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
+
+/// How long the nap after the `count`th refusal of a lock is, with `left` of
+/// the wait to go; `None`: the wait is over.
+fn lock_nap(count: i32, left: Duration) -> Option<Duration> {
+    if left.is_zero() {
+        return None;
+    }
+    let nth = usize::try_from(count).unwrap_or(0);
+    let nap = LOCK_NAPS_MS[nth.min(LOCK_NAPS_MS.len() - 1)];
+    Some(Duration::from_millis(nap).min(left))
+}
+
+/// The busy handler of [`begin_exclusive`]: one nap, unless this thread's
+/// wait ([`WAIT_ENDS`]) is over.
+fn nap_until_the_wait_ends(count: i32) -> bool {
+    let left = WAIT_ENDS
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten()
+        .map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(std::time::Instant::now())
+        });
+    let Some(nap) = lock_nap(count, left) else {
+        return false;
+    };
+    #[cfg(test)]
+    let nap = late_naps::next(nap);
+    std::thread::sleep(nap);
+    true
+}
+
+/// Takes the lock whose database `connection` is (`BEGIN EXCLUSIVE`), waiting
+/// `wait` for another holder, and under a deadline of this thread
+/// ([`with_lock_deadline`]) until then at most, by the clock. SQLite's own
+/// busy timeout is no clock: it adds up the naps it asked for, and where the
+/// system wakes a thread late from each, the wait is as much longer. One of
+/// 1 s took three to five in a background process of macOS, and more than two
+/// on CI's Mac: past the end of the pause it was to keep to.
+pub(crate) fn begin_exclusive(
+    connection: &rusqlite::Connection,
+    wait: Duration,
+) -> rusqlite::Result<()> {
+    let Some(deadline) = LOCK_DEADLINE.try_with(std::cell::Cell::get).ok().flatten() else {
+        connection.busy_timeout(wait)?;
+        return connection.execute_batch("BEGIN EXCLUSIVE");
+    };
+    let own = std::time::Instant::now().checked_add(wait);
+    let ends = own.map_or(deadline, |own| own.min(deadline));
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            let _ = WAIT_ENDS.try_with(|until| until.set(None));
+        }
+    }
+    connection.busy_handler(Some(nap_until_the_wait_ends))?;
+    let _over = Over;
+    WAIT_ENDS.with(|until| until.set(Some(ends)));
+    connection.execute_batch("BEGIN EXCLUSIVE")
+}
+
+/// A system that wakes this thread late from every nap of a lock's wait.
+#[cfg(test)]
+pub(crate) mod late_naps {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static LATE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static NAPS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// `nap` as it turns out, counted.
+    pub(super) fn next(nap: Duration) -> Duration {
+        NAPS.with(|naps| naps.set(naps.get() + 1));
+        nap + LATE.with(Cell::get)
+    }
+
+    /// Runs `f` with every nap of this thread `late` longer: what it gave,
+    /// and its naps.
+    pub(crate) fn by<T>(late: Duration, f: impl FnOnce() -> T) -> (T, u32) {
+        NAPS.with(|naps| naps.set(0));
+        LATE.with(|l| l.set(late));
+        let gave = f();
+        LATE.with(|l| l.set(Duration::ZERO));
+        (gave, NAPS.with(Cell::get))
     }
 }
 
@@ -1136,11 +1231,7 @@ impl DataDirLock {
         refuse_replayable_lock(&path, lock_file_name)?;
         // Creates/tightens the owner-only data dir, then a 0600 lock file.
         let connection = open_private_data_dir_sqlite(&path).map_err(|e| e.to_string())?;
-        connection
-            .busy_timeout(lock_wait(wait))
-            .map_err(|e| e.to_string())?;
-        connection
-            .execute_batch("BEGIN EXCLUSIVE")
+        begin_exclusive(&connection, wait)
             .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
         Ok(Self {
             _connection: connection,
@@ -1178,11 +1269,7 @@ impl DataDirLock {
             Err(_) if std::fs::symlink_metadata(&path).is_err() => return Ok(None),
             Err(e) => return Err(format!("data-dir lock {lock_file_name}: {e}")),
         };
-        connection
-            .busy_timeout(lock_wait(wait))
-            .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
-        connection
-            .execute_batch("BEGIN EXCLUSIVE")
+        begin_exclusive(&connection, wait)
             .map_err(|e| format!("data-dir lock {lock_file_name}: {e}"))?;
         Ok(Some(Self {
             _connection: connection,
@@ -2472,6 +2559,49 @@ mod tests {
         let waited = DataDirLock::acquire_within(dir.path(), name, Duration::from_secs(10));
         holder.join().unwrap();
         assert!(waited.is_ok(), "{:?}", waited.err());
+    }
+
+    /// The deadline is a moment on the clock, also where the system wakes the
+    /// thread late from every nap of the wait (an iPhone does in the
+    /// background, a busy machine does): each nap here lasts 350 ms more than
+    /// was asked for, so a wait of 1 s has room for three. SQLite's busy
+    /// timeout, which adds up what it asked for, would take nineteen (over 7 s).
+    /// Counted, not timed: a slow machine naps less often, never more.
+    #[test]
+    fn late_naps_do_not_carry_a_lock_wait_past_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = ".probe.lock.sqlite";
+        let _held = DataDirLock::acquire(dir.path(), name).unwrap();
+        let wait = Duration::from_secs(10);
+        type Taker = fn(&Path, &str, Duration) -> bool;
+        let takers: [Taker; 3] = [
+            |dir, name, wait| DataDirLock::acquire_within(dir, name, wait).is_ok(),
+            |dir, name, wait| DataDirLock::acquire_existing_within(dir, name, wait).is_ok(),
+            |dir, _, _| crate::chat_history::ChatHistory::load(dir).is_ok(),
+        ];
+        let _history = DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite").unwrap();
+        for (nth, take) in takers.into_iter().enumerate() {
+            let until = std::time::Instant::now() + Duration::from_secs(1);
+            let (taken, naps) = late_naps::by(Duration::from_millis(350), || {
+                with_lock_deadline(until, || take(dir.path(), name, wait))
+            });
+            assert!(!taken, "taker {nth}: the lock was taken");
+            assert!((1..=3).contains(&naps), "taker {nth}: {naps} naps");
+        }
+    }
+
+    /// The naps of a wait are SQLite's own, and the last one ends with the
+    /// wait.
+    #[test]
+    fn a_lock_wait_naps_as_sqlite_does_and_ends_with_its_time() {
+        let long = Duration::from_secs(10);
+        let ms = |count, left| lock_nap(count, left).map(|nap| nap.as_millis());
+        assert_eq!(ms(0, long), Some(1));
+        assert_eq!(ms(3, long), Some(10));
+        assert_eq!(ms(11, long), Some(100));
+        assert_eq!(ms(4_000, long), Some(100));
+        assert_eq!(ms(4_000, Duration::from_millis(7)), Some(7));
+        assert_eq!(ms(0, Duration::ZERO), None);
     }
 
     /// Keep watch's pause, its last moments (docs/IOS.md 8.2): a lock this

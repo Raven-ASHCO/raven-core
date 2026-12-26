@@ -3760,10 +3760,11 @@ mod tests {
             w.pause_until = Some(until);
             until
         };
-        // Its lock waits end before the budget does. A shared machine can hold
-        // this thread back for longer than the margin (CI's runners did), which
-        // says nothing about the wait: one of three tries has to end in time.
-        // None may end before the wait was over.
+        // Its lock waits end before the budget does, by the clock
+        // (`raven_core::paths::with_lock_deadline`; that late naps do not add
+        // up past the deadline is tested there). A shared machine can still
+        // hold this thread back once for longer than the margin: one of three
+        // tries has to end in time. None may end before the wait was over.
         let held = raven_core::paths::DataDirLock::acquire(dir.path(), ".chat_history.lock.sqlite")
             .unwrap();
         let mut over = Vec::new();

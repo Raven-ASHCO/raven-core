@@ -407,10 +407,7 @@ impl DataDirSqliteLock {
         // Also creates/tightens the (owner-only) data dir that holds `path`.
         let connection = crate::paths::open_private_data_dir_sqlite(&path)
             .map_err(|e| ChatHistoryError::Io(e.to_string()))?;
-        connection
-            .busy_timeout(wait)
-            .map_err(|e| ChatHistoryError::Io(e.to_string()))?;
-        connection.execute_batch("BEGIN EXCLUSIVE").map_err(|e| {
+        crate::paths::begin_exclusive(&connection, wait).map_err(|e| {
             let text = e.to_string();
             if text.contains("database is locked") || text.contains("database is busy") {
                 // The wait is bounded; say what a stuck holder usually is
