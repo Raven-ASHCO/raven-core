@@ -15350,7 +15350,8 @@ fn assert_exactly_once(p: &Profile, texts: &[String]) {
 /// comes back, and A's node delivers the message itself: its outbox's own
 /// dial into the black hole runs to its end, then the Internet takes it.
 /// A's worker (its learning row) then goes Internet first; from message 3
-/// on A's `raven send` does too (its dial log: no LAN line), in under 2 s;
+/// on A's `raven send` does too (its dial log: the Internet alone, at
+/// once), and never waits out the LAN's connect wait;
 /// `raven learning status` says the LAN did not answer; after `raven
 /// learning reset --yes` message 5 goes LAN first again (B is up, so the
 /// Internet wins that race and the send pays only the stagger). Every
@@ -15416,11 +15417,10 @@ fn c70_learning_prefers_internet_where_lan_black_holes() {
             a_svc.log.text()
         );
         assert!(
-            s.took < Duration::from_secs(2),
-            "message {} took {:?}:\n{}",
+            s.took < raven_core::learning::wait::STATIC_CONNECT_PER_ADDR,
+            "message {} took {:?}:\n{all}",
             i + 2,
-            s.took,
-            s.out.all()
+            s.took
         );
     }
     let took: Vec<Duration> = std::iter::once(first.took)
@@ -15439,6 +15439,18 @@ fn c70_learning_prefers_internet_where_lan_black_holes() {
         wait_until(LOG_TIMEOUT, || learned_order(&a, &b)
             == ["internet_dial", "lan_dial"]),
         "the worker's order:\n{}",
+        // The Internet was the only way dialled, and at once: by the send's
+        // own lines, not by how long the whole program ran, which a slow
+        // computer doubles.
+        let all = s.out.all();
+        let dials: Vec<&str> = all.lines().filter(|l| l.contains(" started +")).collect();
+        assert!(
+            matches!(dials[..], [one] if one.contains("internet_dial ")
+                && one.contains(" started +0.0 s, answered first (")),
+            "message {} dialled the Internet alone, at once:\n{all}",
+            i + 2
+        );
+        // Nor did it wait for the LAN out of sight: one wait is this long.
         learning_json(&a)
     );
     let status = a.raven(&["learning", "status"], None);
