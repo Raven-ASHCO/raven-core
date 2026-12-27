@@ -11057,7 +11057,8 @@ fn custody_queued_send(p: &Profile, tag: &str, text: &str) -> String {
 }
 
 /// Waits until `p`'s outbox says a friend holds what waits (`held by N
-/// friend`).
+/// friend`). For one waiting message: of several, any one is enough here
+/// ([`wait_each_held_by_a_friend`]).
 fn wait_held_by_a_friend(p: &Profile, svc: &Service, secs: u64) {
     let mut list = String::new();
     assert!(
@@ -11069,6 +11070,24 @@ fn wait_held_by_a_friend(p: &Profile, svc: &Service, secs: u64) {
         p.name,
         svc.log.text()
     );
+}
+
+/// Waits until `p`'s outbox says of every message of `mids` that a friend
+/// holds it, up to `secs` for each. Two messages can be left on two
+/// attempts, one some time before the other.
+fn wait_each_held_by_a_friend(p: &Profile, svc: &Service, mids: &[&str], secs: u64) {
+    for mid in mids {
+        assert!(
+            wait_until(Duration::from_secs(secs), || {
+                let st = p.raven(&["outbox", "status", mid], None);
+                st.ok && st.stdout.contains("held by 1 friend")
+            }),
+            "{}'s outbox says no friend holds {mid} within {secs} s:\n{}\n{}",
+            p.name,
+            p.raven(&["outbox", "list"], None).all(),
+            svc.log.text()
+        );
+    }
 }
 
 /// The bytes of a custodian's store files (friend_custody.sqlite and its
@@ -15069,7 +15088,7 @@ fn c57_bluetooth_only_custody_chain() {
 
     // ── No mail friend listed: Carol never advertises for Bob ────────────
     let before = "c57 before a friend";
-    custody_queued_send(&c, "a57", before);
+    let before_mid = custody_queued_send(&c, "a57", before);
     assert!(
         wait_until(LOG_TIMEOUT, || advertised(&mut ether, &carol, &for_alice)),
         "carol never advertised for alice:\n{}",
@@ -15095,7 +15114,10 @@ fn c57_bluetooth_only_custody_chain() {
         "carol never advertised for bob:\n{}",
         c_svc.log.text()
     );
-    wait_held_by_a_friend(&c, &c_svc, 120);
+    // Both of them: her node leaves them on one attempt or on two, and what
+    // she still has when her radio goes off never reaches Bob (CI,
+    // 2026-12-27: he had one, and Alice waited for the other).
+    wait_each_held_by_a_friend(&c, &c_svc, &[&before_mid, &mid], 120);
     let left = c_svc.log.text();
     assert!(
         left.lines()
@@ -15111,9 +15133,11 @@ fn c57_bluetooth_only_custody_chain() {
             let inbox = a.inbox();
             inbox.contains(text) && inbox.contains(before)
         }),
-        "alice did not fetch from bob:\n{}\n---\n{}",
+        "alice did not fetch both from bob:\n{}\n---\n{}\n---\n{}\n---\n{}",
+        a.inbox(),
         a_svc.log.text(),
-        b_svc.log.text()
+        b_svc.log.text(),
+        c_svc.log.text()
     );
     // Both came from Bob, not from Carol (the friend path).
     let kept = a_svc
