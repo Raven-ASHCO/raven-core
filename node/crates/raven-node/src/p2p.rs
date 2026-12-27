@@ -346,13 +346,23 @@ static PUNCH_LOG: netutil::LogLimiter = netutil::LogLimiter::new(Duration::from_
 /// sooner.
 const DIAL_ADMIT_TTL: Duration = Duration::from_secs(600);
 /// How often a dial checks its contact again because the peer gate read
-/// newer files that do not name it ([`connect_checked`]) before it gives up.
+/// newer files that do not name it, or because the book names another route
+/// for it than the one that just failed ([`connect_checked`]), before it
+/// gives up.
 const MAX_DIAL_RECHECKS: u32 = 3;
 /// [`Host::connect`]'s answer when the gate holds files read after the
-/// dial's check that do not name the peer a contact: check again. What the
-/// dial reports only if that keeps happening.
+/// dial's check that do not name the peer a contact, or when as many dials to
+/// the peer run as may and none holds its route: check again. What the dial
+/// reports only if that keeps happening. It is about no route of the contact
+/// ([`says_nothing_of_the_route`]).
 const CHECK_AGAIN: &str = "P2P_UNREACHABLE: the contact book or block list kept changing while \
-    the contact was dialled; nothing was dialled (try again)";
+    the contact was dialled (try again)";
+/// The end of a connect's answer when this node's own network changed.
+const NET_CHANGED: &str = "(the network changed during the dial)";
+/// Dials of connects to one peer that may run at a time ([`Host::connect`]):
+/// the one to the route its contact had, and one beside it to the route it
+/// has now.
+const MAX_OWN_DIALS: usize = 2;
 /// A connection we dialled that the other side closes this soon, before any
 /// link used it, turned us away ([`refusal_hint`]).
 const QUICK_CLOSE: Duration = Duration::from_secs(2);
@@ -2022,6 +2032,30 @@ impl DialFacts {
             .or_insert(f);
     }
 
+    /// A connect whose route is another than the one the facts are about
+    /// (the contact moved while a dial to it ran): they are about its route
+    /// from now on. What a relay of both routes said stays; what else the
+    /// old route's addresses said, or say later, is no answer for this one.
+    fn replan(&mut self, peer: PeerId, mut f: InFlight) {
+        if let Some(old) = self.by_peer.remove(&peer) {
+            f.waiters += old.waiters;
+            for (relay, outcome) in old.circuits {
+                if f.relays.contains(&relay) {
+                    f.circuits.entry(relay).or_insert(outcome);
+                }
+            }
+        }
+        self.by_peer.insert(peer, f);
+    }
+
+    /// Are `peer`'s facts about a route through exactly `relays`?
+    fn about(&self, peer: &PeerId, relays: &[PeerId]) -> bool {
+        self.by_peer.get(peer).is_some_and(|f| {
+            f.relays.iter().all(|r| relays.contains(r))
+                && relays.iter().all(|r| f.relays.contains(r))
+        })
+    }
+
     /// The dial to `peer` connected: nothing to explain.
     fn forget(&mut self, peer: &PeerId) {
         self.by_peer.remove(peer);
@@ -2367,15 +2401,22 @@ where
 /// a reason, and the reason is decided and kept once the relay answers or
 /// loses the reservation ([`await_slots`]), so no caller waits for it. The
 /// reason is kept for `raven status` ([`note_reason`]); the log line names
-/// the reason only.
+/// the reason only. `relays`: the relays of the route this connect knew. A
+/// connect that ended to check the contact again, or whose route is not the
+/// one the facts are about (the contact moved meanwhile), names no reason.
 async fn explain_unreachable(
     data_dir: &Path,
     contact: &[u8; 32],
     peer: PeerId,
+    relays: &[PeerId],
     e: String,
     since: Instant,
 ) -> String {
-    let Some(mut facts) = with_facts(|f| f.take(&peer)) else {
+    if says_nothing_of_the_route(&e) {
+        return e;
+    }
+    let facts = with_facts(|f| f.about(&peer, relays).then(|| f.take(&peer)).flatten());
+    let Some(mut facts) = facts else {
         return e;
     };
     facts.interrupted |= !e.starts_with(P2P_UNREACHABLE);
@@ -2563,12 +2604,27 @@ fn note_reason(
 /// read there and only there (`Busy`, `NotOnRelay`, `Refused`): it is never
 /// a quick close ([`note_closed_at_once`]). A relay whose peer gate refuses
 /// a non-member does not answer at all, it closes the connection, and the
-/// swarm loop notes that close itself.
-fn note_dial_failure(facts: &mut DialFacts, peer: Option<PeerId>, error: &DialError) {
-    if let Some(peer) = peer {
-        let says_nothing = !matches!(error, DialError::Transport(_));
-        facts.failed(peer, dial_failures(error), says_nothing);
+/// swarm loop notes that close itself. `gone`: the dial's addresses that are
+/// not in the contact's route any more ([`Dialling::gone`]): what they said
+/// is no answer for the route it has now.
+fn note_dial_failure(
+    facts: &mut DialFacts,
+    peer: Option<PeerId>,
+    error: &DialError,
+    gone: &[Multiaddr],
+) {
+    let Some(peer) = peer else {
+        return;
+    };
+    let mut failures = dial_failures(error);
+    let mut says_nothing = gone.is_empty();
+    if let DialError::Transport(list) = error {
+        // One failure for each address, in the error's order.
+        let mut addrs = list.iter().map(|(addr, _)| addr);
+        failures.retain(|_| addrs.next().is_none_or(|a| !gone.contains(a)));
+        says_nothing = false;
     }
+    facts.failed(peer, failures, says_nothing);
 }
 
 /// The relay of a circuit address (`…/p2p/<relay>/p2p-circuit/…`).
@@ -2899,6 +2955,49 @@ fn on_link(ip: IpAddr) -> Option<bool> {
     }
 }
 
+/// The route `plan` gives `target`: each PeerId and address a dial of it may
+/// go to, whatever their order. Empty for an address the dial names itself:
+/// no book changes that.
+fn plan_route(plan: &DialPlan, target: &P2pDialTarget) -> BTreeSet<String> {
+    let named = |s: &&P2pDialSet| {
+        matches!(target, P2pDialTarget::Peer { .. }) && s.peer_id == target.peer_id()
+    };
+    plan.set
+        .iter()
+        .filter(named)
+        .flat_map(|s| std::iter::once(s).chain(&plan.rotated))
+        .flat_map(|s| {
+            let addrs = s.direct.iter().chain(&s.relays).map(|v| v.text.clone());
+            std::iter::once(s.peer_id.clone()).chain(addrs)
+        })
+        .collect()
+}
+
+/// Does what this node knows of the contact give `target` another route now
+/// than `was` ([`DialCheck::route`])? `false` when it cannot be read or the
+/// contact may not be dialled any more: the dial's own answer stands.
+async fn route_moved(
+    data_dir: &Path,
+    expected: [u8; 32],
+    target: &P2pDialTarget,
+    was: &BTreeSet<String>,
+) -> bool {
+    if !matches!(target, P2pDialTarget::Peer { .. }) {
+        return false;
+    }
+    let (dd, held) = (data_dir.to_path_buf(), held_relays());
+    blocking(move || dial_plan(&dd, &expected, &held))
+        .await
+        .is_ok_and(|plan| plan_route(&plan, target) != *was)
+}
+
+/// Is `e` the end of a dial that says nothing about the contact's route: it
+/// kept changing while it was dialled ([`CHECK_AGAIN`])? Then no reason is
+/// given, and the route is not remembered as failed.
+pub(crate) fn says_nothing_of_the_route(e: &str) -> bool {
+    e.starts_with(CHECK_AGAIN)
+}
+
 /// What a dial checked ([`dial_contact`]) and where it goes.
 struct DialCheck {
     /// When the check began reading the files: a peer gate set read from
@@ -2919,6 +3018,11 @@ struct DialCheck {
     /// Its second PeerId, tried only after the first was unreachable
     /// ([`P2P_UNREACHABLE`]) within the same [`DIAL_DEADLINE`].
     second: Option<DialAlt>,
+    /// The contact's route when it was read ([`plan_route`]).
+    route: BTreeSet<String>,
+    /// The contact moved while this send dialled it, so it was dialled again
+    /// ([`connect_checked`]): how long that took is no measure of a connect.
+    moved: bool,
 }
 
 /// Phase 4: after a connect that ended `connected`, is a rotating
@@ -3001,6 +3105,7 @@ async fn check_from_plan(
             _ => {}
         }
     }
+    let route = plan_route(&plan, target);
     let set = plan.set.as_ref();
     let learned_target = plan.unproven && set.is_some_and(|s| s.peer_id == target.peer_id());
     let class = if plan.hide_ip || learned_target {
@@ -3050,6 +3155,8 @@ async fn check_from_plan(
                 class,
                 peer: Some(first.peer),
                 second: alts.next(),
+                route,
+                moved: false,
             });
         }
     }
@@ -3062,6 +3169,8 @@ async fn check_from_plan(
         class,
         peer: None,
         second: None,
+        route,
+        moved: false,
     })
 }
 
@@ -3070,8 +3179,11 @@ async fn check_from_plan(
 /// block, an unpin or a removal raced the dial, or only another contact
 /// changed and the dial names a PeerId the card does not), the contact is
 /// checked again ([`check_dial`], which refuses a blocked one) and the
-/// connect repeated, at most [`MAX_DIAL_RECHECKS`] times. `check` ends as
-/// the check the connect went with.
+/// connect repeated. So it is when the connect failed and the contact has
+/// another route by now: a dial answers only for the route it knew when it
+/// began, so its failure is no answer and the new route is dialled at once
+/// (CI C26, 2026-12-27). At most [`MAX_DIAL_RECHECKS`] times in all, then the
+/// answer is [`CHECK_AGAIN`]. `check` ends as the check the connect went with.
 async fn connect_checked(
     host: &HostHandle,
     data_dir: &Path,
@@ -3082,6 +3194,7 @@ async fn connect_checked(
     wait: &ConnectWait,
 ) -> Result<(), String> {
     let mut rechecks = 0;
+    let mut moved = check.moved;
     loop {
         let result = host
             .connect(
@@ -3096,16 +3209,28 @@ async fn connect_checked(
                 wait,
             )
             .await;
-        match result {
-            Err(e) if e == CHECK_AGAIN && rechecks < MAX_DIAL_RECHECKS => {
-                rechecks += 1;
-                *check = check_dial(data_dir, expected, target).await?;
-                // A rotating contact's second PeerId stays the one dialled.
-                if check.peer.is_some_and(|p| p != peer) {
-                    check.take_second(Some(peer));
-                }
+        let again = match &result {
+            Err(e) if e == CHECK_AGAIN => true,
+            Err(e) if e.starts_with(P2P_UNREACHABLE) && !e.ends_with(NET_CHANGED) => {
+                let now = route_moved(data_dir, expected, target, &check.route).await;
+                moved |= now;
+                now
             }
-            other => return other,
+            _ => false,
+        };
+        if !again {
+            return result;
+        }
+        if rechecks == MAX_DIAL_RECHECKS {
+            return Err(CHECK_AGAIN.to_string());
+        }
+        rechecks += 1;
+        *check = check_dial(data_dir, expected, target).await?;
+        check.moved = moved;
+        // A rotating contact's second PeerId stays the one dialled.
+        if check.peer.is_some_and(|p| p != peer) && check.take_second(Some(peer)).is_none() {
+            // Its schedule names this one no more: nothing left to dial it at.
+            return Err(CHECK_AGAIN.to_string());
         }
     }
 }
@@ -3283,7 +3408,7 @@ pub(crate) async fn dial_with_path_meta(
         .await
     })
     .await;
-    let relays = check.relays;
+    let (relays, moved) = (check.relays, check.moved);
     // A link that rode a relayed connection open before it and got no
     // answer: the relays that connection goes through (review 5a-3).
     let stage = progress.stage;
@@ -3294,7 +3419,10 @@ pub(crate) async fn dial_with_path_meta(
                 .then(|| via.clone())
         })
     };
-    let timing = progress.timing();
+    let mut timing = progress.timing();
+    if moved {
+        timing.connect_ms = None;
+    }
     let expired = progress.expired();
     let dialled = progress.connecting_began();
     let replies = match outcome {
@@ -3312,7 +3440,7 @@ pub(crate) async fn dial_with_path_meta(
             // Why nobody answered, after the hint.
             Err(if connect_failed {
                 explained(e, |e| {
-                    explain_unreachable(data_dir, &expected, peer, e, started)
+                    explain_unreachable(data_dir, &expected, peer, &relays, e, started)
                 })
                 .await
             } else if let Some(via) = stale(&e) {
@@ -3341,8 +3469,10 @@ pub(crate) async fn dial_with_path_meta(
         },
     };
     crate::clock_notes::dialled(&expected, frames, &replies);
-    // Learning connectivity (Phase 6a, gated): Ok and Err alike.
-    if dialled {
+    // Learning connectivity (Phase 6a, gated): Ok and Err alike, but not a
+    // dial that says nothing about the route.
+    let no_answer_of_its = |e: &String| says_nothing_of_the_route(e);
+    if dialled && !replies.as_ref().is_err_and(no_answer_of_its) {
         crate::learning::observe_dial(
             &expected,
             OutboxCarrier::P2p,
@@ -4464,6 +4594,81 @@ fn auto_relays(d: &Decision) -> Vec<(ViaAddr, Source)> {
         .collect()
 }
 
+/// This host's own dials to one peer that run now ([`Host::connect`]), at
+/// most [`MAX_OWN_DIALS`].
+#[derive(Default)]
+struct Dialling {
+    /// Each with the addresses its connect planned for it.
+    running: Vec<(ConnectionId, Vec<Multiaddr>)>,
+    /// The newest connect's plan: the contact's route now, which the dial
+    /// facts ([`DialFacts`]) are about.
+    plan: Vec<Multiaddr>,
+}
+
+impl Dialling {
+    fn holds(&self, addr: &Multiaddr) -> bool {
+        self.running.iter().any(|(_, addrs)| addrs.contains(addr))
+    }
+
+    fn ids(&self) -> Vec<ConnectionId> {
+        self.running.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// A connect planned at `plan` waits for these dials: the ones that hold
+    /// an address of it (all of them when none does: it names none itself).
+    /// The facts are about that plan from now on.
+    fn wait_with(
+        &mut self,
+        peer: PeerId,
+        plan: Vec<Multiaddr>,
+        facts: InFlight,
+    ) -> Vec<ConnectionId> {
+        let same = plan.iter().all(|a| self.plan.contains(a))
+            && self.plan.iter().all(|a| plan.contains(a));
+        with_facts(|f| {
+            if same {
+                f.join(peer, facts);
+            } else {
+                f.replan(peer, facts);
+            }
+        });
+        self.plan = plan;
+        let on: Vec<ConnectionId> = self
+            .running
+            .iter()
+            .filter(|(_, addrs)| addrs.iter().any(|a| self.plan.contains(a)))
+            .map(|(id, _)| *id)
+            .collect();
+        if on.is_empty() {
+            self.ids()
+        } else {
+            on
+        }
+    }
+
+    /// The addresses of the dial `id` the contact's route has no more.
+    fn gone(&self, id: ConnectionId) -> Vec<Multiaddr> {
+        self.running
+            .iter()
+            .filter(|(dial, _)| *dial == id)
+            .flat_map(|(_, addrs)| addrs)
+            .filter(|a| !self.plan.contains(a))
+            .cloned()
+            .collect()
+    }
+}
+
+/// A connect that waits for its answer ([`Host::connect`]).
+struct Waiting {
+    /// The dials it waits for: the last of them to fail answers it. Empty: a
+    /// dial that was not begun for a connect, and any that fails answers.
+    on: Vec<ConnectionId>,
+    /// None of them holds its route: the first to end lets it check the
+    /// contact again ([`CHECK_AGAIN`]).
+    again: bool,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
 /// After the relays changed at `stale_since`, the endpoint's AutoNAT
 /// clients (made per endpoint) still ask the old relays: re-home once no
 /// Raven link was open for [`AUTONAT_IDLE`] since the change (`idle_since`:
@@ -4502,7 +4707,9 @@ struct Host {
     slots: Vec<RelaySlot>,
     listens: Vec<ListenSlot>,
     role: Option<RelayRole>,
-    pending: HashMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>>,
+    pending: HashMap<PeerId, Vec<Waiting>>,
+    /// This host's own dials to each peer that run now ([`Host::connect`]).
+    dialling: HashMap<PeerId, Dialling>,
     /// This generation's handle: its connection table ([`ConnTable`]).
     handle: Arc<HostHandle>,
     /// When each connection we dialled was established (a quick close is a
@@ -6446,28 +6653,80 @@ impl Host {
             owner: self.facts_owner.id(),
             ..InFlight::new(relays, &turned_away)
         };
-        let opts = DialOpts::peer_id(peer).addresses(addrs);
+        // Dials of ours to the peer run already. A route they hold is joined.
+        // One they do not (the contact moved since they began) is dialled at
+        // once beside them, at the addresses they lack, while fewer than
+        // [`MAX_OWN_DIALS`] run; else the first of them to end lets the
+        // connect check the contact again.
+        let mut news = addrs.clone();
+        let beside = match self.dialling.get_mut(&peer) {
+            None => false,
+            Some(own) => {
+                news.retain(|a| !own.holds(a));
+                let again = !news.is_empty() && own.running.len() >= MAX_OWN_DIALS;
+                if again || news.is_empty() {
+                    let on = if again {
+                        own.ids()
+                    } else {
+                        own.wait_with(peer, addrs, facts)
+                    };
+                    let waiting = Waiting { on, again, reply };
+                    self.pending.entry(peer).or_default().push(waiting);
+                    return;
+                }
+                true
+            }
+        };
+        let opts = DialOpts::peer_id(peer).addresses(news.clone());
         // A hidden contact is dialled at the dial's addresses only (its
         // circuits, when this node hides its IP from it): no address another
         // protocol remembers for it. Nor is any contact on a restricted
         // network (RWS1 §9: no direct address).
         let restricted = self.handle.restricted.load(Ordering::SeqCst);
-        let opts = if class == PeerClass::CONTACT && !restricted {
+        let opts = if class == PeerClass::CONTACT && !restricted && !beside {
             opts.extend_addresses_through_behaviour()
         } else {
             opts
         };
         let opts = opts
-            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .condition(if beside {
+                PeerCondition::Disconnected
+            } else {
+                PeerCondition::DisconnectedAndNotDialing
+            })
             .build();
-        let dialled = self.swarm.dial(opts);
+        let id = opts.connection_id();
+        let Err(refused) = self.swarm.dial(opts) else {
+            let own = self.dialling.entry(peer).or_default();
+            own.running.push((id, news));
+            let on = if beside {
+                own.wait_with(peer, addrs, facts)
+            } else {
+                with_facts(|f| f.begin(peer, facts));
+                own.plan = addrs;
+                vec![id]
+            };
+            let waiting = Waiting {
+                on,
+                again: false,
+                reply,
+            };
+            self.pending.entry(peer).or_default().push(waiting);
+            return;
+        };
+        if beside {
+            // Refused here: nothing about the network, and the dial that
+            // runs goes on for its own connects.
+            let _ = reply.send(Err(P2P_UNREACHABLE.to_string()));
+            return;
+        }
         // What this dial's addresses say is gathered for the diagnosis: a
         // dial with no address at all is one too (nothing to dial); a dial
         // refused here says nothing about the network.
-        with_facts(|f| match &dialled {
-            Ok(()) | Err(DialError::NoAddresses) => f.begin(peer, facts),
-            Err(DialError::DialPeerConditionFalse(_)) => f.join(peer, facts),
-            Err(_) => f.begin(
+        with_facts(|f| match &refused {
+            DialError::NoAddresses => f.begin(peer, facts),
+            DialError::DialPeerConditionFalse(_) => f.join(peer, facts),
+            _ => f.begin(
                 peer,
                 InFlight {
                     interrupted: true,
@@ -6475,14 +6734,20 @@ impl Host {
                 },
             ),
         });
-        match dialled {
-            Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {
-                self.pending.entry(peer).or_default().push(reply);
+        match refused {
+            // A dial this host did not begin for a connect (a relay slot's)
+            // runs: whatever ends one to the peer answers.
+            DialError::DialPeerConditionFalse(_) => {
+                self.pending.entry(peer).or_default().push(Waiting {
+                    on: Vec::new(),
+                    again: false,
+                    reply,
+                });
             }
-            Err(DialError::NoAddresses) => {
+            DialError::NoAddresses => {
                 let _ = reply.send(Err(format!("{P2P_UNREACHABLE} (no address known)")));
             }
-            Err(_) => {
+            _ => {
                 let _ = reply.send(Err(P2P_UNREACHABLE.to_string()));
             }
         }
@@ -6594,7 +6859,12 @@ impl Host {
     /// Linux's error) are dialled once more, from a new local port, instead
     /// of failing for 30-240 s. `true`: that dial is under way and answers
     /// the waiting replies.
-    fn redial_from_new_port(&mut self, peer: PeerId, error: &DialError) -> bool {
+    fn redial_from_new_port(
+        &mut self,
+        peer: PeerId,
+        ended: ConnectionId,
+        error: &DialError,
+    ) -> bool {
         let DialError::Transport(failures) = error else {
             return false;
         };
@@ -6613,15 +6883,28 @@ impl Host {
         if held.is_empty() {
             return false;
         }
-        let opts = DialOpts::peer_id(peer)
-            .addresses(held)
-            .allocate_new_port()
-            .build();
+        let mut opts = DialOpts::peer_id(peer).addresses(held).allocate_new_port();
+        let own = self.dialling.get_mut(&peer);
+        if own.as_ref().is_some_and(|own| own.running.len() > 1) {
+            // Another dial of ours runs beside the one that ended.
+            opts = opts.condition(PeerCondition::Disconnected);
+        }
+        let opts = opts.build();
         let id = opts.connection_id();
         if self.swarm.dial(opts).is_err() {
             return false;
         }
         self.fresh_port.insert(id);
+        // It goes on for the dial that ended.
+        let running = own.into_iter().flat_map(|own| &mut own.running);
+        let waiting = self.pending.get_mut(&peer).into_iter().flatten();
+        for of_it in running
+            .map(|(dial, _)| dial)
+            .chain(waiting.flat_map(|w| &mut w.on))
+            .filter(|dial| **dial == ended)
+        {
+            *of_it = id;
+        }
         true
     }
 
@@ -6660,12 +6943,45 @@ impl Host {
         }
     }
 
-    fn answer_pending(&mut self, peer: &PeerId, result: Result<(), String>) {
-        if result.is_ok() {
-            with_facts(|f| f.forget(peer));
+    /// `peer` is connected: every waiting connect is answered.
+    fn answer_connected(&mut self, peer: &PeerId) {
+        with_facts(|f| f.forget(peer));
+        for waiting in self.pending.remove(peer).unwrap_or_default() {
+            let _ = waiting.reply.send(Ok(()));
         }
-        for reply in self.pending.remove(peer).unwrap_or_default() {
-            let _ = reply.send(result.clone());
+    }
+
+    /// The dial `ended` to `peer` failed (`why`): the connects that waited
+    /// for it alone are answered; the ones another dial of ours still holds
+    /// an address of go on waiting for that one.
+    fn answer_failed(&mut self, peer: PeerId, ended: ConnectionId, why: &str) {
+        let mut left = Vec::new();
+        for mut waiting in self.pending.remove(&peer).unwrap_or_default() {
+            if !waiting.on.is_empty() && !waiting.on.contains(&ended) {
+                left.push(waiting);
+                continue;
+            }
+            waiting.on.retain(|id| *id != ended);
+            if waiting.again {
+                let _ = waiting.reply.send(Err(CHECK_AGAIN.to_string()));
+            } else if waiting.on.is_empty() {
+                let _ = waiting.reply.send(Err(why.to_string()));
+            } else {
+                left.push(waiting);
+            }
+        }
+        if !left.is_empty() {
+            self.pending.insert(peer, left);
+        }
+    }
+
+    /// The dial `ended` to `peer` runs no more.
+    fn dial_ended(&mut self, peer: &PeerId, ended: ConnectionId) {
+        if let Some(own) = self.dialling.get_mut(peer) {
+            own.running.retain(|(id, _)| *id != ended);
+            if own.running.is_empty() {
+                self.dialling.remove(peer);
+            }
         }
     }
 
@@ -6995,7 +7311,8 @@ impl Host {
                         None => self.server_groups.remove(&peer_id),
                     };
                 }
-                self.answer_pending(&peer_id, Ok(()));
+                self.dial_ended(&peer_id, connection_id);
+                self.answer_connected(&peer_id);
                 if let Some(i) = self
                     .slots
                     .iter()
@@ -7093,18 +7410,27 @@ impl Host {
                     &error,
                     DialError::Denied { cause } if cause.downcast_ref::<PeerNotAdmitted>().is_some()
                 );
-                with_facts(|f| note_dial_failure(f, peer_id, &error));
+                let gone = peer_id
+                    .and_then(|peer| self.dialling.get(&peer))
+                    .map(|own| own.gone(connection_id))
+                    .unwrap_or_default();
+                with_facts(|f| note_dial_failure(f, peer_id, &error, &gone));
                 self.classify_dial_failure(peer_id, &error);
                 if let Some(peer) = peer_id {
-                    if !self.swarm.is_connected(&peer)
-                        && (from_new_port || !self.redial_from_new_port(peer, &error))
-                    {
+                    let connected = self.swarm.is_connected(&peer);
+                    let goes_on = !connected
+                        && !from_new_port
+                        && self.redial_from_new_port(peer, connection_id, &error);
+                    if !goes_on {
+                        self.dial_ended(&peer, connection_id);
+                    }
+                    if !connected && !goes_on {
                         let why = if denied {
                             format!("{P2P_UNREACHABLE} (this node does not admit that peer)")
                         } else {
                             P2P_UNREACHABLE.to_string()
                         };
-                        self.answer_pending(&peer, Err(why));
+                        self.answer_failed(peer, connection_id, &why);
                     }
                 }
             }
@@ -7903,10 +8229,10 @@ impl Host {
         // Their answers below say nothing about reaching the contacts.
         let owner = self.facts_owner.id();
         with_facts(|f| f.interrupt(owner));
-        for reply in self.pending.drain().flat_map(|(_, replies)| replies) {
-            let _ = reply.send(Err(format!(
-                "{P2P_UNREACHABLE} (the network changed during the dial)"
-            )));
+        for waiting in self.pending.drain().flat_map(|(_, waiting)| waiting) {
+            let _ = waiting
+                .reply
+                .send(Err(format!("{P2P_UNREACHABLE} {NET_CHANGED}")));
         }
         for (_, _, reply) in self.preferring.drain(..) {
             let _ = reply.send(false);
@@ -9030,6 +9356,7 @@ impl<'a> HostSeed<'a> {
             listens,
             role,
             pending: HashMap::new(),
+            dialling: HashMap::new(),
             handle: Arc::clone(&handle),
             opened: HashMap::new(),
             upgraded: HashSet::new(),
@@ -13521,7 +13848,11 @@ mod tests {
         }
         let bob: PeerId = peer(12).parse().unwrap();
         let (reply, connect) = oneshot::channel();
-        host.pending.entry(bob).or_default().push(reply);
+        host.pending.entry(bob).or_default().push(Waiting {
+            on: Vec::new(),
+            again: false,
+            reply,
+        });
         let (reply, prefer) = oneshot::channel();
         host.preferring.push((bob, Instant::now(), reply));
         let tested: Multiaddr = "/ip4/8.8.8.8/tcp/7423".parse().unwrap();
@@ -14377,7 +14708,7 @@ mod tests {
                  handshake";
         let since = Instant::now();
         assert_eq!(
-            explain_unreachable(dir.path(), &contact, target, e.into(), since).await,
+            explain_unreachable(dir.path(), &contact, target, &[relay], e.into(), since).await,
             e,
             "no facts: no reason"
         );
@@ -15354,7 +15685,7 @@ mod tests {
             let mut facts = DialFacts::default();
             facts.begin(bob, InFlight::new(vec![relay], &[]));
             let error = DialError::Transport(vec![(circuit(relay, bob), relay_answered(answer))]);
-            note_dial_failure(&mut facts, Some(bob), &error);
+            note_dial_failure(&mut facts, Some(bob), &error, &[]);
             let summary = dial_summary(
                 facts.take(&bob).unwrap(),
                 &[Some(relay)],
@@ -16525,8 +16856,11 @@ mod tests {
                 f.failed(r1, Vec::new(), false);
             });
         };
-        let explain =
-            |e: String| explain_unreachable(dir.path(), &contact, target, e, Instant::now());
+        let path = dir.path();
+        let explain = |e: String| {
+            let relays = [r1, r2];
+            async move { explain_unreachable(path, &contact, target, &relays, e, Instant::now()).await }
+        };
 
         crate::netwatch::set_last_egress(Some(false));
         dial();
@@ -16557,7 +16891,7 @@ mod tests {
         assert_eq!(explain(P2P_UNREACHABLE.into()).await, P2P_UNREACHABLE);
         dial();
         with_facts(|f| f.interrupt(owner.id()));
-        let changed = format!("{P2P_UNREACHABLE} (the network changed during the dial)");
+        let changed = format!("{P2P_UNREACHABLE} {NET_CHANGED}");
         assert_eq!(explain(changed.clone()).await, changed);
         crate::netwatch::set_last_egress(None);
     }
@@ -16601,7 +16935,8 @@ mod tests {
             let e = answer.await.unwrap().unwrap_err();
             assert!(e.starts_with(P2P_UNREACHABLE), "{e}");
             let contact = [0x7D + i as u8; 32];
-            let text = explain_unreachable(dir.path(), &contact, target, e, since).await;
+            let text =
+                explain_unreachable(dir.path(), &contact, target, &[relay_peer], e, since).await;
             assert_eq!(
                 Diag::find(&text).map(|d| d.why),
                 Some(Why::ContactOffline),
@@ -16695,13 +17030,277 @@ mod tests {
             let e = answer.await.unwrap().unwrap_err();
             assert!(e.starts_with(P2P_UNREACHABLE), "{e}");
             let contact = [0x6E + i as u8; 32];
-            let text = explain_unreachable(dir.path(), &contact, target, e, since).await;
+            let text =
+                explain_unreachable(dir.path(), &contact, target, &[relay_peer], e, since).await;
             assert_eq!(
                 Diag::find(&text).map(|d| d.why),
                 Some(Why::ContactOffline),
                 "{text}"
             );
         }
+        crate::netwatch::set_last_egress(None);
+    }
+
+    /// A relay that answers nothing: its port takes the connection and says
+    /// no word (a stopped Raven behind a tunnel, a computer going down).
+    /// Dropped, it hangs up on everyone, so a dial through it ends then.
+    struct SilentRelay {
+        peer: PeerId,
+        via: String,
+        task: JoinHandle<()>,
+    }
+
+    /// A PeerId of its own, of the kind a contact book takes (Ed25519).
+    fn book_peer() -> PeerId {
+        Keypair::generate_ed25519().public().to_peer_id()
+    }
+
+    impl SilentRelay {
+        async fn open() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = book_peer();
+            let via = format!(
+                "/ip4/127.0.0.1/tcp/{}/p2p/{peer}",
+                listener.local_addr().unwrap().port()
+            );
+            let task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            Self { peer, via, task }
+        }
+
+        fn hang_up(self) {
+            self.task.abort();
+        }
+    }
+
+    /// A connect of `host` to `target` through `relays` (each its PeerId and
+    /// `via=` text).
+    fn connect_through(
+        host: &mut Host,
+        target: PeerId,
+        relays: &[(PeerId, &str)],
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (reply, answer) = oneshot::channel();
+        host.connect(
+            target,
+            PeerClass::CONTACT,
+            relays.iter().map(|(relay, _)| *relay).collect(),
+            relays
+                .iter()
+                .map(|(_, via)| format!("{via}/p2p-circuit/p2p/{target}").parse().unwrap())
+                .collect(),
+            std::time::Instant::now(),
+            reply,
+        );
+        answer
+    }
+
+    fn dials_running(host: &Host) -> u32 {
+        let info = host.swarm.network_info();
+        info.connection_counters().num_pending_outgoing()
+    }
+
+    /// CI C26 (Windows, 2026-12-27): a friend moved to another relay while a
+    /// dial to the old one still ran. The send that knew the new relay joined
+    /// that dial, never tried the new relay, and was told the old one's
+    /// reason. A connect whose route no running dial holds is dialled at
+    /// once, beside it, and its reason is what its own relay said.
+    #[tokio::test]
+    async fn a_connect_with_a_new_route_is_dialled_beside_the_old_routes_dial() {
+        let _lock = crate::netwatch::egress_test_lock().await;
+        crate::netwatch::set_last_egress(Some(true));
+        let gate = HostGate::open(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let old = SilentRelay::open().await;
+        let (relay, via) = lab_relay(&gate, dir.path(), 60, true).await;
+        let (new_peer, _task) = run_relay(relay);
+        let (seed, _commands) = test_seed(&gate, dir.path(), loopback_config(Vec::new()));
+        let (mut host, _incoming, _handle) = seed.build(0, false).unwrap();
+        let target = PeerId::random();
+        let since = Instant::now();
+        let mut first = connect_through(&mut host, target, &[(old.peer, &old.via)]);
+        assert_eq!(dials_running(&host), 1);
+        let second = connect_through(&mut host, target, &[(new_peer, &via)]);
+        assert_eq!(dials_running(&host), 2, "the new route is dialled at once");
+        // The new relay answers (the friend holds no reservation there) while
+        // the old one still says nothing.
+        assert!(
+            drive(&mut host, 60, |h| h
+                .pending
+                .get(&target)
+                .is_none_or(|w| w.len() < 2))
+            .await,
+            "the second connect is answered"
+        );
+        let e = second.await.unwrap().unwrap_err();
+        assert!(e.starts_with(P2P_UNREACHABLE), "{e}");
+        let contact = [0x91; 32];
+        let text = explain_unreachable(dir.path(), &contact, target, &[new_peer], e, since).await;
+        assert_eq!(
+            Diag::find(&text).map(|d| d.why),
+            Some(Why::ContactOffline),
+            "{text}"
+        );
+        // The old dial ends in its own time; what it says is about the old
+        // route, so it names no reason.
+        let old_peer = old.peer;
+        old.hang_up();
+        assert!(drive(&mut host, 60, |h| !h.pending.contains_key(&target)).await);
+        let e = first.try_recv().unwrap().unwrap_err();
+        let text = explain_unreachable(dir.path(), &contact, target, &[old_peer], e, since).await;
+        assert_eq!(text, P2P_UNREACHABLE);
+        crate::netwatch::set_last_egress(None);
+    }
+
+    /// What `raven send` does when a friend moves to another relay while its
+    /// dial runs, with the book as a file: `moves` rewrites it that often, once
+    /// for each connect. Answers the connects the host got, the error and its
+    /// reason.
+    async fn a_dial_while_the_friend_moves(moves: usize) -> (usize, String, Option<Why>) {
+        let gate = HostGate::open(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, via) = lab_relay(&gate, dir.path(), 61, true).await;
+        let (_, _task) = run_relay(relay);
+        let key = [0x92; 32];
+        let target = book_peer();
+        // The last place the book names is the live relay; the ones before
+        // are relays that hang up on everyone.
+        let mut places = vec![via];
+        for _ in 0..moves {
+            let gone = SilentRelay::open().await;
+            places.push(gone.via.clone());
+            gone.hang_up();
+        }
+        let write_book = |via: String| {
+            let row = gate_row(&hex::encode(key), true, target.to_string(), vec![via]);
+            std::fs::write(
+                dir.path().join("contacts.json"),
+                serde_json::to_string(&[row]).unwrap(),
+            )
+            .unwrap();
+        };
+        write_book(places.pop().unwrap());
+        let (seed, mut commands) = test_seed(&gate, dir.path(), loopback_config(Vec::new()));
+        let (mut host, _incoming, handle) = seed.build(0, false).unwrap();
+        let dial = p2p_route::parse_p2p_dial(&p2p_route::peer_route(&target.to_string())).unwrap();
+        let mut check = check_dial(dir.path(), key, &dial).await.unwrap();
+        assert_eq!(check.addrs.len(), 1, "one circuit");
+        let since = Instant::now();
+        let mut connects = 0;
+        let wait = ConnectWait::new(CONNECT_DEADLINE);
+        let result = {
+            let sent = connect_checked(&handle, dir.path(), key, &dial, target, &mut check, &wait);
+            let serve = async {
+                loop {
+                    tokio::select! {
+                        command = commands.recv() => {
+                            let command = command.unwrap();
+                            // The friend moves once its dial has begun.
+                            let moved = matches!(command, Command::Connect { .. });
+                            host.on_command(command);
+                            if moved {
+                                connects += 1;
+                                if let Some(next) = places.pop() {
+                                    write_book(next);
+                                }
+                            }
+                        }
+                        event = host.swarm.select_next_some() => {
+                            host.on_event(event);
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                result = sent => result,
+                () = serve => unreachable!(),
+                () = tokio::time::sleep(Duration::from_secs(90)) => panic!("never answered"),
+            }
+        };
+        let e = result.unwrap_err();
+        let relays = check.relays.clone();
+        let text = explain_unreachable(dir.path(), &key, target, &relays, e.clone(), since).await;
+        (connects, e, Diag::find(&text).map(|d| d.why))
+    }
+
+    /// A dial answers only for the route it knew when it began: when the book
+    /// names another relay for the friend by the time it failed, that failure
+    /// gives no reason and the send dials the new relay at once. With the book
+    /// unchanged one dial decides, as before.
+    #[tokio::test]
+    async fn a_dial_that_failed_after_the_friend_moved_is_dialled_at_the_new_route() {
+        let _lock = crate::netwatch::egress_test_lock().await;
+        crate::netwatch::set_last_egress(Some(true));
+        let (connects, e, why) = a_dial_while_the_friend_moves(1).await;
+        assert_eq!((connects, why), (2, Some(Why::ContactOffline)), "{e}");
+        let (connects, e, why) = a_dial_while_the_friend_moves(0).await;
+        assert_eq!((connects, why), (1, Some(Why::ContactOffline)), "{e}");
+        crate::netwatch::set_last_egress(None);
+    }
+
+    /// The bound: at most [`MAX_OWN_DIALS`] dials to one friend at a time,
+    /// however often its route changes. A connect with a third route waits for
+    /// one of them to end and then checks the friend again.
+    #[tokio::test]
+    async fn a_friend_that_keeps_moving_has_at_most_two_dials_at_a_time() {
+        let gate = HostGate::open(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (seed, _commands) = test_seed(&gate, dir.path(), loopback_config(Vec::new()));
+        let (mut host, _incoming, _handle) = seed.build(0, false).unwrap();
+        let target = PeerId::random();
+        let mut relays = Vec::new();
+        let mut answers = Vec::new();
+        for n in 1..=5 {
+            let relay = SilentRelay::open().await;
+            answers.push(connect_through(
+                &mut host,
+                target,
+                &[(relay.peer, &relay.via)],
+            ));
+            relays.push(relay);
+            assert_eq!(dials_running(&host), n.min(MAX_OWN_DIALS as u32));
+        }
+        // A route a running dial holds is joined, never dialled again.
+        let (r1, r2) = (&relays[0], &relays[1]);
+        let both = [(r1.peer, r1.via.as_str()), (r2.peer, r2.via.as_str())];
+        answers.push(connect_through(&mut host, target, &both));
+        assert_eq!(dials_running(&host), MAX_OWN_DIALS as u32);
+        // The first dial ends: its own connect is answered, the waiting ones
+        // check the friend again, and the one that waits on both goes on.
+        relays.remove(0).hang_up();
+        assert!(drive(&mut host, 60, |h| h.pending[&target].len() == 2).await);
+        let said = |a: &mut oneshot::Receiver<Result<(), String>>| match a.try_recv() {
+            Ok(answer) => answer.unwrap_err(),
+            Err(_) => "waits".into(),
+        };
+        let texts: Vec<String> = answers.iter_mut().map(said).collect();
+        let again = CHECK_AGAIN;
+        assert_eq!(
+            texts,
+            [P2P_UNREACHABLE, "waits", again, again, again, "waits"]
+        );
+        relays.remove(0).hang_up();
+        assert!(drive(&mut host, 60, |h| !h.pending.contains_key(&target)).await);
+        assert_eq!(said(&mut answers[1]), P2P_UNREACHABLE);
+        assert_eq!(said(&mut answers[5]), P2P_UNREACHABLE);
+        assert!(host.dialling.is_empty(), "nothing left behind");
+    }
+
+    /// One send dials a friend whose route changes at every try at most
+    /// 1 + [`MAX_DIAL_RECHECKS`] times, then answers "try again" without a
+    /// reason.
+    #[tokio::test]
+    async fn a_send_gives_up_on_a_friend_that_moves_at_every_dial() {
+        let _lock = crate::netwatch::egress_test_lock().await;
+        crate::netwatch::set_last_egress(Some(true));
+        let (connects, e, why) = a_dial_while_the_friend_moves(6).await;
+        assert_eq!(connects, 1 + MAX_DIAL_RECHECKS as usize);
+        assert_eq!((e.as_str(), why), (CHECK_AGAIN, None));
+        assert!(says_nothing_of_the_route(&e));
         crate::netwatch::set_last_egress(None);
     }
 

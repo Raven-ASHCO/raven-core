@@ -881,6 +881,9 @@ fn note_send_dial_after<T, E>(
         // Tor not ready on this computer (T17, Tor messaging audit 2026-11):
         // nothing about the friend's route, neither way.
         Ok(Err(e)) if not_ready_here(e) => {}
+        // The friend moved while it was dialled (CI C26, 2026-12-27): nothing
+        // about the route it has now.
+        Ok(Err(e)) if crate::p2p::says_nothing_of_the_route(e) => {}
         Ok(Err(e)) if silent_failure(e) => {
             crate::delivery_paths::route_failed_after(&peer, carrier, dial, e, took);
         }
@@ -2892,6 +2895,30 @@ mod tests {
         let _dial = crate::delivery_paths::onion_dial_started(&dialling);
         note(&dialling);
         assert!(crate::delivery_paths::tor_tried_lately(&dialling));
+    }
+
+    /// CI C26 (2026-12-27): a friend whose route kept changing while a send
+    /// dialled it is not remembered as failed there, so the next send dials
+    /// the route it has now; an answer of the route itself still is.
+    #[test]
+    fn a_dial_the_friend_moved_away_from_is_no_failure_of_its_new_route() {
+        use raven_core::OutboxCarrier;
+        let friend = [0x26; 32];
+        let note = |e: &str| {
+            note_send_dial::<(), ()>(
+                OutboxCarrier::P2p,
+                "/p2p/12D3KooWExample",
+                &hex::encode(friend),
+                &Ok(Err(e.to_string())),
+            );
+        };
+        note(
+            "P2P_UNREACHABLE: the contact book or block list kept changing while the contact was \
+             dialled (try again)",
+        );
+        assert!(crate::delivery_paths::failed_routes(&friend).is_empty());
+        note(crate::p2p::P2P_UNREACHABLE);
+        assert_eq!(crate::delivery_paths::failed_routes(&friend).len(), 1);
     }
 
     /// E2 r38 (field K4): mac-a's computer on the LAN, its Raven stopped.
