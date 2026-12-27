@@ -15416,6 +15416,18 @@ fn c70_learning_prefers_internet_where_lan_black_holes() {
             s.out.all(),
             a_svc.log.text()
         );
+        // The Internet was the only way dialled, and at once: by the send's
+        // own lines, not by how long the whole program ran, which a slow
+        // computer doubles.
+        let all = s.out.all();
+        let dials: Vec<&str> = all.lines().filter(|l| l.contains(" started +")).collect();
+        assert!(
+            matches!(dials[..], [one] if one.contains("internet_dial ")
+                && one.contains(" started +0.0 s, answered first (")),
+            "message {} dialled the Internet alone, at once:\n{all}",
+            i + 2
+        );
+        // Nor did it wait for the LAN out of sight: one wait is this long.
         assert!(
             s.took < raven_core::learning::wait::STATIC_CONNECT_PER_ADDR,
             "message {} took {:?}:\n{all}",
@@ -15439,18 +15451,6 @@ fn c70_learning_prefers_internet_where_lan_black_holes() {
         wait_until(LOG_TIMEOUT, || learned_order(&a, &b)
             == ["internet_dial", "lan_dial"]),
         "the worker's order:\n{}",
-        // The Internet was the only way dialled, and at once: by the send's
-        // own lines, not by how long the whole program ran, which a slow
-        // computer doubles.
-        let all = s.out.all();
-        let dials: Vec<&str> = all.lines().filter(|l| l.contains(" started +")).collect();
-        assert!(
-            matches!(dials[..], [one] if one.contains("internet_dial ")
-                && one.contains(" started +0.0 s, answered first (")),
-            "message {} dialled the Internet alone, at once:\n{all}",
-            i + 2
-        );
-        // Nor did it wait for the LAN out of sight: one wait is this long.
         learning_json(&a)
     );
     let status = a.raven(&["learning", "status"], None);
