@@ -374,9 +374,14 @@ jobs:
   rust-linux:
     name: Rust + vectors (Linux)
     runs-on: ubuntu-latest
-    # 80, not 60: the shipped release build with the Tor helper (Arti) adds
-    # several minutes while its cache is cold.
-    timeout-minutes: 80
+    # Time for every step of a green run, about 2 h 15 min: until 2026-12 a
+    # step red early skipped most of the others, and the first run that got
+    # past the tests ended at 80 min with about half its steps not run. The
+    # same step takes up to 1.5 times as long on a slow runner. A job at its
+    # limit skips even the `!cancelled()` steps, so the two longest steps
+    # have a limit of their own: it ends a test that hangs, and those steps
+    # still run.
+    timeout-minutes: 180
     # Headless runner: no Secret Service. Debug CI keeps the lab locked-file
     # backend so cargo test --locked / ash init create ephemeral identities; the
     # Release keystore (passphrase vault) is proven by linux-release-keystore.
@@ -448,6 +453,7 @@ jobs:
           python3 -I ../scripts/release/third_party_licences.py check --all
           python3 -I ../scripts/release/third_party_licences.py verify --all
       - name: test raven-core + ash
+        timeout-minutes: 90
         run: cargo test --locked -p raven-core -p ash -p raven-node
       # Phase 6b (P6.51): the vectors Rust writes (shared-vectors/rvn1/update:
       # the release key set, RAD1, RTL1, RRB1/RRBC, RUP1; rvn1/link: PAD1 and
@@ -548,6 +554,7 @@ jobs:
       # STUN discovery (a debug build's "0"). Rust, not bash, so the same
       # scenario runs on all three runners (named-pipe IPC on Windows).
       - name: Portable carrier harness (C1 LAN direct + C2 Internet direct both ways + C3 contact gating)
+        timeout-minutes: 60
         shell: bash
         # C43's silent router and gate-closed control start a real UPnP
         # search (SSDP), which only a CI runner's network may see.
@@ -1052,10 +1059,8 @@ jobs:
   rust-macos:
     name: Rust (macOS)
     runs-on: macos-latest
-    # 80, not 60: the shipped release build with the Tor helper (Arti) adds
-    # several minutes while its cache is cold. 100: the release test sets of
-    # node/scripts/release_inert_tests.sh build release test binaries too.
-    timeout-minutes: 100
+    # Time for every step of a green run, about 2 h (rust-linux says why).
+    timeout-minutes: 180
     defaults:
       run:
         working-directory: node
@@ -1085,6 +1090,7 @@ jobs:
       - name: Reproducible build guards (cargo_config_guard_selftest.sh, /bin/bash 3.2)
         run: /bin/bash ../scripts/release/cargo_config_guard_selftest.sh
       - name: test raven-core + ash + swarm build
+        timeout-minutes: 90
         # Phase 4 (P4.3): the gateway lookup test must find the runner's
         # IPv4 default gateway.
         env:
@@ -1240,6 +1246,7 @@ jobs:
       # STUN discovery (a debug build's "0"). Rust, not bash, so the same
       # scenario runs on all three runners (named-pipe IPC on Windows).
       - name: Portable carrier harness (C1 LAN direct + C2 Internet direct both ways + C3 contact gating)
+        timeout-minutes: 60
         shell: bash
         # C43's silent router and gate-closed control start a real UPnP
         # search (SSDP), which only a CI runner's network may see.
@@ -1345,10 +1352,9 @@ jobs:
   rust-windows:
     name: Rust (Windows)
     runs-on: windows-latest
-    # 80, not 60: the shipped release build with the Tor helper (Arti) adds
-    # several minutes while its cache is cold. 100: the release test sets of
-    # node/scripts/release_inert_tests.sh build release test binaries too.
-    timeout-minutes: 100
+    # Time for every step of a green run, about 2 h 40 min (rust-linux says
+    # why; the release test sets alone take half an hour here).
+    timeout-minutes: 240
     defaults:
       run:
         working-directory: node
@@ -1392,6 +1398,7 @@ jobs:
       # `cargo build` left the job green. --no-fail-fast: every test binary runs
       # (cargo otherwise stops at the first failing one) and the step still fails.
       - name: test raven-core + ash
+        timeout-minutes: 90
         shell: bash
         # Phase 4 (P4.3): the gateway lookup test must find the runner's
         # IPv4 default gateway.
@@ -1510,6 +1517,7 @@ jobs:
       # STUN discovery (a debug build's "0"). Rust, not bash, so the same
       # scenario runs on all three runners (named-pipe IPC on Windows).
       - name: Portable carrier harness (C1 LAN direct + C2 Internet direct both ways + C3 contact gating)
+        timeout-minutes: 60
         shell: bash
         # C43's silent router and gate-closed control start a real UPnP
         # search (SSDP), which only a CI runner's network may see.
