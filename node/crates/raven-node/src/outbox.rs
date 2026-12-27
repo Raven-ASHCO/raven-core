@@ -1076,7 +1076,9 @@ fn resolve_from_history(items: &mut [OutboxItem], load: impl FnOnce() -> History
 }
 
 /// App channel objects: label them `app`, and give a finished one the state
-/// its app record holds (they have no history row). No app store: no change.
+/// its app record holds (they have no history row). The record has it before
+/// the worker's entry does (that one waits for its attempt to end), and a
+/// finished object has no next try. No app store: no change.
 fn resolve_app_items(data_dir: &Path, items: &mut [OutboxItem]) {
     use raven_core::app_store::{AppStore, MetadataOnly};
     if items.is_empty() || !raven_core::app_store::app_store_path(data_dir).exists() {
@@ -1096,6 +1098,9 @@ fn resolve_app_items(data_dir: &Path, items: &mut [OutboxItem]) {
             item.kind = "app".into();
             if item.state == EntryState::Gone.label() || rec.state.is_final() {
                 item.state = rec.state.as_str().into();
+                if rec.state.is_final() {
+                    item.next_attempt_ms = 0;
+                }
                 if item.last_error_code.is_empty() {
                     item.last_error_code = rec.last_error_code.clone();
                 }
@@ -9077,6 +9082,56 @@ mod tests {
         assert_eq!(
             seen(&[&p2p_written, &tor_lost]),
             ("sent".into(), "onion_dial".into())
+        );
+    }
+
+    /// An app object whose receipt is stored while the attempt that brought
+    /// it still runs (C7f on a slow Windows computer, 2026-12-27: "delivered"
+    /// with "next try in 1 s"): its record's `delivered`, and no next try.
+    /// One still waiting keeps its next try.
+    #[test]
+    fn a_finished_app_object_has_no_next_try_while_its_attempt_ends() {
+        use raven_core::app_store::{AppOutRecord, AppStore, MetadataOnly, OutState};
+        let dir = tempfile::tempdir().unwrap();
+        let wall = now_ms();
+        for (n, state) in [(1u8, OutState::Delivered), (2, OutState::Queued)] {
+            let rec = AppOutRecord {
+                peer_identity: [7; 32],
+                client_ref: format!("ref {n}"),
+                peer_device: [8; 32],
+                content_type: "application/x-raven-test".into(),
+                app_id: [9; 16],
+                body_sha256: [n; 32],
+                message_id: [n; 16],
+                session_id: [6; 32],
+                object_digest: [n; 32],
+                created_at_ms: wall,
+                expires_at_ms: wall + 3_600_000,
+                state,
+                last_error_code: String::new(),
+                attempt_seq: 0,
+            };
+            AppStore::open(dir.path(), &MetadataOnly)
+                .and_then(|mut s| s.put_record(&rec, wall))
+                .unwrap();
+        }
+        let mut items: Vec<OutboxItem> = [1u8, 2]
+            .iter()
+            .map(|n| OutboxItem {
+                message_id_hex: hex::encode([*n; 16]),
+                state: "queued".into(),
+                next_attempt_ms: wall + 900,
+                ..OutboxItem::default()
+            })
+            .collect();
+        resolve_app_items(dir.path(), &mut items);
+        let seen: Vec<(&str, &str, u64)> = items
+            .iter()
+            .map(|i| (i.kind.as_str(), i.state.as_str(), i.next_attempt_ms))
+            .collect();
+        assert_eq!(
+            seen,
+            [("app", "delivered", 0), ("app", "queued", wall + 900)]
         );
     }
 

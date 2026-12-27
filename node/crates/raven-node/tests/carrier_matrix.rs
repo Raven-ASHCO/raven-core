@@ -2418,16 +2418,22 @@ fn c7f_app_channel_pairs_past_two_dead_routes_and_answers_by_reversal() {
             }
         }
     };
+    // The app record says `delivered` as soon as the receipt is stored; how
+    // it went (attempts, carrier, path) is in the worker's entry, once the
+    // attempt that brought it has ended. Both are asked for.
     let delivered = |p: &Profile, mid: &str| {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let st = p.raven(&["outbox", "status", mid], None);
-            if st.ok && st.stdout.contains("state       delivered") {
+            if st.ok
+                && st.stdout.contains("state       delivered")
+                && st.stdout.contains("carrier     ")
+            {
                 return st;
             }
             assert!(
                 Instant::now() < deadline,
-                "{} {mid} not delivered within 60 s:\n{}",
+                "{} {mid} not delivered, with its carrier, within 60 s:\n{}",
                 p.name,
                 st.all()
             );
