@@ -1250,8 +1250,13 @@ jobs:
         shell: bash
         # C43's silent router and gate-closed control start a real UPnP
         # search (SSDP), which only a CI runner's network may see.
+        # The locked-file backend is for the harness itself, which opens the
+        # sealed files and identities of its own test profiles (rust-linux
+        # has it for the whole job).
         env:
           RAVEN_HARNESS_UPNP_SEARCH: "1"
+          RAVEN_IDENTITY_BACKEND: locked-file
+          RAVEN_ALLOW_EPHEMERAL_DATA_DIR: "1"
         run: |
           set -euo pipefail
           cargo build --locked -p ash -p raven-node
@@ -1521,8 +1526,13 @@ jobs:
         shell: bash
         # C43's silent router and gate-closed control start a real UPnP
         # search (SSDP), which only a CI runner's network may see.
+        # The locked-file backend is for the harness itself, which opens the
+        # sealed files and identities of its own test profiles (rust-linux
+        # has it for the whole job).
         env:
           RAVEN_HARNESS_UPNP_SEARCH: "1"
+          RAVEN_IDENTITY_BACKEND: locked-file
+          RAVEN_ALLOW_EPHEMERAL_DATA_DIR: "1"
         run: |
           set -euo pipefail
           cargo build --locked -p ash -p raven-node

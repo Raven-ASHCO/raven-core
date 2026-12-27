@@ -667,8 +667,12 @@
 //!
 //! ```text
 //! cargo build --locked -p ash -p raven-node
-//! cargo test --locked -p raven-node --test carrier_matrix -- --ignored --nocapture
+//! RAVEN_IDENTITY_BACKEND=locked-file RAVEN_ALLOW_EPHEMERAL_DATA_DIR=1 \
+//!   cargo test --locked -p raven-node --test carrier_matrix -- --ignored --nocapture
 //! ```
+//!
+//! The variables are for the harness itself, which opens the profiles' sealed
+//! files and identities; every process it starts gets its own.
 //!
 //! The harness's own checks (pipe names, the relay guard) run without
 //! `--ignored`.
@@ -1653,6 +1657,21 @@ fn load_profile_key(dir: &Path) {
     );
     raven_core::at_rest::keys_load_with(dir, raven_core::at_rest::MigratePolicy::Never)
         .unwrap_or_else(|e| panic!("{}: the at-rest key: {e}", dir.display()));
+}
+
+/// `dir`'s own identity, opened in this test process ([`load_profile_key`]
+/// first). Every profile here has the lab locked-file identity, on Windows
+/// too, and it opens only where the environment names that backend.
+fn load_profile_identity(dir: &Path) -> raven_core::Identity {
+    assert!(
+        std::env::var("RAVEN_IDENTITY_BACKEND").is_ok_and(|v| v == "locked-file"),
+        "opening a profile's identity needs RAVEN_IDENTITY_BACKEND=locked-file in the harness's \
+         own environment"
+    );
+    load_profile_key(dir);
+    raven_core::load_identity(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .expect("an identity")
 }
 
 /// One of a profile's registered files as text, sealed (privacy pack PP.5:
@@ -9171,10 +9190,7 @@ fn c87_run(phase6: bool) {
     drop(a_svc);
     drop(b_svc);
     let peer_id = |p: &Profile| {
-        load_profile_key(&p.dir);
-        let id = raven_core::load_identity(&p.dir)
-            .unwrap()
-            .expect("an identity");
+        let id = load_profile_identity(&p.dir);
         raven_core::p2p_route::local_peer_id(&id)
     };
     for (p, friend, friend_name) in [(&a, &b, b_name), (&b, &a, a_name)] {
@@ -14959,10 +14975,7 @@ const LAN_OFF_NEARBY_ONLY: &str = "raven-node lan_direct: off in this lab run (n
 /// backends): an advert in the hub's log that is one of them is `from`
 /// advertising for `to`.
 fn tokens_for(from: &Profile, to: &Profile) -> Vec<String> {
-    load_profile_key(&from.dir);
-    let id = raven_core::load_identity(&from.dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", from.name))
-        .expect("an identity");
+    let id = load_profile_identity(&from.dir);
     let mut peer = [0u8; 32];
     hex::decode_to_slice(&to.pub_hex, &mut peer).unwrap();
     let keys = raven_core::nearby_link::pair_keys(&id, &peer).unwrap();
