@@ -12309,8 +12309,8 @@ fn port_map_profile(root: &Path, name: &'static str) -> Profile {
 
 /// A daemon's port-mapping environment: the router `gateway` names
 /// (`RAVEN_LAB_PORTMAP_GATEWAY`), 8 s leases (renewed every 4 s), the
-/// PORT_MAP switch when `gate` (and the V6_PINHOLE one with `v6`), and
-/// `more`.
+/// PORT_MAP switch when `gate` (and the V6_PINHOLE one with `v6`), or the
+/// one that closes the gate (its const is on), and `more`.
 fn port_map_env<'a>(
     gateway: &'a str,
     gate: bool,
@@ -12321,7 +12321,9 @@ fn port_map_env<'a>(
         ("RAVEN_LAB_PORTMAP_GATEWAY", gateway),
         ("RAVEN_LAB_PORTMAP_LIFETIME", "8"),
     ];
-    if gate && port_map_lab_unlock() {
+    if !gate {
+        env.push(("RAVEN_LAB_PORT_MAP", "0"));
+    } else if port_map_lab_unlock() {
         env.push(("RAVEN_LAB_PORT_MAP", "1"));
     }
     if v6 && v6_pinhole_lab_unlock() {
@@ -12683,10 +12685,10 @@ fn c43_router(
 /// router)`, no MAP sent, never `trying UPnP` and IPC `port_map` `none`
 /// (review E-2: while `RAVEN_LAB_PORTMAP_GATEWAY` names the router, UPnP's
 /// search, which would reach the real one, never starts). The gate closed
-/// with no lab router named (0 datagrams to the fake router, Phase 1's
-/// UPnP line) starts a real UPnP search, so it runs only with
-/// `RAVEN_HARNESS_UPNP_SEARCH=1` (CI). No log names a PeerId, and no router
-/// line an address.
+/// (`RAVEN_LAB_PORT_MAP=0`) with no lab router named (0 datagrams to the
+/// fake router, Phase 1's UPnP line) starts a real UPnP search, so it runs
+/// only with `RAVEN_HARNESS_UPNP_SEARCH=1` (CI). No log names a PeerId, and
+/// no router line an address.
 #[test]
 #[ignore = "multi-process harness: cargo build -p ash first, then run with --ignored"]
 fn c43_pcp_and_natpmp_map_the_port_and_follow_router_and_network_changes() {
@@ -12964,7 +12966,10 @@ fn c43_pcp_and_natpmp_map_the_port_and_follow_router_and_network_changes() {
             listen: "127.0.0.1:0",
             relay_via: "",
             wait_reservation: false,
-            env: &[("RAVEN_LAB_PORTMAP_LIFETIME", "8")],
+            env: &[
+                ("RAVEN_LAB_PORTMAP_LIFETIME", "8"),
+                ("RAVEN_LAB_PORT_MAP", "0"),
+            ],
         });
         let upnp = svc.log.wait_for(Duration::from_secs(60), |l| {
             l.contains("raven-node p2p: upnp ")
