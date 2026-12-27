@@ -1140,24 +1140,48 @@ const SECRET_SERVICE_IDENTITY_LABEL: &str = "RAVEN node identity seed";
 fn secret_service_set(account: &str, seed: &[u8; 32]) -> Result<(), IdentityStoreError> {
     use secret_service::{EncryptionType, SecretService};
     use std::collections::HashMap;
-    let ss = SecretService::new(EncryptionType::Dh)
-        .map_err(|e| IdentityStoreError::SecureStore(format!("secret-service connect: {e}")))?;
-    let collection = ss
-        .get_default_collection()
-        .map_err(|e| IdentityStoreError::SecureStore(format!("secret-service collection: {e}")))?;
-    collection
-        .create_item_no_prompt(
-            SECRET_SERVICE_IDENTITY_LABEL,
-            HashMap::from([("service", KEYCHAIN_SERVICE), ("account", account)]),
-            seed,
-            "application/octet-stream",
-        )
-        .map(|_| ())
-        .map_err(|e| IdentityStoreError::SecureStore(format!("secret-service create: {e}")))
+    let (account, seed) = (account.to_owned(), zeroize::Zeroizing::new(*seed));
+    crate::keyring_limit::ask(move |call| {
+        let ss = SecretService::new(EncryptionType::Dh)
+            .map_err(|e| IdentityStoreError::SecureStore(format!("secret-service connect: {e}")))?;
+        let collection = ss.get_default_collection().map_err(|e| {
+            IdentityStoreError::SecureStore(format!("secret-service collection: {e}"))
+        })?;
+        call.step().map_err(keyring_no_answer)?;
+        collection
+            .create_item_no_prompt(
+                SECRET_SERVICE_IDENTITY_LABEL,
+                HashMap::from([("service", KEYCHAIN_SERVICE), ("account", account.as_str())]),
+                &*seed,
+                "application/octet-stream",
+            )
+            .map(|_| ())
+            .map_err(|e| IdentityStoreError::SecureStore(format!("secret-service create: {e}")))
+    })
+    .map_err(keyring_no_answer)?
+}
+
+/// No answer from the keyring ([`crate::keyring_limit`]): the store is
+/// unavailable, which is neither "no identity" nor "no session bus"
+/// ([`linux_secret_service_is_session_bus_missing`]).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn keyring_no_answer(e: crate::keyring_limit::NoAnswer) -> IdentityStoreError {
+    IdentityStoreError::SecureStore(format!("secret-service: {e}"))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn secret_service_get(account: &str) -> Result<Option<[u8; 32]>, IdentityStoreError> {
+    let account = account.to_owned();
+    let seed = crate::keyring_limit::ask(move |_| secret_service_read(&account))
+        .map_err(keyring_no_answer)??;
+    Ok(seed.map(|seed| *seed))
+}
+
+/// [`secret_service_get`] on the helper thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn secret_service_read(
+    account: &str,
+) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, IdentityStoreError> {
     use secret_service::{EncryptionType, SecretService};
     use zeroize::Zeroizing;
     let ss = SecretService::new(EncryptionType::Dh)
@@ -1221,7 +1245,7 @@ fn secret_service_get(account: &str) -> Result<Option<[u8; 32]>, IdentityStoreEr
     if secret.len() != 32 {
         return Err(IdentityStoreError::Corrupt);
     }
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&secret);
     Ok(Some(seed))
 }

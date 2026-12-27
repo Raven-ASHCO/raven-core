@@ -1817,58 +1817,70 @@ fn platform_add_key(data_dir: &Path, key: &[u8; 32]) -> Result<bool, ChatHistory
     })
 }
 
+/// No answer from the keyring ([`crate::keyring_limit`]): unavailable, never
+/// "no key yet", and not the debug exception for a missing session bus.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn keyring_no_answer(e: crate::keyring_limit::NoAnswer) -> ChatHistoryError {
+    ChatHistoryError::ProtectedStoreUnavailable(format!("secret-service: {e}"))
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn platform_get_key(data_dir: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, ChatHistoryError> {
     use secret_service::{EncryptionType, SecretService};
     use std::collections::HashMap;
-    let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
-        ChatHistoryError::ProtectedStoreUnavailable(format!(
-            "secret-service connection failed: {error}"
-        ))
-    })?;
-    let collection = service.get_default_collection().map_err(|error| {
-        ChatHistoryError::ProtectedStoreUnavailable(format!(
-            "secret-service collection failed: {error}"
-        ))
-    })?;
-    match collection.is_locked() {
-        Ok(false) => {}
-        Ok(true) => {
-            return Err(ChatHistoryError::ProtectedStoreUnavailable(
-                "secret-service collection locked".into(),
-            ));
-        }
-        Err(error) => {
-            return Err(ChatHistoryError::ProtectedStoreUnavailable(format!(
-                "secret-service is_locked failed: {error}"
-            )));
-        }
-    }
     let account = history_account(data_dir);
-    let items = collection
-        .search_items(HashMap::from([
-            ("service", HISTORY_KEY_SERVICE),
-            ("account", account.as_str()),
-        ]))
-        .map_err(|error| {
+    crate::keyring_limit::ask(move |_| {
+        let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
             ChatHistoryError::ProtectedStoreUnavailable(format!(
-                "secret-service search failed: {error}"
+                "secret-service connection failed: {error}"
             ))
         })?;
-    let Some(item) = items.into_iter().next() else {
-        return Ok(None);
-    };
-    let mut bytes = item.get_secret().map_err(|error| {
-        ChatHistoryError::ProtectedStoreUnavailable(format!("secret-service read failed: {error}"))
-    })?;
-    if bytes.len() != 32 {
+        let collection = service.get_default_collection().map_err(|error| {
+            ChatHistoryError::ProtectedStoreUnavailable(format!(
+                "secret-service collection failed: {error}"
+            ))
+        })?;
+        match collection.is_locked() {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ChatHistoryError::ProtectedStoreUnavailable(
+                    "secret-service collection locked".into(),
+                ));
+            }
+            Err(error) => {
+                return Err(ChatHistoryError::ProtectedStoreUnavailable(format!(
+                    "secret-service is_locked failed: {error}"
+                )));
+            }
+        }
+        let items = collection
+            .search_items(HashMap::from([
+                ("service", HISTORY_KEY_SERVICE),
+                ("account", account.as_str()),
+            ]))
+            .map_err(|error| {
+                ChatHistoryError::ProtectedStoreUnavailable(format!(
+                    "secret-service search failed: {error}"
+                ))
+            })?;
+        let Some(item) = items.into_iter().next() else {
+            return Ok(None);
+        };
+        let mut bytes = item.get_secret().map_err(|error| {
+            ChatHistoryError::ProtectedStoreUnavailable(format!(
+                "secret-service read failed: {error}"
+            ))
+        })?;
+        if bytes.len() != 32 {
+            bytes.zeroize();
+            return Err(ChatHistoryError::CorruptProtectedKey);
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&bytes);
         bytes.zeroize();
-        return Err(ChatHistoryError::CorruptProtectedKey);
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&bytes);
-    bytes.zeroize();
-    Ok(Some(key))
+        Ok(Some(key))
+    })
+    .map_err(keyring_no_answer)?
 }
 
 /// Secret Service has no add-only CreateItem (`replace=false` silently adds a
@@ -1878,47 +1890,51 @@ fn platform_get_key(data_dir: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, Chat
 fn platform_add_key(data_dir: &Path, key: &[u8; 32]) -> Result<bool, ChatHistoryError> {
     use secret_service::{EncryptionType, SecretService};
     use std::collections::HashMap;
-    let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
-        ChatHistoryError::ProtectedStoreUnavailable(format!(
-            "secret-service connection failed: {error}"
-        ))
-    })?;
-    let collection = service.get_default_collection().map_err(|error| {
-        ChatHistoryError::ProtectedStoreUnavailable(format!(
-            "secret-service collection failed: {error}"
-        ))
-    })?;
-    match collection.is_locked() {
-        Ok(false) => {}
-        Ok(true) => {
-            return Err(ChatHistoryError::ProtectedStoreUnavailable(
-                "secret-service collection locked".into(),
-            ));
-        }
-        Err(error) => {
-            return Err(ChatHistoryError::ProtectedStoreUnavailable(format!(
-                "secret-service is_locked failed: {error}"
-            )));
-        }
-    }
-    let account = history_account(data_dir);
-    collection
-        .create_item(
-            HISTORY_KEY_LABEL,
-            HashMap::from([
-                ("service", HISTORY_KEY_SERVICE),
-                ("account", account.as_str()),
-            ]),
-            key,
-            true,
-            "application/octet-stream",
-        )
-        .map_err(|error| {
+    let (account, key) = (history_account(data_dir), Zeroizing::new(*key));
+    crate::keyring_limit::ask(move |call| {
+        let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
             ChatHistoryError::ProtectedStoreUnavailable(format!(
-                "secret-service update failed: {error}"
+                "secret-service connection failed: {error}"
             ))
         })?;
-    Ok(true)
+        let collection = service.get_default_collection().map_err(|error| {
+            ChatHistoryError::ProtectedStoreUnavailable(format!(
+                "secret-service collection failed: {error}"
+            ))
+        })?;
+        match collection.is_locked() {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ChatHistoryError::ProtectedStoreUnavailable(
+                    "secret-service collection locked".into(),
+                ));
+            }
+            Err(error) => {
+                return Err(ChatHistoryError::ProtectedStoreUnavailable(format!(
+                    "secret-service is_locked failed: {error}"
+                )));
+            }
+        }
+        call.step().map_err(keyring_no_answer)?;
+        collection
+            .create_item(
+                HISTORY_KEY_LABEL,
+                HashMap::from([
+                    ("service", HISTORY_KEY_SERVICE),
+                    ("account", account.as_str()),
+                ]),
+                &*key,
+                true,
+                "application/octet-stream",
+            )
+            .map_err(|error| {
+                ChatHistoryError::ProtectedStoreUnavailable(format!(
+                    "secret-service update failed: {error}"
+                ))
+            })?;
+        Ok(true)
+    })
+    .map_err(keyring_no_answer)?
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

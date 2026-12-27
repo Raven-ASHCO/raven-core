@@ -696,16 +696,18 @@ impl ProtectedPrekeyBackend for PlatformProtectedPrekeyBackend {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn ensure_secret_service_available() -> Result<(), PrekeyLifecycleError> {
     use secret_service::{EncryptionType, SecretService};
-
-    let service = SecretService::new(EncryptionType::Dh)
-        .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
-    let collection = service
-        .get_default_collection()
-        .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
-    match collection.is_locked() {
-        Ok(false) => Ok(()),
-        Ok(true) | Err(_) => Err(PrekeyLifecycleError::ProtectedStoreUnavailable),
-    }
+    crate::keyring_limit::ask(|_| {
+        let service = SecretService::new(EncryptionType::Dh)
+            .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+        let collection = service
+            .get_default_collection()
+            .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+        match collection.is_locked() {
+            Ok(false) => Ok(()),
+            Ok(true) | Err(_) => Err(PrekeyLifecycleError::ProtectedStoreUnavailable),
+        }
+    })
+    .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -716,27 +718,32 @@ impl ProtectedPrekeyBackend for PlatformProtectedPrekeyBackend {
         }
         use secret_service::{EncryptionType, SecretService};
         use std::collections::HashMap;
-        let service = SecretService::new(EncryptionType::Dh)
-            .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
-        let collection = service
-            .get_default_collection()
-            .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
-        match collection.is_locked() {
-            Ok(false) => {}
-            Ok(true) | Err(_) => return Err(PrekeyLifecycleError::ProtectedStoreUnavailable),
-        }
-        let items = collection
-            .search_items(HashMap::from([
-                ("service", PLATFORM_SERVICE),
-                ("account", account),
-            ]))
-            .map_err(|_| PrekeyLifecycleError::ProtectedStore)?;
-        let Some(item) = items.into_iter().next() else {
-            return Ok(None);
-        };
-        item.get_secret()
-            .map(Some)
-            .map_err(|_| PrekeyLifecycleError::ProtectedStore)
+        let account = account.to_owned();
+        let secret = crate::keyring_limit::ask(move |_| {
+            let service = SecretService::new(EncryptionType::Dh)
+                .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+            let collection = service
+                .get_default_collection()
+                .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+            match collection.is_locked() {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return Err(PrekeyLifecycleError::ProtectedStoreUnavailable),
+            }
+            let items = collection
+                .search_items(HashMap::from([
+                    ("service", PLATFORM_SERVICE),
+                    ("account", account.as_str()),
+                ]))
+                .map_err(|_| PrekeyLifecycleError::ProtectedStore)?;
+            let Some(item) = items.into_iter().next() else {
+                return Ok(None);
+            };
+            item.get_secret()
+                .map(|secret| Some(Zeroizing::new(secret)))
+                .map_err(|_| PrekeyLifecycleError::ProtectedStore)
+        })
+        .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)??;
+        Ok(secret.map(|mut secret| std::mem::take(&mut *secret)))
     }
 
     fn put(&self, account: &str, value: &[u8]) -> Result<(), PrekeyLifecycleError> {
@@ -745,25 +752,31 @@ impl ProtectedPrekeyBackend for PlatformProtectedPrekeyBackend {
         }
         use secret_service::{EncryptionType, SecretService};
         use std::collections::HashMap;
-        let service = SecretService::new(EncryptionType::Dh)
-            .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
-        let collection = service
-            .get_default_collection()
-            .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
-        match collection.is_locked() {
-            Ok(false) => {}
-            Ok(true) | Err(_) => return Err(PrekeyLifecycleError::ProtectedStoreUnavailable),
-        }
-        collection
-            .create_item(
-                "RAVEN hybrid prekey lifecycle",
-                HashMap::from([("service", PLATFORM_SERVICE), ("account", account)]),
-                value,
-                true,
-                "application/octet-stream",
-            )
-            .map_err(|_| PrekeyLifecycleError::ProtectedStore)?;
-        Ok(())
+        let (account, value) = (account.to_owned(), Zeroizing::new(value.to_vec()));
+        crate::keyring_limit::ask(move |call| {
+            let service = SecretService::new(EncryptionType::Dh)
+                .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+            let collection = service
+                .get_default_collection()
+                .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+            match collection.is_locked() {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return Err(PrekeyLifecycleError::ProtectedStoreUnavailable),
+            }
+            call.step()
+                .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?;
+            collection
+                .create_item(
+                    "RAVEN hybrid prekey lifecycle",
+                    HashMap::from([("service", PLATFORM_SERVICE), ("account", account.as_str())]),
+                    &value,
+                    true,
+                    "application/octet-stream",
+                )
+                .map_err(|_| PrekeyLifecycleError::ProtectedStore)?;
+            Ok(())
+        })
+        .map_err(|_| PrekeyLifecycleError::ProtectedStoreUnavailable)?
     }
 }
 

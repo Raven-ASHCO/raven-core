@@ -246,8 +246,8 @@ pub fn uses_vault(data_dir: &Path, record: bool) -> Result<bool, String> {
 }
 
 /// A session bus exists and the Secret Service default collection answers,
-/// unlocked, within `timeout`. Runs on a helper thread: a hung D-Bus call is
-/// abandoned, never waited for. Never calls `Unlock` (no prompt).
+/// unlocked, within `timeout`: a hung D-Bus call is given up, never waited for
+/// (`keyring_limit`, like every later call). Never calls `Unlock` (no prompt).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn secret_service_reachable(timeout: Duration) -> bool {
     let bus_address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
@@ -256,25 +256,19 @@ pub fn secret_service_reachable(timeout: Duration) -> bool {
     if !bus_address && !runtime_bus {
         return false;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("raven-secret-service-probe".into())
-        .spawn(move || {
+    crate::keyring_limit::KEYRING
+        .ask(timeout, |_| {
             use secret_service::{EncryptionType, SecretService};
-            let reachable = SecretService::new(EncryptionType::Dh)
+            SecretService::new(EncryptionType::Dh)
                 .ok()
                 .is_some_and(|service| {
                     service
                         .get_default_collection()
                         .ok()
                         .is_some_and(|collection| matches!(collection.is_locked(), Ok(false)))
-                });
-            let _ = tx.send(reachable);
-        });
-    if spawned.is_err() {
-        return false;
-    }
-    rx.recv_timeout(timeout).unwrap_or(false)
+                })
+        })
+        .unwrap_or(false)
 }
 
 /// Non-glibc Unix builds have no Secret Service client.

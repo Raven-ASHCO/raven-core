@@ -1241,41 +1241,50 @@ fn secret_service_delete(
 ) -> Result<bool, String> {
     use secret_service::{EncryptionType, SecretService};
     use std::collections::HashMap;
-    let ss = SecretService::new(EncryptionType::Dh)
-        .map_err(|e| format!("secret-service connection failed: {e}"))?;
-    let collection = ss
-        .get_default_collection()
-        .map_err(|e| format!("secret-service collection failed: {e}"))?;
-    match collection.is_locked() {
-        Ok(false) => {}
-        Ok(true) => return Err("secret-service collection locked".to_owned()),
-        Err(e) => return Err(format!("secret-service is_locked failed: {e}")),
-    }
-    let mut query = HashMap::from([("service", service)]);
-    if let Some(account) = account {
-        query.insert("account", account);
-    }
-    let items = collection
-        .search_items(query)
-        .map_err(|e| format!("secret-service search failed: {e}"))?;
-    let mut deleted = false;
-    for item in items {
-        if let Some(prefix) = prefix {
-            let attributes = item
-                .get_attributes()
-                .map_err(|e| format!("secret-service attributes failed: {e}"))?;
-            if !attributes
-                .get("account")
-                .is_some_and(|name| name.starts_with(prefix))
-            {
-                continue;
-            }
+    // Not deleted as far as is known: the erase stays unfinished.
+    let no_answer = |e: crate::keyring_limit::NoAnswer| format!("secret-service: {e}");
+    let service = service.to_owned();
+    let (account, prefix) = (account.map(str::to_owned), prefix.map(str::to_owned));
+    crate::keyring_limit::ask(move |call| {
+        let ss = SecretService::new(EncryptionType::Dh)
+            .map_err(|e| format!("secret-service connection failed: {e}"))?;
+        let collection = ss
+            .get_default_collection()
+            .map_err(|e| format!("secret-service collection failed: {e}"))?;
+        match collection.is_locked() {
+            Ok(false) => {}
+            Ok(true) => return Err("secret-service collection locked".to_owned()),
+            Err(e) => return Err(format!("secret-service is_locked failed: {e}")),
         }
-        item.delete()
-            .map_err(|e| format!("secret-service delete failed: {e}"))?;
-        deleted = true;
-    }
-    Ok(deleted)
+        let mut query = HashMap::from([("service", service.as_str())]);
+        if let Some(account) = account.as_deref() {
+            query.insert("account", account);
+        }
+        let items = collection
+            .search_items(query)
+            .map_err(|e| format!("secret-service search failed: {e}"))?;
+        let mut deleted = false;
+        for item in items {
+            // One wait for each item: a long list is not a slow keyring.
+            call.step().map_err(no_answer)?;
+            if let Some(prefix) = prefix.as_deref() {
+                let attributes = item
+                    .get_attributes()
+                    .map_err(|e| format!("secret-service attributes failed: {e}"))?;
+                if !attributes
+                    .get("account")
+                    .is_some_and(|name| name.starts_with(prefix))
+                {
+                    continue;
+                }
+            }
+            item.delete()
+                .map_err(|e| format!("secret-service delete failed: {e}"))?;
+            deleted = true;
+        }
+        Ok(deleted)
+    })
+    .map_err(no_answer)?
 }
 
 /// No OS keystore here: nothing is planned for one (keys live in files).

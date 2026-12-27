@@ -1289,29 +1289,33 @@ impl PlatformProtectedSessionBackend {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
             use secret_service::{EncryptionType, SecretService};
-            let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
-                IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service connection failed: {error}"
-                ))
-            })?;
-            let collection = service.get_default_collection().map_err(|error| {
-                IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service collection failed: {error}"
-                ))
-            })?;
-            match collection.is_locked() {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Err(IndexedSessionStoreError::ProtectedStore(
-                        "secret-service collection locked".into(),
-                    ));
+            crate::keyring_limit::ask(move |_| {
+                let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service connection failed: {error}"
+                    ))
+                })?;
+                let collection = service.get_default_collection().map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service collection failed: {error}"
+                    ))
+                })?;
+                match collection.is_locked() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(IndexedSessionStoreError::ProtectedStore(
+                            "secret-service collection locked".into(),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(IndexedSessionStoreError::ProtectedStore(format!(
+                            "secret-service is_locked failed: {error}"
+                        )));
+                    }
                 }
-                Err(error) => {
-                    return Err(IndexedSessionStoreError::ProtectedStore(format!(
-                        "secret-service is_locked failed: {error}"
-                    )));
-                }
-            }
+                Ok(())
+            })
+            .map_err(keyring_no_answer)??;
         }
 
         Ok(Self {
@@ -1416,141 +1420,164 @@ impl ProtectedSessionBackend for PlatformProtectedSessionBackend {
     }
 }
 
+/// No answer from the keyring ([`crate::keyring_limit`]).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn keyring_no_answer(e: crate::keyring_limit::NoAnswer) -> IndexedSessionStoreError {
+    IndexedSessionStoreError::ProtectedStore(format!("secret-service: {e}"))
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl ProtectedSessionBackend for PlatformProtectedSessionBackend {
     fn get(&self, account: &str) -> Result<Option<Vec<u8>>, IndexedSessionStoreError> {
         use secret_service::{EncryptionType, SecretService};
         use std::collections::HashMap;
-        let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!(
-                "secret-service connection failed: {error}"
-            ))
-        })?;
-        let collection = service.get_default_collection().map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!(
-                "secret-service collection failed: {error}"
-            ))
-        })?;
-        match collection.is_locked() {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(IndexedSessionStoreError::ProtectedStore(
-                    "secret-service collection locked".into(),
-                ));
-            }
-            Err(error) => {
-                return Err(IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service is_locked failed: {error}"
-                )));
-            }
-        }
         let scoped = self.scoped_account(account);
-        let items = collection
-            .search_items(HashMap::from([
-                ("service", PLATFORM_SERVICE),
-                ("account", scoped.as_str()),
-            ]))
-            .map_err(|error| {
+        let secret = crate::keyring_limit::ask(move |_| {
+            let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
                 IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service search failed: {error}"
+                    "secret-service connection failed: {error}"
                 ))
             })?;
-        let Some(item) = items.into_iter().next() else {
-            return Ok(None);
-        };
-        item.get_secret().map(Some).map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!("secret-service read failed: {error}"))
+            let collection = service.get_default_collection().map_err(|error| {
+                IndexedSessionStoreError::ProtectedStore(format!(
+                    "secret-service collection failed: {error}"
+                ))
+            })?;
+            match collection.is_locked() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(IndexedSessionStoreError::ProtectedStore(
+                        "secret-service collection locked".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service is_locked failed: {error}"
+                    )));
+                }
+            }
+            let items = collection
+                .search_items(HashMap::from([
+                    ("service", PLATFORM_SERVICE),
+                    ("account", scoped.as_str()),
+                ]))
+                .map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service search failed: {error}"
+                    ))
+                })?;
+            let Some(item) = items.into_iter().next() else {
+                return Ok(None);
+            };
+            item.get_secret()
+                .map(|secret| Some(Zeroizing::new(secret)))
+                .map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service read failed: {error}"
+                    ))
+                })
         })
+        .map_err(keyring_no_answer)??;
+        Ok(secret.map(|mut secret| std::mem::take(&mut *secret)))
     }
 
     fn put(&self, account: &str, value: &[u8]) -> Result<(), IndexedSessionStoreError> {
         use secret_service::{EncryptionType, SecretService};
         use std::collections::HashMap;
-        let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!(
-                "secret-service connection failed: {error}"
-            ))
-        })?;
-        let collection = service.get_default_collection().map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!(
-                "secret-service collection failed: {error}"
-            ))
-        })?;
-        match collection.is_locked() {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(IndexedSessionStoreError::ProtectedStore(
-                    "secret-service collection locked".into(),
-                ));
-            }
-            Err(error) => {
-                return Err(IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service is_locked failed: {error}"
-                )));
-            }
-        }
         let scoped = self.scoped_account(account);
-        collection
-            .create_item(
-                "RAVEN ATSAM indexed session state",
-                HashMap::from([("service", PLATFORM_SERVICE), ("account", scoped.as_str())]),
-                value,
-                true,
-                "application/octet-stream",
-            )
-            .map_err(|error| {
+        let value = Zeroizing::new(value.to_vec());
+        crate::keyring_limit::ask(move |call| {
+            let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
                 IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service update failed: {error}"
+                    "secret-service connection failed: {error}"
                 ))
             })?;
-        Ok(())
+            let collection = service.get_default_collection().map_err(|error| {
+                IndexedSessionStoreError::ProtectedStore(format!(
+                    "secret-service collection failed: {error}"
+                ))
+            })?;
+            match collection.is_locked() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(IndexedSessionStoreError::ProtectedStore(
+                        "secret-service collection locked".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service is_locked failed: {error}"
+                    )));
+                }
+            }
+            call.step().map_err(keyring_no_answer)?;
+            collection
+                .create_item(
+                    "RAVEN ATSAM indexed session state",
+                    HashMap::from([("service", PLATFORM_SERVICE), ("account", scoped.as_str())]),
+                    &value,
+                    true,
+                    "application/octet-stream",
+                )
+                .map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service update failed: {error}"
+                    ))
+                })?;
+            Ok(())
+        })
+        .map_err(keyring_no_answer)?
     }
 
     fn delete(&self, account: &str) -> Result<(), IndexedSessionStoreError> {
         use secret_service::{EncryptionType, SecretService};
         use std::collections::HashMap;
-        let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!(
-                "secret-service connection failed: {error}"
-            ))
-        })?;
-        let collection = service.get_default_collection().map_err(|error| {
-            IndexedSessionStoreError::ProtectedStore(format!(
-                "secret-service collection failed: {error}"
-            ))
-        })?;
-        match collection.is_locked() {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(IndexedSessionStoreError::ProtectedStore(
-                    "secret-service collection locked".into(),
-                ));
-            }
-            Err(error) => {
-                return Err(IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service is_locked failed: {error}"
-                )));
-            }
-        }
         let scoped = self.scoped_account(account);
-        let items = collection
-            .search_items(HashMap::from([
-                ("service", PLATFORM_SERVICE),
-                ("account", scoped.as_str()),
-            ]))
-            .map_err(|error| {
+        crate::keyring_limit::ask(move |call| {
+            let service = SecretService::new(EncryptionType::Dh).map_err(|error| {
                 IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service search failed: {error}"
+                    "secret-service connection failed: {error}"
                 ))
             })?;
-        for item in items {
-            item.delete().map_err(|error| {
+            let collection = service.get_default_collection().map_err(|error| {
                 IndexedSessionStoreError::ProtectedStore(format!(
-                    "secret-service delete failed: {error}"
+                    "secret-service collection failed: {error}"
                 ))
             })?;
-        }
-        Ok(())
+            match collection.is_locked() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(IndexedSessionStoreError::ProtectedStore(
+                        "secret-service collection locked".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service is_locked failed: {error}"
+                    )));
+                }
+            }
+            let items = collection
+                .search_items(HashMap::from([
+                    ("service", PLATFORM_SERVICE),
+                    ("account", scoped.as_str()),
+                ]))
+                .map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service search failed: {error}"
+                    ))
+                })?;
+            for item in items {
+                call.step().map_err(keyring_no_answer)?;
+                item.delete().map_err(|error| {
+                    IndexedSessionStoreError::ProtectedStore(format!(
+                        "secret-service delete failed: {error}"
+                    ))
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(keyring_no_answer)?
     }
 }
 

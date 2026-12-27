@@ -100,6 +100,8 @@ pub mod internet_gate;
 pub mod introduction;
 pub mod ipc;
 pub mod keep_watch_gate;
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod keyring_limit;
 pub mod keystore_select;
 pub mod keystore_vault;
 pub mod lab_audit;
