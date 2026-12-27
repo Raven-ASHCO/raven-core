@@ -469,14 +469,16 @@ class RepositoryLockTests(unittest.TestCase):
     RSA_TIMING = ("RUSTSEC-2023-0071", "rsa", "0.9.10")
     SQLITE_WAL = ("RUSTSEC-2026-0459", "libsqlite3-sys", "0.38.2")
     DALEK_AVX512 = ("RUSTSEC-2026-0620", "curve25519-dalek", "4.1.3")
+    ZBUS_HEADER = ("RUSTSEC-2026-0724", "zbus", "1.9.3")
 
     def lock_users(self, packages: list[dict], name: str) -> set[str]:
         """The packages of the lock that name `name` as a dependency."""
         return {p["name"] for p in packages if any(d.split(" ")[0] == name for d in p["dependencies"])}
 
-    def test_the_policy_accepts_only_the_rsa_timing_sqlite_wal_and_dalek_avx512_advisories(self) -> None:
+    def test_the_policy_accepts_only_the_rsa_sqlite_dalek_and_zbus_advisories(self) -> None:
         policy = audit.load_policy(audit.DEFAULT_POLICY)
-        self.assertEqual(set(policy.active), {self.RSA_TIMING, self.SQLITE_WAL, self.DALEK_AVX512})
+        self.assertEqual(set(policy.active),
+                         {self.RSA_TIMING, self.SQLITE_WAL, self.DALEK_AVX512, self.ZBUS_HEADER})
         # rsa 0.9.10 reaches the build only through Arti, which only verifies
         # RSA signatures; RUSTSEC-2023-0071 needs private key operations.
         self.assertIn("verif", policy.active[self.RSA_TIMING]["reachability"])
@@ -499,6 +501,44 @@ class RepositoryLockTests(unittest.TestCase):
         build = (self.NODE.parent / "scripts" / "release" / "build_reproducible.sh").read_text(encoding="utf-8")
         pinned = re.search(r'(?m)^[A-Z_]*TOOLCHAIN[A-Z_]*="?(?:\$\{[^}]*:-)?([0-9]+\.[0-9]+(?:\.[0-9]+)?)', build)
         self.assertIsNotNone(pinned, "the release build pins a stable toolchain by its number")
+
+    def test_the_zbus_acceptance_holds_only_for_keyring_calls_with_a_limit(self) -> None:
+        # RUSTSEC-2026-0724: a message zbus 1.9.3 cannot read ends a call, and
+        # can silence a keyring that is built on zbus. The acceptance holds
+        # while a Linux release meets zbus only in the keyring client, and
+        # while every keyring call is given up after a limit. A new user of
+        # zbus, a Linux release with the Bluetooth part (system bus, any local
+        # user), or a keyring call past the limit fails here first.
+        policy = audit.load_policy(audit.DEFAULT_POLICY)
+        entry = policy.active[self.ZBUS_HEADER]
+        for words in ("session bus", "nearby-radio", "full-braid-durable-lab", "keyring_limit.rs", "25 seconds"):
+            self.assertIn(words, entry["reachability"])
+        packages = lock_packages((self.NODE / "Cargo.lock").read_text(encoding="utf-8"))
+        self.assertEqual(self.lock_users(packages, "zbus"), {"raven-core", "raven-node", "secret-service"})
+        self.assertEqual(self.lock_users(packages, "secret-service"), {"raven-core"})
+        gate = (self.NODE / "crates/raven-core/src/nearby_gate.rs").read_text(encoding="utf-8")
+        self.assertIn('pub const NEARBY_PRODUCTION_ENABLED: bool = cfg!(target_os = "macos");', gate)
+        for script in ("scripts/install/linux_systemd_user.sh", "../scripts/release/make-linux.sh"):
+            lines = (self.NODE / script).read_text(encoding="utf-8").splitlines()
+            named = [line for line in lines if "nearby-radio" in line and not line.lstrip().startswith("#")]
+            self.assertEqual(named, [], script)
+        limit = (self.NODE / "crates/raven-core/src/keyring_limit.rs").read_text(encoding="utf-8")
+        self.assertIn("Duration::from_secs(if cfg!(test) { 5 } else { 25 })", limit)
+        # The two without a limit of their own: one runs inside it, one is a
+        # test helper.
+        unlimited = set()
+        source = self.NODE / "crates/raven-core/src"
+        for path in sorted(source.rglob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            for call in re.finditer(r"SecretService::new\(", text):
+                start = [m for m in re.finditer(r"\bfn (\w+)", text) if m.start() < call.start()][-1]
+                if "keyring_limit::" not in text[start.start():call.start()]:
+                    unlimited.add((path.relative_to(source).as_posix(), start.group(1)))
+        self.assertEqual(unlimited, {("identity_store.rs", "secret_service_read"),
+                                     ("identity_store.rs", "secret_service_delete")})
+        identity = (source / "identity_store.rs").read_text(encoding="utf-8")
+        self.assertIn("keyring_limit::ask(move |_| secret_service_read(&account))", identity)
+        self.assertEqual(identity.count("secret_service_read("), 2)
 
     def test_the_sqlite_wal_acceptance_holds_only_for_ravens_own_stores(self) -> None:
         # RUSTSEC-2026-0459 needs a database file and a -wal file that a less
