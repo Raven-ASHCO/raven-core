@@ -380,17 +380,32 @@ const READY_LOOK: Duration = Duration::from_millis(100);
 /// (or about to start again); at once when Tor is ready, off, blocked or
 /// cannot start here.
 async fn ready_connect_within(within: Duration) -> Option<(Route, [u8; proto::TOKEN_LEN])> {
+    ready_within(within, ready_connect, |until| {
+        let coming = TASK_COMING.load(std::sync::atomic::Ordering::Relaxed);
+        starting(&status(), coming, until)
+    })
+    .await
+}
+
+/// What `look` finds, looking again while `starting` says that it may still
+/// come, at most `within`. Once `starting` says no, one more look: Tor may
+/// have become ready since the last one, and its connect route is there
+/// before its phase says ready ([`handle_event`]).
+async fn ready_within<T>(
+    within: Duration,
+    look: impl Fn() -> Option<T>,
+    starting: impl Fn(Instant) -> bool,
+) -> Option<T> {
     // Tokio's clock for the wait (a test may pause it), the std one for
     // the helper's restart time.
     let until = tokio::time::Instant::now() + within;
     loop {
-        if let Some(ready) = ready_connect() {
+        if let Some(ready) = look() {
             return Some(ready);
         }
         let left = until.saturating_duration_since(tokio::time::Instant::now());
-        let coming = TASK_COMING.load(std::sync::atomic::Ordering::Relaxed);
-        if left.is_zero() || !starting(&status(), coming, Instant::now() + left) {
-            return None;
+        if left.is_zero() || !starting(Instant::now() + left) {
+            return look();
         }
         tokio::time::sleep(READY_LOOK.min(left)).await;
     }

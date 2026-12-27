@@ -990,6 +990,29 @@ async fn a_dial_while_tor_starts_waits_until_it_is_ready() {
     ready.await.unwrap();
 }
 
+/// Tor becomes ready between the dial's look for the connect route and its
+/// look at the phase, which then says "ready", no longer "starting": the
+/// dial takes the route. At that moment it was refused as ONION_NOT_READY
+/// (seen on a Windows runner). A Tor that is neither ready nor starting is
+/// still refused at once.
+#[tokio::test(start_paused = true)]
+async fn a_tor_that_gets_ready_between_the_two_looks_is_taken() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (began, ready) = (tokio::time::Instant::now(), AtomicBool::new(false));
+    let route = || ready.load(Ordering::SeqCst).then_some("the route");
+    let now_ready = |_| {
+        ready.store(true, Ordering::SeqCst);
+        false
+    };
+    let within = Duration::from_secs(8);
+    assert_eq!(
+        ready_within(within, route, now_ready).await,
+        Some("the route")
+    );
+    assert_eq!(ready_within(within, || None::<()>, |_| false).await, None);
+    assert_eq!(began.elapsed(), Duration::ZERO, "nothing to wait for");
+}
+
 /// The wait has its bounds: a Tor still not ready when the dial's own
 /// deadline comes is ONION_NOT_READY then, and a Tor that is not starting
 /// (blocked on this network) is ONION_NOT_READY at once.
