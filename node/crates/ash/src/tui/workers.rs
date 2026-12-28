@@ -2860,11 +2860,13 @@ mod tests {
         let started = Instant::now();
         assert!(!wait_for_critical(ms(120)), "still open");
         assert!(started.elapsed() >= ms(120));
+        // From before the writer's time begins, so a wait that starts late (a
+        // busy machine) reads no shorter than the section was open.
+        let started = Instant::now();
         let writer = thread::spawn(move || {
             thread::sleep(ms(150));
             drop(held);
         });
-        let started = Instant::now();
         assert!(wait_for_critical(Duration::from_secs(10)));
         assert!(started.elapsed() >= ms(100), "{:?}", started.elapsed());
         writer.join().expect("the writer");

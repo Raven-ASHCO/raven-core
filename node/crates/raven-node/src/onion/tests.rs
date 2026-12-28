@@ -711,6 +711,15 @@ async fn silent_tor_streams_of_a_stranger_cannot_lock_a_friend_out() {
     drop(held);
 }
 
+/// `s` ends (or breaks) without a byte within `wait`.
+async fn closed_within(s: &mut TcpStream, wait: Duration) -> bool {
+    let mut buf = [0u8; 8];
+    matches!(
+        tokio::time::timeout(wait, s.read(&mut buf)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
 /// The streams of one rendezvous circuit
 /// (the helper's circuit number) count against that circuit's own caps: a
 /// third pre-auth link on one circuit is closed at once, and a friend on
@@ -728,14 +737,24 @@ async fn one_circuit_cannot_take_every_onion_slot() {
         channel::helper_forward(&mut s, &keys, 7).await.unwrap();
         held.push(s);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // Past the circuit's pre-auth cap (2): closed without a byte.
+    // Past the circuit's pre-auth cap (2): closed without a byte, as soon as
+    // Bob's side has taken each of them (a busy machine: later than the
+    // streams are written, but well before the 10 s a link has to bind).
+    let looks_until = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut closed = 0;
+    while closed < 6 && tokio::time::Instant::now() < looks_until {
+        let mut open = Vec::new();
+        for mut s in held {
+            if closed_within(&mut s, Duration::from_millis(50)).await {
+                closed += 1;
+            } else {
+                open.push(s);
+            }
+        }
+        held = open;
+    }
     for s in held.iter_mut() {
-        let mut buf = [0u8; 8];
-        if let Ok(Ok(0) | Err(_)) =
-            tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await
-        {
+        if closed_within(s, Duration::from_millis(200)).await {
             closed += 1;
         }
     }

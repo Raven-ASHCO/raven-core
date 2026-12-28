@@ -5817,12 +5817,14 @@ mod tests {
             .share_mode(0)
             .open(&destination)
             .unwrap();
+        // From before the holder's time begins, so a save that starts late (a
+        // busy machine) reads no shorter than the file was held.
+        let started = Instant::now();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(holder);
         });
 
-        let started = Instant::now();
         atomic_write_private(&destination, b"new").unwrap();
         let waited = started.elapsed();
         release.join().unwrap();

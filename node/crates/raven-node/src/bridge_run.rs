@@ -2012,17 +2012,15 @@ mod tests {
         );
 
         // Progress reported by the writer extends the wait.
-        let last_io = Arc::new(AtomicU64::new(mono_ms() - 4_800));
-        let bump = last_io.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            bump.store(mono_ms(), Ordering::Relaxed);
-        });
-        let r = tokio::time::timeout(
-            Duration::from_millis(1_500),
-            read_len_prefix(&mut reader, &limits, &last_io),
-        )
-        .await;
+        // One second is left when the read begins to wait. The writer's
+        // progress comes while it waits (not after a time of its own, which a
+        // busy machine lets run past the second).
+        let last_io = AtomicU64::new(mono_ms() - 4_000);
+        let mut read = std::pin::pin!(read_len_prefix(&mut reader, &limits, &last_io));
+        let waits = tokio::time::timeout(Duration::ZERO, read.as_mut()).await;
+        assert!(waits.is_err(), "waiting, with time left");
+        last_io.store(mono_ms(), Ordering::Relaxed);
+        let r = tokio::time::timeout(Duration::from_millis(1_500), read).await;
         assert!(r.is_err(), "still waiting after writer progress");
     }
 
@@ -2047,16 +2045,33 @@ mod tests {
         .unwrap();
         let mut a = TcpStream::connect(rt.lan_addr).await.unwrap();
         let mut b = TcpStream::connect(rt.ble_addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Both have their place (each listener has an accept loop of its own:
+        // C could overtake B) once the bridge serves them.
+        for _ in 0..1_000 {
+            let st = rt.state.lock().await;
+            if (st.lan_out.len(), st.ble_out.len()) == (1, 1) {
+                break;
+            }
+            drop(st);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let mut c = TcpStream::connect(rt.lan_addr).await.unwrap();
         assert!(server_closed(&mut c, Duration::from_secs(2)).await);
         assert!(!server_closed(&mut a, Duration::from_millis(200)).await);
         assert!(!server_closed(&mut b, Duration::from_millis(200)).await);
         // A freed slot is reusable.
+        // A's place is free again once the bridge has seen A leave.
         drop(a);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut d = TcpStream::connect(rt.lan_addr).await.unwrap();
-        assert!(!server_closed(&mut d, Duration::from_millis(300)).await);
+        let mut let_in = false;
+        for _ in 0..200 {
+            let mut d = TcpStream::connect(rt.lan_addr).await.unwrap();
+            let_in = !server_closed(&mut d, Duration::from_millis(300)).await;
+            if let_in {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(let_in, "A's place was never free again");
     }
 
     /// node-swarm#1: a declared frame whose body stalls is closed after the

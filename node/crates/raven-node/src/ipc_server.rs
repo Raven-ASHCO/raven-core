@@ -5238,7 +5238,14 @@ mod tests {
             .unwrap();
         tokio::time::sleep(ORPHAN_LOOK_AFTER - Duration::from_millis(1500)).await;
         assert_eq!(orphan_looks(&bob), 0, "no look before its time");
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Due 1.5 s from here. A busy machine brings it later, so this waits
+        // for the look, not for a time by which it should have come.
+        let began = std::time::Instant::now();
+        while orphan_looks(&bob) == 0 && began.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // And no second one after it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(
             orphan_looks(&bob),
             1,

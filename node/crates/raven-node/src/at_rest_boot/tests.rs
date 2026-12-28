@@ -227,6 +227,7 @@ fn the_apps_status_poll_keeps_the_backoff() {
             Err(AtRestError::KeyUnavailable("the user pressed Deny".into()))
         }
     };
+    let began = Instant::now();
     start_with(&dd, MigratePolicy::Allow, FAST, attempt);
     let polled_until = Instant::now() + Duration::from_secs(2);
     while Instant::now() < polled_until {
@@ -240,12 +241,30 @@ fn the_apps_status_poll_keeps_the_backoff() {
         .map(|w| w[1] - w[0])
         .collect();
     // The backoff alone: at once, then 150, 300 and 600 ms later (the next,
-    // 1200 ms later, is past the 2 s); a load can only make them later.
-    assert!(gaps.len() <= 3, "the poll started tries: gaps {gaps:?}");
+    // 1200 ms later, is past the 2 s); a load can only make them later. When
+    // the poll itself ran longer (a busy machine), those due by then.
+    let ran = began.elapsed();
+    let mut due = Duration::ZERO;
+    let alone = FAST.retry.iter().take_while(|step| {
+        due += **step;
+        due <= ran
+    });
+    assert!(
+        gaps.len() <= alone.count(),
+        "the poll started tries: gaps {gaps:?} in {ran:?}"
+    );
     for (gap, step) in gaps.iter().zip(FAST.retry) {
         assert!(*gap >= step, "{gaps:?}");
     }
-    // `raven status`: one try at once.
+    // `raven status`: one try at once. Asked after the backoff's own next
+    // try, so that the one after it is 2 s away and more.
+    let own = tries.lock().unwrap().len();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while tries.lock().unwrap().len() == own {
+        assert!(Instant::now() < deadline, "the backoff stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(FAST.status_retry * 2);
     wait_phase(&dd, Phase::KeyUnavailable);
     let before = tries.lock().unwrap().len();
     let asked_at = Instant::now();

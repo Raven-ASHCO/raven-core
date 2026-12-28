@@ -448,11 +448,13 @@ fn a_fresh_hold_is_waited_out_and_one_that_stays_is_not() {
     assert!(wait_while_fresh_hold(dd, Duration::from_secs(2)));
     hold(dd, "raven-node is waiting for the at-rest key");
     let path = dd.to_path_buf();
+    // From before the opener's time begins, so a wait that starts late (a
+    // busy machine) reads no shorter than the hold was.
+    let began = Instant::now();
     let opener = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
         enable_process_cache(&path);
     });
-    let began = Instant::now();
     assert!(wait_while_fresh_hold(dd, Duration::from_secs(5)));
     let waited = began.elapsed();
     assert!(

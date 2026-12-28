@@ -9853,12 +9853,14 @@ mod daemon_start_tests {
     fn a_service_waiting_for_a_keychain_answer_gets_more_time_not_a_timeout() {
         let dir = short_tempdir();
         let sock = raven_core::default_socket_path(dir.path());
+        let slot = empty_slot();
+        // From before the answer's time begins, so a start that comes late (a
+        // busy machine) reads no shorter than the answer took.
+        let started = std::time::Instant::now();
         let answer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(900));
             spawn_pong_server(&sock);
         });
-        let slot = empty_slot();
-        let started = std::time::Instant::now();
         start_daemon(
             dir.path(),
             blocked_on_keychain(),

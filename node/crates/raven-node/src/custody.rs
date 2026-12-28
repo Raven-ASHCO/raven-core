@@ -8765,6 +8765,9 @@ mod tests {
         with_pass(&fix, &shared, |pass, _| {
             let work = pass.asking.work;
             let held = std::sync::Barrier::new(2);
+            // From before the holder's time begins, so a look that starts late
+            // (a busy machine) reads no shorter than the hold was.
+            let began = std::time::Instant::now();
             let waited = std::thread::scope(|s| {
                 s.spawn(|| {
                     let _turn = AtWork::begin(work);
@@ -8772,7 +8775,6 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(400));
                 });
                 held.wait();
-                let began = std::time::Instant::now();
                 pass.retag(&mut keepers, &[fix.bob], (now, wall));
                 began.elapsed()
             });
@@ -9171,14 +9173,17 @@ mod tests {
                 overlap.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         };
+        let waited = Told::<Option<bool>>::default();
         let kicks = Mutex::new(0usize);
         let kick = |_: &[u8; 32]| {
             *kicks.lock().unwrap() += 1;
             kicking.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Until Dave's dial has seen it (however late his turn runs), and
+            // then as long as a turn that does not wait would need to work.
+            wait_until(|| waited.get().is_some());
             std::thread::sleep(Duration::from_millis(300));
             kicking.store(false, std::sync::atomic::Ordering::SeqCst);
         };
-        let waited = Told::<Option<bool>>::default();
         let net = |route: &OutboxRoute, expected: &str, frames: &[Vec<u8>]| {
             crate::outbox::Dialer::dial(&*w.net, w.b.path(), route, expected, frames)
                 .map(|replies| (replies, Some(DeliveryPath::Direct)))

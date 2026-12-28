@@ -9791,11 +9791,13 @@ mod send_path_tests {
         pause_sends(paused.path());
         let look = LookingAtFriend::start(paused.path());
         let dir = paused.path().to_path_buf();
+        // From before the resume's time begins, so a look that ends late (a
+        // busy machine) reads no shorter than the pause was.
+        let started = Instant::now();
         let resume = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             resume_sends(&dir);
         });
-        let started = Instant::now();
         assert!(look.end(paused.path(), &peer), "a look while paused");
         assert!(started.elapsed() >= Duration::from_millis(150));
         resume.join().unwrap();
@@ -9863,19 +9865,30 @@ mod send_path_tests {
         drop(free);
 
         // Held briefly (the worker's store-only section): wait, then go on.
-        let held = PeerSendLock::acquire_within(dir.path(), &peer, Duration::ZERO).unwrap();
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
+        // The holder's time (longer than one turn of the wait) begins once the
+        // send has said that it waits, however late it came to the lock.
+        let mut held =
+            Some(PeerSendLock::acquire_within(dir.path(), &peer, Duration::ZERO).unwrap());
+        let mut releaser = None;
         let got = acquire_send_lock_noting_within(
             dir.path(),
             &peer,
             "Bob",
             Duration::from_secs(5),
-            &mut |l| lines.push(l.to_string()),
+            &mut |l| {
+                lines.push(l.to_string());
+                releaser = held.take().map(|held| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        drop(held);
+                    })
+                });
+            },
         );
-        releaser.join().unwrap();
+        releaser
+            .expect("the send met the held lock")
+            .join()
+            .unwrap();
         assert!(got.is_ok());
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
