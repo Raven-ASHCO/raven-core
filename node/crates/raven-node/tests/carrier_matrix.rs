@@ -14417,6 +14417,20 @@ impl LabClockFile {
         std::fs::write(&tmp, format!("{ms}\n")).unwrap();
         std::fs::rename(&tmp, &self.0).unwrap();
     }
+
+    /// The epoch of nearby tokens after the one the system clock is in.
+    fn next_token_epoch() -> u64 {
+        raven_core::nearby_link::epoch_of(raven_core::clock::now_ms()) + 1
+    }
+
+    /// Now is 10 s into the token epoch `epoch`, whatever the system clock
+    /// says: the next turn is 14 min 50 s away. An offset of whole epochs
+    /// kept the system clock's own turn, which fell into C52's watch now and
+    /// then (CI, Linux, 2026-12-27, at 15:15:00 UTC).
+    fn enter_token_epoch(&self, epoch: u64) {
+        let at = epoch * raven_core::nearby_link::EPOCH_MS + 10_000;
+        self.set(at as i64 - raven_core::clock::now_ms() as i64);
+    }
 }
 
 /// C50: Alice and Bob met once on the LAN; their saved LAN addresses are
@@ -14666,11 +14680,12 @@ impl RawRadio {
 }
 
 /// C52: adverts rotate and carry no constant (RNL1 §2-§3). Alice, Bob,
-/// Dave and Carol on one lab clock; Bob's and Dave's radios are off, so
+/// Dave and Carol on one lab clock, which turns to the next token epoch only
+/// when the case says so; Bob's and Dave's radios are off, so
 /// nobody connects to what Alice advertises. Alice has a message waiting
 /// for Carol, a contact she never verified (no pair key, so never on air:
 /// `raven nearby on @carol` is refused too). Epochs 0-1 (the lab clock
-/// moved 15 min each time): Alice advertises for Bob alone (`raven nearby
+/// moved to the next epoch each time): Alice advertises for Bob alone (`raven nearby
 /// on`): exactly one token per epoch, a new one each epoch. Epochs 2-3:
 /// for Dave too: exactly two tokens per epoch (at most 2 contacts rotate),
 /// Dave's never Bob's. Every advert is exactly one UUID with the v4 bits
@@ -14687,6 +14702,8 @@ fn c52_adverts_rotate_and_carry_no_constant() {
     let root = tempfile::tempdir().unwrap();
     let mut ether = EtherHub::start(&[]);
     let clock = LabClockFile::new(root.path(), "lab52.clock");
+    let first_epoch = LabClockFile::next_token_epoch();
+    clock.enter_token_epoch(first_epoch);
     let clock_env = [("RAVEN_LAB_CLOCK_FILE", clock.0.to_str().unwrap())];
     let a = nearby_profile(root.path(), "a52", &ether, &clock_env);
     let b = nearby_profile(root.path(), "b52", &ether, &clock_env);
@@ -14731,9 +14748,11 @@ fn c52_adverts_rotate_and_carry_no_constant() {
         new
     };
     let mut per_epoch: Vec<Vec<String>> = Vec::new();
-    for epoch in 0..4i64 {
+    for epoch in 0..4u64 {
         let want = if epoch < 2 { 1 } else { 2 };
-        clock.set(epoch * 15 * 60_000);
+        if epoch > 0 {
+            clock.enter_token_epoch(first_epoch + epoch);
+        }
         let mut fresh: Vec<String> = Vec::new();
         let mut gather = |fresh: &mut Vec<String>, ether: &mut EtherHub| {
             for t in tokens_of(ether) {
