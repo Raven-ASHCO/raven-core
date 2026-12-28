@@ -1140,7 +1140,14 @@ jobs:
       # linted with the `tor` feature, then deleted: the onion gate is on in a
       # debug build too, so a debug raven-node a later step starts next to it
       # would start real Tor.
+      #
+      # !cancelled() here and on the steps below that had never been green on
+      # GitHub by 2026-12-28: a red step before them skipped them time after
+      # time, so one run showed one fault. The job stays red. A step that starts ash or
+      # raven-node builds them itself first: a build that fails ends the step,
+      # and no step runs the programs another one left with other features.
       - name: onion tests (loopback helper, lab switch; Arti helper built)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1190,6 +1197,7 @@ jobs:
       # and raven-node's code signature is the same before and after. Under
       # /bin/bash 3.2; no launchd agent, no Bluetooth.
       - name: Nearby helper install dry run (nearby_helper_selftest.sh, /bin/bash 3.2)
+        if: ${{ !cancelled() }}
         run: /bin/bash scripts/install/nearby_helper_selftest.sh
       # The configuration the macOS installer ships (docs/INSTALL_macOS.md):
       # ash and raven-node with the Tor helper and the Bluetooth radio
@@ -1213,24 +1221,33 @@ jobs:
       # Must stay on script-default target/debug/ash — locked-file is refused in Release.
       # locked-file avoids Keychain ACL hangs in CI — not a production Keychain claim.
       - name: ash menu smoke
-        run: ./scripts/ash_menu_smoke.sh
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ash -p raven-node
+          ./scripts/ash_menu_smoke.sh
       # Named reliability gates (Sprint 0 evidence bar). reliability_10k is
       # #[ignore] and is NOT run by the umbrella cargo test --locked above.
       # reliability_10k on macOS is QUEUE DURABILITY ONLY — not a path proof.
       # Path proof: named bridge_v1 (this job) and/or ash_menu_smoke (CLI DX #16).
       - name: 10,000-message queue reliability gate
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cargo test --locked -p raven-core --test reliability_10k -- --ignored
       - name: bridge_v1 (pure Rust)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cargo test --locked -p raven-core --test bridge_v1
       - name: libp2p swarm smoke
+        if: ${{ !cancelled() }}
         run: ./scripts/libp2p_swarm_smoke.sh
       - name: bootstrap manual-peer smoke
+        if: ${{ !cancelled() }}
         run: ./scripts/bootstrap_manual_peer_smoke.sh
       - name: InternetTransport localhost indexed two-node (lab; not WAN)
+        if: ${{ !cancelled() }}
         run: ./scripts/internet_indexed_two_node.sh
         env:
           RAVEN_IDENTITY_BACKEND: locked-file
@@ -1246,6 +1263,7 @@ jobs:
       # STUN discovery (a debug build's "0"). Rust, not bash, so the same
       # scenario runs on all three runners (named-pipe IPC on Windows).
       - name: Portable carrier harness (C1 LAN direct + C2 Internet direct both ways + C3 contact gating)
+        if: ${{ !cancelled() }}
         timeout-minutes: 60
         shell: bash
         # C43's silent router and gate-closed control start a real UPnP
@@ -1288,9 +1306,11 @@ jobs:
       # and the plist it writes lints and runs `raven-node relay` with the 443
       # listener and never the open-relay flag. Nothing is loaded here.
       - name: Relay kit install smoke (launchd plist, lab build)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --locked -p ash -p raven-node
           kit="$RUNNER_TEMP/relay-kit"
           RAVEN_RELAY_PREBUILT="$PWD/target/debug" RAVEN_RELAY_LAB=1 RAVEN_RELAY_NO_LOAD=1 \
             RAVEN_RELAY_DIR="$kit/relay" RAVEN_RELAY_PLIST_DIR="$kit/la" RAVEN_RELAY_BIN_DIR="$kit/rbin" \
@@ -1315,10 +1335,12 @@ jobs:
       # root may listen on TCP 443 here (the installer waits for /tcp/443 in the
       # relay's status). Always uninstalled.
       - name: Relay kit launchd bootstrap + TCP 443 as a user (advisory)
+        if: ${{ !cancelled() }}
         continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --locked -p ash -p raven-node
           kit="$RUNNER_TEMP/relay-kit-live"
           export RAVEN_RELAY_PREBUILT="$PWD/target/debug" RAVEN_RELAY_LAB=1 RAVEN_RELAY_DIR="$kit/relay" \
             RAVEN_RELAY_PLIST_DIR="$kit/la" RAVEN_RELAY_BIN_DIR="$kit/rbin" RAVEN_RELAY_WRAPPER_DIR="$kit/wbin" \
@@ -1481,6 +1503,7 @@ jobs:
       # Bluetooth backend, compiled only, warning-free. Nothing here runs a
       # release binary; the helper is deleted at once.
       - name: release build of the shipped configuration (Tor helper)
+        id: shipped
         if: ${{ !cancelled() }}
         shell: bash
         run: |
@@ -1559,10 +1582,20 @@ jobs:
           fi
           bash ../scripts/check_offline_guide.sh target/debug/raven --self-test
           bash ../scripts/check_offline_guide.sh target/debug/raven
+      # From here to the bootstrap smoke no step had run on GitHub before
+      # 2026-12-28: a red step before them skipped them every time, so one run
+      # showed one fault. !cancelled(): they run after a red step too, and the job stays
+      # red. A step that starts the debug ash or raven-node builds them itself
+      # first: a build that fails ends the step, and no step runs the programs
+      # another one left with other features. The render-only step below also
+      # starts the release raven-node, so it needs the step that built it.
       - name: ash doctor→send smoke (Windows terminal path)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          cargo build --locked -p ash -p raven-node
+          if ($LASTEXITCODE -ne 0) { throw "cargo build of ash and raven-node failed" }
           $script = 'scripts/ash_doctor_send_smoke.ps1'
           if (-not (Test-Path -LiteralPath $script)) {
             Write-Error "$script missing — refusing silent skip"
@@ -1571,8 +1604,11 @@ jobs:
           & $script
           if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: ash / raven-node --help (terminal smoke)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
+          cargo build --locked -p ash -p raven-node
+          if ($LASTEXITCODE -ne 0) { throw "cargo build of ash and raven-node failed" }
           if (-not (Test-Path "target\debug\ash.exe")) { throw "missing target/debug/ash.exe" }
           if (-not (Test-Path "target\debug\raven-node.exe")) { throw "missing target/debug/raven-node.exe" }
           & ".\target\debug\ash.exe" --help
@@ -1581,9 +1617,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "raven-node --help failed" }
           Write-Host "Windows terminal --help OK"
       - name: ash menu smoke
+        if: ${{ !cancelled() }}
         shell: bash
-        run: ./scripts/ash_menu_smoke.sh
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ash -p raven-node
+          ./scripts/ash_menu_smoke.sh
       - name: PowerShell install script syntax check
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           Get-Command Get-Content | Out-Null
@@ -1599,6 +1640,7 @@ jobs:
             Write-Host "$p OK"
           }
       - name: windows_service.ps1 exercise (temp dirs)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1641,9 +1683,12 @@ jobs:
       # arguments and the two Private-profile firewall rules follow. An invalid
       # -LanListen throws before anything is asked or built.
       - name: windows_service.ps1 LAN default (render-only)
+        if: ${{ !cancelled() && steps.shipped.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          cargo build --locked -p ash -p raven-node
+          if ($LASTEXITCODE -ne 0) { throw "cargo build of ash and raven-node failed" }
           $script = "scripts/install/windows_service.ps1"
           if (-not (Test-Path $script)) { throw "missing $script" }
           $root = Join-Path $env:RUNNER_TEMP "raven-windows-service-render"
@@ -1685,9 +1730,12 @@ jobs:
       # nearby search keeps UDP 7420). Once LISTEN_PORT_RANDOM_PRODUCTION_ENABLED is set,
       # the release install above takes the same path with no switch.
       - name: windows_service.ps1 random LAN port (render-only, debug lab)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          cargo build --locked -p ash -p raven-node
+          if ($LASTEXITCODE -ne 0) { throw "cargo build of ash and raven-node failed" }
           $script = "scripts/install/windows_service.ps1"
           if (-not (Test-Path $script)) { throw "missing $script" }
           $root = Join-Path $env:RUNNER_TEMP "raven-windows-service-random-port"
@@ -1729,6 +1777,7 @@ jobs:
       #    default of 72h silently stops the always-on daemon after three days. A uniquely
       #    named task is registered with -NoStart and always unregistered.
       - name: windows_service.ps1 upgrade path + logon-task settings
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1787,9 +1836,12 @@ jobs:
       # the open-relay flag, with the same settings as windows_service.ps1. The
       # task is always unregistered.
       - name: windows_relay.ps1 exercise + logon-task settings
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          cargo build --locked -p ash -p raven-node
+          if ($LASTEXITCODE -ne 0) { throw "cargo build of ash and raven-node failed" }
           $script = "scripts/install/windows_relay.ps1"
           if (-not (Test-Path $script)) { throw "missing $script" }
           $root = Join-Path $env:RUNNER_TEMP "raven-windows-relay"
@@ -1829,6 +1881,7 @@ jobs:
             }
           }
       - name: bootstrap manual-peer smoke
+        if: ${{ !cancelled() }}
         shell: bash
         run: ./scripts/bootstrap_manual_peer_smoke.sh
       # The apps' engine (raven-client): its library's tests and the two
