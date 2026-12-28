@@ -1544,25 +1544,21 @@ fn a_friend_whose_copy_waits_takes_no_later_copy_in_the_same_run() {
         assert_eq!((report.direct, report.parked), (1, 0));
     }
     drop(other);
-    // The friend's send lock is busy for longer than two waits for it and
-    // free before a third one ends.
-    let (held, ready) = std::sync::mpsc::channel();
-    let path = d.to_path_buf();
-    let busy = std::thread::spawn(move || {
-        let lock = crate::outbox::PeerSendLock::acquire_within(
-            &path,
-            &key(2),
-            std::time::Duration::from_secs(5),
-        )
-        .unwrap();
-        held.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(750));
-        drop(lock);
+    // The friend's send lock is held until the first copy has met it and
+    // waits; from then on the friend is free, so a later copy of this run
+    // could be parked.
+    let mut busy = Some(
+        crate::outbox::PeerSendLock::acquire_within(d, &key(2), std::time::Duration::from_secs(5))
+            .unwrap(),
+    );
+    let run = park::process_intents_with(d, &id(1), NOW + 10, |dir, to, text, now_ms| {
+        let parked = park::park_copy(dir, to, text, now_ms);
+        assert_eq!(matches!(parked, park::Parked::Later(_)), busy.is_some());
+        busy = None;
+        parked
     });
-    ready.recv().unwrap();
-    let run = park::process_intents(d, &id(1), NOW + 10);
+    assert!(busy.is_none(), "a copy met the lock");
     assert_eq!((run.parked.len(), run.waiting), (0, 3));
-    busy.join().unwrap();
     // The next run parks all three, in the order they were sent.
     let run = park::process_intents(d, &id(1), NOW + 11);
     assert_eq!((run.parked.len(), run.waiting), (3, 0));

@@ -231,6 +231,17 @@ impl Pending {
 /// once): a run that cannot have the run lock within [`RUN_LOCK_WAIT`]
 /// leaves everything to the run that holds it, or to the next one.
 pub fn process_intents(data_dir: &Path, identity: &Identity, now_ms: u64) -> Pending {
+    process_intents_with(data_dir, identity, now_ms, park_copy)
+}
+
+/// [`process_intents`] with `park` for [`park_copy`]: a test sees each copy's
+/// outcome while the run goes on.
+pub(super) fn process_intents_with(
+    data_dir: &Path,
+    identity: &Identity,
+    now_ms: u64,
+    mut park: impl FnMut(&Path, &Key, &str, u64) -> Parked,
+) -> Pending {
     let mut pending = Pending::default();
     if !group_live_enabled() || !store::groups_path(data_dir).exists() {
         return pending;
@@ -350,7 +361,7 @@ pub fn process_intents(data_dir: &Path, identity: &Identity, now_ms: u64) -> Pen
             Some(_) if waits.contains(intent.to.as_str()) => {
                 Parked::Later("an earlier copy for the friend waits".into())
             }
-            Some(to) => park_copy(data_dir, &to, &intent.frame, now_ms),
+            Some(to) => park(data_dir, &to, &intent.frame, now_ms),
             None => Parked::Never("bad target".into()),
         };
         if matches!(outcome, Parked::Later(_)) {
