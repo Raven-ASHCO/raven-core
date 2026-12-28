@@ -17156,6 +17156,51 @@ mod tests {
         crate::netwatch::set_last_egress(None);
     }
 
+    /// C26 the other way round: the old relay answers first (the friend holds
+    /// no reservation there any more) and the new one is asleep. The send that
+    /// knew the new relay is told about that one; the old relay's answer, the
+    /// stronger of the two, is no reason of its route.
+    #[tokio::test]
+    async fn what_the_old_relay_says_is_no_reason_for_the_new_route() {
+        let _lock = crate::netwatch::egress_test_lock().await;
+        crate::netwatch::set_last_egress(Some(true));
+        let gate = HostGate::open(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, via) = lab_relay(&gate, dir.path(), 62, true).await;
+        let (old_peer, _task) = run_relay(relay);
+        let new = SilentRelay::open().await;
+        let (seed, _commands) = test_seed(&gate, dir.path(), loopback_config(Vec::new()));
+        let (mut host, _incoming, _handle) = seed.build(0, false).unwrap();
+        let target = PeerId::random();
+        let since = Instant::now();
+        let first = connect_through(&mut host, target, &[(old_peer, &via)]);
+        let mut second = connect_through(&mut host, target, &[(new.peer, &new.via)]);
+        assert_eq!(dials_running(&host), 2);
+        assert!(
+            drive(&mut host, 60, |h| h
+                .pending
+                .get(&target)
+                .is_none_or(|w| w.len() < 2))
+            .await,
+            "the old relay answered"
+        );
+        let e = first.await.unwrap().unwrap_err();
+        assert!(e.starts_with(P2P_UNREACHABLE), "{e}");
+        assert!(second.try_recv().is_err(), "the new relay said nothing yet");
+        let new_peer = new.peer;
+        new.hang_up();
+        assert!(drive(&mut host, 60, |h| !h.pending.contains_key(&target)).await);
+        let e = second.try_recv().unwrap().unwrap_err();
+        let contact = [0x93; 32];
+        let text = explain_unreachable(dir.path(), &contact, target, &[new_peer], e, since).await;
+        assert_eq!(
+            Diag::find(&text).map(|d| d.why),
+            Some(Why::RelayAsleep),
+            "{text}"
+        );
+        crate::netwatch::set_last_egress(None);
+    }
+
     /// What `raven send` does when a friend moves to another relay while its
     /// dial runs, with the book as a file: `moves` rewrites it that often, once
     /// for each connect. Answers the connects the host got, the error and its
