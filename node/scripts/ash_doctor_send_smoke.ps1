@@ -193,7 +193,18 @@ try {
         Fail "ash whoami exited $($who.ExitCode)"
     }
     Require-Match $who.Text "address" "ash whoami must show address"
-    Require-Match $who.Text "pub_hex" "ash whoami must show pub_hex"
+    # The key in hex is a --verbose row of whoami since 2026-10-30; the invite
+    # line carries it for a friend. It must hold exactly the address and the
+    # key init printed, whole and in lower case, with nothing after them.
+    $initAddress = [regex]::Match($init.Text, '(?m)^address=(\S+)').Groups[1].Value
+    $initKey = [regex]::Match($init.Text, '(?m)^pub_hex=([0-9a-f]{64})\s*$').Groups[1].Value
+    if ((-not $initAddress) -or (-not $initKey)) {
+        Fail "ash init must print an address and a key of 64 hex characters"
+    }
+    $invite = '(?m-i)^invite\s+raven:' + [regex]::Escape($initAddress + ':' + $initKey) + '\s*$'
+    if ($who.Text -notmatch $invite) {
+        Fail "the invite line of ash whoami must hold exactly the address and the key ash init printed"
+    }
 
     Write-Host "starting raven-node ipc --data-dir $Data"
     $script:NodeProc = Start-Process -FilePath $Node `
