@@ -218,14 +218,20 @@ try {
         Fail "Start-Process raven-node ipc returned no process"
     }
     Write-Host "raven-node ipc pid=$($script:NodeProc.Id)"
-    Start-Sleep -Seconds 2
-    if ($script:NodeProc.HasExited) {
-        $errTxt = ""
-        if (Test-Path -LiteralPath $nodeErr) { $errTxt = Get-Content -LiteralPath $nodeErr -Raw }
-        Fail "raven-node ipc exited $($script:NodeProc.ExitCode) before doctor ping`n$errTxt"
-    }
-
-    $doc = Invoke-AshCapture -AshArgs @("--data-dir", $Data, "doctor")
+    # The node opens its pipe when it can answer, not after a fixed time (a busy
+    # machine needed 2.7 s): ask the doctor until it says present, 30 s at most. The
+    # checks below judge its last answer.
+    $giveUp = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 500
+        if ($script:NodeProc.HasExited) {
+            $errTxt = ""
+            if (Test-Path -LiteralPath $nodeErr) { $errTxt = Get-Content -LiteralPath $nodeErr -Raw }
+            Fail "raven-node ipc exited $($script:NodeProc.ExitCode) before doctor ping`n$errTxt"
+        }
+        $doc = Invoke-AshCapture -AshArgs @("--data-dir", $Data, "doctor")
+        $answered = (Get-PlainText $doc.Text) -match "daemon_presence:\s*present"
+    } until ($answered -or ((Get-Date) -gt $giveUp))
     # doctor is diagnostic; require identity + messaging_path even if exit != 0
     Assert-DoctorIdentity $doc.Text
     $docPlain = Get-PlainText $doc.Text
