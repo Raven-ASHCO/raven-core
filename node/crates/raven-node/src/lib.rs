@@ -2232,10 +2232,25 @@ pub(crate) mod netutil {
             assert_eq!(tag, source_tag(ip), "the same source, the same tag");
             assert_eq!(tag, source_tag("::ffff:192.168.0.11".parse().unwrap()));
             assert_eq!(tag.len(), 5);
-            assert!(tag.starts_with('#') && !tag.contains("192") && !tag.contains("168"));
+            assert!(tag.starts_with('#') && tag[1..].chars().all(|c| c.is_ascii_hexdigit()));
+            // The tags' key is random, so about one tag in a thousand holds
+            // "192" or "168" by chance. A tag that carried its source would
+            // show it for every one of these; chance alone does it for hardly
+            // one of the 256.
+            let shown = (0..=255u8)
+                .filter(|&n| {
+                    let tag = source_tag(IpAddr::from([192, 168, 0, n]));
+                    ["192", "168", "c0a8"].iter().any(|part| tag.contains(part))
+                        || tag == format!("#00{n:02x}")
+                })
+                .count();
+            assert!(shown < 16, "{shown} of 256 tags show their address");
             let key = [7u8; 32];
             assert_eq!(link_tag(&key), link_tag(&key));
-            assert!(!link_tag(&key).contains("0707"));
+            let shown = (0..=255u8)
+                .filter(|&n| link_tag(&[n; 32]) == format!("#{n:02x}{n:02x}"))
+                .count();
+            assert!(shown < 16, "{shown} of 256 tags show their key");
         }
 
         /// E1 (win-c): the bridge's "raven-node: BRIDGE ..." lines had no
